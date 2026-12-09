@@ -12,11 +12,17 @@ Run with: python3 test_remote_codex_setup.py
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
+import shlex
 import shutil
+import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location(
@@ -26,13 +32,25 @@ _spec.loader.exec_module(rcs)
 
 
 def _read(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return f.read()
 
 
 class TempDirCase(unittest.TestCase):
+    # Every config writer ends in run_doctor_gate, which runs whatever `codex`
+    # resolves on this host against the developer's real CODEX_HOME, not the
+    # temp file under test. Stub it so writer tests never run the real binary;
+    # classes that test the gate itself opt out. TestRealCodexDoctorGate is the
+    # one opt-in test against the real binary.
+    stub_doctor_gate = True
+
     def setUp(self):
         self._tmp = tempfile.mkdtemp(prefix="rcs-test-")
+        if self.stub_doctor_gate:
+            gate = mock.patch.object(rcs, "run_doctor_gate",
+                                     return_value=rcs.DoctorResult(rcs.DOCTOR_OK, "stubbed by TempDirCase"))
+            gate.start()
+            self.addCleanup(gate.stop)
 
     def tearDown(self):
         shutil.rmtree(self._tmp, ignore_errors=True)
@@ -117,6 +135,34 @@ class TestRenderRemoteMcpServer(unittest.TestCase):
         self.assertIn('url = "http://hub.example.com:9125/mcp/wms"', body)
         self.assertIn('default_tools_approval_mode = "approve"', body)
         self.assertNotIn("command", body)
+
+
+class TestDoctorGateRollback(TempDirCase):
+    """A write the doctor gate rejects is rolled back and reported."""
+
+    def _reject(self):
+        gate = mock.patch.object(rcs, "run_doctor_gate",
+                                 return_value=rcs.DoctorResult(rcs.DOCTOR_FAILED, "bad config"))
+        gate.start()
+        self.addCleanup(gate.stop)
+
+    def test_rejected_write_restores_the_previous_bytes(self):
+        config_path = self.path("config.toml")
+        before = b'# operator\r\nmodel = "x"\r\n'
+        with open(config_path, "wb") as f:
+            f.write(before)
+        self._reject()
+        with self.assertRaisesRegex(RuntimeError, "rejected by doctor gate, rolled back: bad config"):
+            rcs.write_mcp_servers(config_path, "hub.example.com:9125")
+        with open(config_path, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_rejected_write_to_a_new_file_leaves_no_file(self):
+        config_path = self.path("config.toml")
+        self._reject()
+        with self.assertRaises(RuntimeError):
+            rcs.write_mcp_servers(config_path, "hub.example.com:9125")
+        self.assertFalse(os.path.exists(config_path))
 
 
 class TestWriteMcpServers(TempDirCase):
@@ -223,6 +269,14 @@ _GOLDEN_CASES = [
      "/home/alice/.codex/config.toml",
      "sha256:f6a546c4a7fb5b53abb60851b71f7c1c58d481f7b7a94f8093249cb7e0e29c11",
      "/home/alice/.codex/config.toml:post_tool_use:0:0"),
+    ("UserPromptSubmit", "", "python3 /home/alice/teamster/lib/hook/codex-hook.py", 10,
+     "/home/alice/.codex/config.toml",
+     "sha256:063a0c49c0c7a0fe25fc1c2e6a244d0f64118e79f559e56a790c0a1dc0eddbb8",
+     "/home/alice/.codex/config.toml:user_prompt_submit:0:0"),
+    ("Stop", "", "python3 /home/alice/teamster/lib/hook/codex-hook.py", 10,
+     "/home/alice/.codex/config.toml",
+     "sha256:a0888350ab42ab6dd1090991c09d64ac1e2723f163a7ee5fc46cabdae5500a56",
+     "/home/alice/.codex/config.toml:stop:0:0"),
     ("SessionStart", "", "python3 /x/codex-hook.py", 0,
      "/home/bob/.codex/config.toml",
      "sha256:91ec797ae76e3a242f3a0e3a0497a152a4d300da4752950b68d854cb8682a02f",
@@ -263,83 +317,336 @@ class TestTrustedHashMatchesGoReference(unittest.TestCase):
         self.assertNotEqual(k1, k2)
 
 
+FAKE_CODEX_BODY = r'''
+import json, os, re, sys
+args = sys.argv[1:]
+cfg = os.environ["FAKE_CODEX_CONFIG"]
+if args[:1] == ["--version"]:
+    print("codex-cli 9.9.9"); sys.exit(0)
+if "doctor" in args:
+    print(json.dumps({"checks": {"config.load": {"status": os.environ.get("FAKE_DOCTOR", "ok")}}})); sys.exit(0)
+if args[:1] != ["app-server"]:
+    sys.exit(2)
+if os.environ.get("FAKE_APP_SERVER") == "hang":
+    sys.stdin.read(); sys.exit(0)
+SNAKE = {"SessionStart": "session_start", "PreToolUse": "pre_tool_use", "PostToolUse": "post_tool_use",
+         "UserPromptSubmit": "user_prompt_submit", "Stop": "stop"}
+HOOK = re.compile(r'\[\[hooks\.(\w+)\.hooks\]\]\ntype = "command"\ncommand = "((?:[^"\\]|\\.)*)"\n(?:commandWindows = "((?:[^"\\]|\\.)*)"\n)?')
+STATE = re.compile(r'\[hooks\.state\."([^"]+)"\]\ntrusted_hash = "([^"]+)"')
+def listing():
+    text = open(cfg, encoding="utf-8").read()
+    state = dict(STATE.findall(text))
+    is_win = os.environ.get("FAKE_WINDOWS") == "1"
+    hooks = []
+    for event, cmd, cw in HOOK.findall(text):
+        cmd = json.loads('"%s"' % cmd)
+        cw = json.loads('"%s"' % cw) if cw else ""
+        key = "%s:%s:1:0" % (cfg, SNAKE[event])
+        h = "sha256:fake-" + event
+        hooks.append({"source": "user", "eventName": event, "key": key,
+                      "command": cw if (is_win and cw) else cmd, "currentHash": h,
+                      "trustStatus": "trusted" if state.get(key) == h else "untrusted"})
+    hooks.append({"source": "system", "eventName": "Stop", "key": "sys", "command": "x",
+                  "currentHash": "h", "trustStatus": "managed"})
+    return [{"cwd": "/", "hooks": hooks}]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "hooks/list":
+        print(json.dumps({"id": msg["id"], "result": {"data": listing()}}), flush=True)
+'''
+
+
+def _fake_codex(directory):
+    """A stand-in codex: `--version`, `--strict-config doctor --json`, and an
+    `app-server` stdio JSON-RPC loop whose hooks/list reports every hook in
+    $FAKE_CODEX_CONFIG as group 1 (never 0, so a hard-coded index is caught)
+    with hash sha256:fake-<event>, trusted only when the config's state block
+    carries that exact key and hash."""
+    path = os.path.join(directory, "codex")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("#!" + sys.executable + "\n" + FAKE_CODEX_BODY)
+    os.chmod(path, 0o755)
+    return path
+
+
+class TestHookSpecs(unittest.TestCase):
+    def test_command_has_no_env_prefix_and_names_python_and_hook(self):
+        specs = rcs.teamster_hook_specs("/home/alice/teamster", "/usr/bin/python3")
+        self.assertEqual(len(specs), 5)
+        for spec in specs:
+            self.assertEqual(spec["command"], "/usr/bin/python3 /home/alice/teamster/lib/hook/codex-hook.py")
+            self.assertNotIn("/usr/bin/env", spec["command"])
+            self.assertNotIn("TEAMSTER_", spec["command"])
+            self.assertEqual(spec["command_windows"], "")
+
+    def test_default_python_is_this_interpreter(self):
+        specs = rcs.teamster_hook_specs("/x")
+        self.assertTrue(specs[0]["command"].startswith(shlex.quote(sys.executable)))
+
+    def test_posix_paths_with_spaces_are_shell_quoted(self):
+        specs = rcs.teamster_hook_specs("/path with space/teamster", "/usr/bin/python3")
+        self.assertEqual(
+            specs[0]["command"],
+            "/usr/bin/python3 '/path with space/teamster/lib/hook/codex-hook.py'")
+
+    def test_explicit_windows_launcher_is_emitted(self):
+        launcher = r"C:\tm\bin\codex-hook.cmd"
+        specs = rcs.teamster_hook_specs("/x", "/usr/bin/python3", launcher)
+        for spec in specs:
+            self.assertEqual(spec["command_windows"], launcher)
+            self.assertEqual(rcs.effective_command(spec), spec["command"])
+
+    def test_windows_defaults_launcher_under_teamster_dir(self):
+        with mock.patch.object(rcs, "_is_windows", return_value=True):
+            specs = rcs.teamster_hook_specs(r"C:\tm", r"C:\Python313\python.exe")
+            self.assertEqual(specs[0]["command_windows"], r"C:\tm\bin\codex-hook.cmd")
+            self.assertEqual(rcs.effective_command(specs[0]), r"C:\tm\bin\codex-hook.cmd")
+
+    def test_launcher_path_with_whitespace_warns(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rcs.teamster_hook_specs("/x", "/usr/bin/python3", r"C:\Jane Doe\tm\bin\codex-hook.cmd")
+        self.assertIn("WARNING", stderr.getvalue())
+
+    def test_no_warning_for_clean_paths(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rcs.teamster_hook_specs("/x", "/usr/bin/python3", r"C:\tm\bin\codex-hook.cmd")
+        self.assertEqual(stderr.getvalue(), "")
+
+
+class TestRenderHookRegistration(unittest.TestCase):
+    def test_command_windows_emitted_with_toml_escaping(self):
+        text = rcs._render_hook_registration("Stop", "", "py hook", 10, r"C:\tm\bin\codex-hook.cmd")
+        self.assertIn('commandWindows = "C:\\\\tm\\\\bin\\\\codex-hook.cmd"', text)
+
+    def test_command_windows_omitted_when_empty(self):
+        text = rcs._render_hook_registration("Stop", "", "py hook", 10)
+        self.assertNotIn("commandWindows", text)
+
+
 class TestWriteHooks(TempDirCase):
-    def test_registers_three_hooks_with_trust_state(self):
+    def _specs(self, **kw):
+        return rcs.teamster_hook_specs(self.path("teamster"), "/usr/bin/python3", **kw)
+
+    def test_registers_five_hooks_with_trust_state(self):
         config_path = self.path("config.toml")
-        specs = rcs.teamster_hook_specs(self.path("teamster"), "hub.example.com:9125", "remote-box-01")
-        changed = rcs.write_hooks(config_path, specs)
+        changed = rcs.write_hooks(config_path, self._specs())
         self.assertTrue(changed)
         content = _read(config_path)
-        for event in ("SessionStart", "PreToolUse", "PostToolUse"):
+        for event in ("SessionStart", "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"):
             self.assertIn(f"[[hooks.{event}]]", content)
+        self.assertEqual(content.count("trusted_hash ="), 5)
+        for event in ("UserPromptSubmit", "Stop"):
+            self.assertIn(f"[[hooks.{event}]]\n[[hooks.{event}.hooks]]\n", content)
         self.assertIn("[hooks.state]", content)
-        self.assertIn("trusted_hash =", content)
+
+    def test_fallback_hash_covers_effective_command(self):
+        config_path = self.path("config.toml")
+        specs = self._specs()
+        rcs.write_hooks(config_path, specs)
+        self.assertIn(rcs.trusted_hash("Stop", "", specs[-1]["command"], 10), _read(config_path))
+
+    def test_windows_hash_covers_command_windows_not_command(self):
+        launcher = r"C:\tm\bin\codex-hook.cmd"
+        specs = self._specs(windows_launcher=launcher)
+        config_path = self.path("config.toml")
+        with mock.patch.object(rcs, "_is_windows", return_value=True):
+            rcs.write_hooks(config_path, specs)
+        content = _read(config_path)
+        self.assertIn(rcs.trusted_hash("Stop", "", launcher, 10), content)
+        self.assertNotIn(rcs.trusted_hash("Stop", "", specs[-1]["command"], 10), content)
+        self.assertEqual(content.count("commandWindows ="), 5)
 
     def test_rerun_self_heals_after_definition_change(self):
         config_path = self.path("config.toml")
-        specs = rcs.teamster_hook_specs(self.path("teamster"), "hub.example.com:9125", "remote-box-01", timeout_sec=10)
-        rcs.write_hooks(config_path, specs)
+        rcs.write_hooks(config_path, rcs.teamster_hook_specs(self.path("teamster"), "/usr/bin/python3", timeout_sec=10))
         first_hash_line = [l for l in _read(config_path).splitlines() if "trusted_hash" in l][0]
 
-        specs2 = rcs.teamster_hook_specs(self.path("teamster"), "hub.example.com:9125", "remote-box-01", timeout_sec=20)
-        rcs.write_hooks(config_path, specs2)
+        rcs.write_hooks(config_path, rcs.teamster_hook_specs(self.path("teamster"), "/usr/bin/python3", timeout_sec=20))
         second_hash_line = [l for l in _read(config_path).splitlines() if "trusted_hash" in l][0]
         self.assertNotEqual(first_hash_line, second_hash_line)
 
+    def test_config_written_utf8_lf_even_with_crlf_input(self):
+        config_path = self.path("config.toml")
+        with open(config_path, "wb") as f:
+            f.write('# caf\u00e9\r\nmodel = "x"\r\n'.encode("utf-8"))
+        rcs.write_hooks(config_path, self._specs())
+        with open(config_path, "rb") as f:
+            raw = f.read()
+        self.assertNotIn(b"\r", raw)
+        self.assertIn("caf\u00e9".encode("utf-8"), raw)
 
-class TestTeamsterHookSpecsEnvInjection(unittest.TestCase):
-    """WP-R8: codex's hook-handler TOML schema has no `env` field, so
-    codex-hook.py can only see whatever ambient process environment `codex`
-    inherited when it spawned the hook — correct in an interactive shell
-    (sources ~/.bashrc), silently wrong in a non-interactive one (cron, `ssh
-    host 'codex exec ...'`, CI never sources it), where codex-hook.py's own
-    fallback resolves to the REMOTE's own hostname instead of the hub and
-    the feed channel vanishes with no operator-visible error. The fix makes
-    the hub URL and host explicit at install time via an `/usr/bin/env
-    VAR=value ...` command prefix — wire-verified empirically (real codex
-    0.137.0, isolated CODEX_HOME, a live `codex exec` run) to actually reach
-    the spawned hook's os.environ; these tests check the STRING the
-    installer writes, not codex's own behavior (that's the wire-verification
-    this docstring describes, done once by hand, not repeated here)."""
 
-    def test_command_embeds_explicit_hub_url_and_host(self):
-        specs = rcs.teamster_hook_specs("/home/alice/teamster", "hub.example.com:9125", "remote-box-01")
-        for spec in specs:
-            self.assertIn("/usr/bin/env", spec["command"])
-            self.assertIn("TEAMSTER_HOOK_SERVER_URL=http://hub.example.com:9125/event", spec["command"])
-            self.assertIn("TEAMSTER_HOST=remote-box-01", spec["command"])
-            self.assertIn("python3 /home/alice/teamster/lib/hook/codex-hook.py", spec["command"])
+class TestWriteHooksFromCodex(TempDirCase):
+    """hooks/list is the source of truth for the trust key and hash."""
 
-    def test_no_reliance_on_ambient_environment(self):
-        # The whole point: the command string alone (no external env, no
-        # settings.json, no ~/.bashrc) must carry everything codex-hook.py
-        # needs. Assert the two required vars appear as literal
-        # VAR=value tokens in the command string itself.
-        specs = rcs.teamster_hook_specs("/x", "myhub:9125", "myhost")
-        command = specs[0]["command"]
-        tokens = command.split()
-        self.assertIn("TEAMSTER_HOOK_SERVER_URL=http://myhub:9125/event", tokens)
-        self.assertIn("TEAMSTER_HOST=myhost", tokens)
+    def setUp(self):
+        super().setUp()
+        self.config_path = self.path("config.toml")
+        self.codex = _fake_codex(self._tmp)
+        env = mock.patch.dict(os.environ, {"FAKE_CODEX_CONFIG": self.config_path})
+        env.start()
+        self.addCleanup(env.stop)
+        self.specs = rcs.teamster_hook_specs(self.path("teamster"), "/usr/bin/python3")
 
-    def test_whitespace_in_values_warns(self):
-        import io
-        import contextlib
+    def test_state_uses_codex_key_and_hash(self):
+        self.assertTrue(rcs.write_hooks(self.config_path, self.specs, self.codex))
+        content = _read(self.config_path)
+        for event, snake in (("SessionStart", "session_start"), ("Stop", "stop")):
+            self.assertIn(f'[hooks.state."{self.config_path}:{snake}:1:0"]', content)
+            self.assertIn(f'trusted_hash = "sha256:fake-{event}"', content)
+        self.assertNotIn(":0:0", content)
+        self.assertEqual(content.count("trusted_hash ="), 5)
+
+    def test_all_trusted_gives_no_warning(self):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            rcs.teamster_hook_specs("/x", "hub with space:9125", "myhost")
-        self.assertIn("WARNING", stderr.getvalue())
+            rcs.write_hooks(self.config_path, self.specs, self.codex)
+        self.assertEqual(stderr.getvalue(), "")
 
-    def test_whitespace_in_teamster_dir_warns(self):
-        # Reviewer catch: a space in a custom --teamster-dir would split the
-        # codex-hook.py path across two argv tokens too (same no-shell
-        # whitespace tokenization as hub_server/host) — the guard must cover
-        # all three interpolated values, not just the first two.
-        import io
-        import contextlib
+    def test_rerun_is_stable(self):
+        rcs.write_hooks(self.config_path, self.specs, self.codex)
+        first = _read(self.config_path)
+        rcs.write_hooks(self.config_path, self.specs, self.codex)
+        self.assertEqual(_read(self.config_path).strip(), first.strip())
+
+    def test_windows_effective_command_is_matched(self):
+        launcher = r"C:\tm\bin\codex-hook.cmd"
+        specs = rcs.teamster_hook_specs(self.path("teamster"), "/usr/bin/python3", launcher)
         stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            rcs.teamster_hook_specs("/path with space/teamster", "myhub:9125", "myhost")
-        self.assertIn("WARNING", stderr.getvalue())
+        with mock.patch.object(rcs, "_is_windows", return_value=True), \
+                mock.patch.dict(os.environ, {"FAKE_WINDOWS": "1"}), \
+                contextlib.redirect_stderr(stderr):
+            rcs.write_hooks(self.config_path, specs, self.codex)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn(":1:0", _read(self.config_path))
+
+    def test_codex_hang_falls_back_to_port_hashes(self):
+        real = rcs.hooks_list
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"FAKE_APP_SERVER": "hang"}), \
+                mock.patch.object(rcs, "hooks_list", lambda p: real(p, 1.0)), \
+                contextlib.redirect_stderr(stderr):
+            rcs.write_hooks(self.config_path, self.specs, self.codex)
+        self.assertIn(rcs.trusted_hash("Stop", "", self.specs[-1]["command"], 10), _read(self.config_path))
+        self.assertIn("locally computed", stderr.getvalue())
+
+    def test_hooks_list_timeout_returns_none(self):
+        with mock.patch.dict(os.environ, {"FAKE_APP_SERVER": "hang"}):
+            started = time.time()
+            self.assertIsNone(rcs.hooks_list(self.codex, timeout=1.0))
+            self.assertLess(time.time() - started, 15)
+
+    def test_hooks_list_returns_only_user_source(self):
+        rcs.write_hooks(self.config_path, self.specs, "")
+        entries = rcs.hooks_list(self.codex)
+        self.assertEqual(len(entries), 5)
+        self.assertTrue(all(e["source"] == "user" for e in entries))
+
+    def test_hooks_list_missing_binary_returns_none(self):
+        self.assertIsNone(rcs.hooks_list(self.path("no-such-codex")))
+
+    def test_unlisted_hook_keeps_port_hash_and_warns(self):
+        real = rcs.hooks_list
+        stderr = io.StringIO()
+        with mock.patch.object(rcs, "hooks_list",
+                               lambda p: [e for e in real(p) if e["eventName"] != "Stop"]), \
+                contextlib.redirect_stderr(stderr):
+            rcs.write_hooks(self.config_path, self.specs, self.codex)
+        content = _read(self.config_path)
+        self.assertIn("lists 4 of 5", stderr.getvalue())
+        self.assertIn(rcs.trusted_hash("Stop", "", self.specs[-1]["command"], 10), content)
+        self.assertIn('trusted_hash = "sha256:fake-SessionStart"', content)
+
+
+class TestCodexResolution(TempDirCase):
+    stub_doctor_gate = False
+
+    def test_posix_uses_path_lookup(self):
+        with mock.patch.object(rcs, "_is_windows", return_value=False), \
+                mock.patch.object(rcs.shutil, "which", return_value="/usr/local/bin/codex"):
+            self.assertEqual(rcs.resolve_codex(), "/usr/local/bin/codex")
+
+    def test_windows_prefers_standalone_real_path_over_path(self):
+        exe = self.path("packages", "standalone", "current", "bin", "codex.exe")
+        os.makedirs(os.path.dirname(exe))
+        open(exe, "w").close()
+        with mock.patch.object(rcs, "_is_windows", return_value=True), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": self._tmp}), \
+                mock.patch.object(rcs.shutil, "which", return_value=r"C:\junction\codex.cmd"):
+            self.assertEqual(rcs.resolve_codex(), exe)
+
+    def test_windows_falls_back_to_release_dir_then_path(self):
+        exe = self.path("packages", "standalone", "releases", "0.174.0-x86_64-pc-windows-msvc", "bin", "codex.exe")
+        os.makedirs(os.path.dirname(exe))
+        open(exe, "w").close()
+        with mock.patch.object(rcs, "_is_windows", return_value=True), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": self._tmp}):
+            self.assertEqual(rcs.resolve_codex(), exe)
+        with mock.patch.object(rcs, "_is_windows", return_value=True), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": self.path("empty")}), \
+                mock.patch.object(rcs.shutil, "which", return_value=r"C:\bin\codex.exe"):
+            self.assertEqual(rcs.resolve_codex(), r"C:\bin\codex.exe")
+
+    def test_release_dirs_sorted_numerically_newest_first(self):
+        for ver in ("0.174.9", "0.174.10", "0.99.0"):
+            exe = self.path("packages", "standalone", "releases", ver + "-x86_64-pc-windows-msvc", "bin", "codex.exe")
+            os.makedirs(os.path.dirname(exe))
+            open(exe, "w").close()
+        with mock.patch.object(rcs, "_is_windows", return_value=True), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": self._tmp}):
+            self.assertIn("0.174.10-", rcs.resolve_codex())
+
+    def test_cmd_shim_goes_through_cmd_c_on_windows_only(self):
+        with mock.patch.object(rcs, "_is_windows", return_value=True), \
+                mock.patch.dict(os.environ, {"COMSPEC": r"C:\Windows\System32\cmd.exe"}):
+            self.assertEqual(rcs.codex_argv(r"C:\npm\codex.cmd", "--version"),
+                             [r"C:\Windows\System32\cmd.exe", "/c", r"C:\npm\codex.cmd", "--version"])
+            self.assertEqual(rcs.codex_argv(r"C:\c\codex.exe", "--version"), [r"C:\c\codex.exe", "--version"])
+        with mock.patch.object(rcs, "_is_windows", return_value=False):
+            self.assertEqual(rcs.codex_argv("/x/codex.cmd", "a"), ["/x/codex.cmd", "a"])
+
+    def test_doctor_gate_uses_resolved_codex(self):
+        codex = _fake_codex(self._tmp)
+        with mock.patch.object(rcs, "resolve_codex", return_value=codex), \
+                mock.patch.dict(os.environ, {"FAKE_CODEX_CONFIG": self.path("c.toml")}):
+            self.assertEqual(rcs.run_doctor_gate().status, rcs.DOCTOR_OK)
+            with mock.patch.dict(os.environ, {"FAKE_DOCTOR": "fail"}):
+                self.assertEqual(rcs.run_doctor_gate().status, rcs.DOCTOR_FAILED)
+
+    def test_doctor_gate_skipped_when_codex_absent(self):
+        with mock.patch.object(rcs, "resolve_codex", return_value=""):
+            self.assertEqual(rcs.run_doctor_gate().status, rcs.DOCTOR_SKIPPED)
+
+
+@unittest.skipUnless(os.environ.get("TEAMSTER_TEST_CODEX_REAL") == "1" and shutil.which("codex"),
+                     "set TEAMSTER_TEST_CODEX_REAL=1 (and have codex on PATH) to run the doctor gate "
+                     "against the real binary; it runs in a temp CODEX_HOME and makes no model calls")
+class TestRealCodexDoctorGate(TempDirCase):
+    stub_doctor_gate = False
+
+    def setUp(self):
+        super().setUp()
+        self.codex_home = self.path("codex-home")
+        os.makedirs(self.codex_home)
+        env = mock.patch.dict(os.environ, {"CODEX_HOME": self.codex_home})
+        env.start()
+        self.addCleanup(env.stop)
+        self.config_path = os.path.join(self.codex_home, "config.toml")
+
+    def test_real_doctor_accepts_written_config_and_rejects_a_broken_one(self):
+        self.assertTrue(rcs.write_mcp_servers(self.config_path, "hub.example.com:9125"))
+        good = _read(self.config_path)
+        self.assertIn("[mcp_servers.wms]", good)
+        with open(self.config_path, "a", encoding="utf-8") as f:
+            f.write("\n[mcp_servers.wms]\nurl = \"duplicate table\"\n")
+        self.assertEqual(rcs.run_doctor_gate().status, rcs.DOCTOR_FAILED)
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            f.write(good)
+        self.assertEqual(rcs.run_doctor_gate().status, rcs.DOCTOR_OK)
 
 
 # ---------------------------------------------------------------------------
@@ -415,17 +722,61 @@ class TestMergeCodexAgentsMd(TempDirCase):
         self.assertIn(original, merged)
         self.assertIn(rcs.CODEX_AGENTS_MARKER, merged)
 
-    def test_no_op_when_already_merged(self):
+    def _protocol_and_path(self):
         teamster_dir = self._teamster_dir_with_protocol()
         codex_home = self.path("codex-home")
         os.makedirs(codex_home)
         protocol = _read(os.path.join(teamster_dir, "lib", "codex-plugin", "agents-protocol.md"))
-        path = os.path.join(codex_home, "AGENTS.md")
-        with open(path, "w") as f:
-            f.write(protocol)
+        return teamster_dir, codex_home, protocol, os.path.join(codex_home, "AGENTS.md")
 
+    def test_fresh_write_is_delimited(self):
+        teamster_dir, codex_home, protocol, path = self._protocol_and_path()
         rcs.merge_codex_agents_md(teamster_dir, codex_home)
+        content = _read(path)
+        self.assertIn(rcs.AGENTS_BEGIN + "\n", content)
+        self.assertTrue(content.rstrip("\n").endswith(rcs.AGENTS_END))
+        self.assertIn(protocol.rstrip("\n"), content)
+
+    def test_legacy_exact_text_is_wrapped_in_place(self):
+        teamster_dir, codex_home, protocol, path = self._protocol_and_path()
+        with open(path, "w") as f:
+            f.write("operator head\n" + protocol + "operator tail\n")
+        rcs.merge_codex_agents_md(teamster_dir, codex_home)
+        content = _read(path)
+        self.assertEqual(content.count(rcs.CODEX_AGENTS_MARKER), 1)
+        self.assertTrue(content.startswith("operator head\n" + rcs.AGENTS_BEGIN))
+        self.assertTrue(content.endswith(rcs.AGENTS_END + "\noperator tail\n"))
+
+    def test_legacy_mismatch_left_unchanged_with_warning(self):
+        teamster_dir, codex_home, protocol, path = self._protocol_and_path()
+        legacy = rcs.CODEX_AGENTS_MARKER + "\nOLD text\n"
+        with open(path, "w") as f:
+            f.write(legacy)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rcs.merge_codex_agents_md(teamster_dir, codex_home)
+        self.assertEqual(_read(path), legacy)
         self.assertFalse(os.path.exists(path + ".pre-teamster"))
+        self.assertIn(path, err.getvalue())
+        self.assertIn("older kit", err.getvalue())
+        self.assertIn("delete that section and re-run", err.getvalue())
+
+    def test_delimited_block_updated_in_place_and_rerun_is_noop(self):
+        teamster_dir, codex_home, protocol, path = self._protocol_and_path()
+        rcs.merge_codex_agents_md(teamster_dir, codex_home)
+        first = _read(path)
+        for f in os.listdir(codex_home):
+            if f.startswith("AGENTS.md."):
+                os.remove(os.path.join(codex_home, f))
+        rcs.merge_codex_agents_md(teamster_dir, codex_home)
+        self.assertEqual(_read(path), first)
+        self.assertEqual([f for f in os.listdir(codex_home) if f.startswith("AGENTS.md.")], [])
+        with open(os.path.join(teamster_dir, "lib", "codex-plugin", "agents-protocol.md"), "w") as f:
+            f.write(rcs.CODEX_AGENTS_MARKER + "\nNEWER text\n")
+        rcs.merge_codex_agents_md(teamster_dir, codex_home)
+        content = _read(path)
+        self.assertIn("NEWER text", content)
+        self.assertEqual(content.count(rcs.AGENTS_BEGIN), 1)
 
     def test_prefers_override_when_present(self):
         teamster_dir = self._teamster_dir_with_protocol()
@@ -466,6 +817,206 @@ class TestDefaultConfigPath(unittest.TestCase):
         finally:
             if old is not None:
                 os.environ["CODEX_HOME"] = old
+
+
+class TestWindowsFloor(unittest.TestCase):
+    def test_parse_codex_version(self):
+        self.assertEqual(rcs.parse_codex_version("codex-cli 0.174.0\n"), (0, 174, 0))
+        self.assertEqual(rcs.parse_codex_version("codex-cli 0.175.2-alpha.3"), (0, 175, 2))
+        self.assertIsNone(rcs.parse_codex_version(""))
+        self.assertIsNone(rcs.parse_codex_version("codex-cli unknown"))
+
+    def test_floor_error(self):
+        self.assertEqual(rcs.windows_floor_error("codex-cli 0.174.0"), "")
+        self.assertEqual(rcs.windows_floor_error("codex-cli 0.200.1"), "")
+        self.assertIn("0.173.9", rcs.windows_floor_error("codex-cli 0.173.9"))
+        self.assertIn("0.174.0", rcs.windows_floor_error("codex-cli 0.137.0"))
+        self.assertIn("cannot read", rcs.windows_floor_error(""))
+
+
+class TestMainFloor(TempDirCase):
+    def _run(self, version_out, windows, extra=()):
+        argv = ["remote-codex-setup.py", "--server", "hub:9125",
+                "--teamster-dir", self.path("teamster")] + list(extra)
+        proc = mock.Mock(stdout=version_out.encode(), stderr=b"")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(rcs, "_is_windows", return_value=windows), \
+                mock.patch.object(rcs, "resolve_codex", return_value="codex"), \
+                mock.patch.object(rcs.subprocess, "run", return_value=proc), \
+                mock.patch.object(rcs, "default_config_path", return_value=self.path("c", "config.toml")), \
+                mock.patch.object(rcs, "write_mcp_servers") as mcp, \
+                mock.patch.object(rcs, "merge_codex_agents_md"), \
+                mock.patch.object(rcs, "write_hooks") as hooks, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rcs.main()
+        return rc, out.getvalue(), err.getvalue(), mcp, hooks
+
+    def test_windows_old_codex_refused_without_writing(self):
+        rc, out, err, mcp, hooks = self._run("codex-cli 0.173.0", True)
+        self.assertEqual(rc, rcs.EXIT_CODEX_REFUSED)
+        self.assertIn("CODEX_STATUS=refused", out)
+        self.assertIn("0.174.0", err)
+        mcp.assert_not_called()
+        hooks.assert_not_called()
+
+    def test_unreadable_version_message_says_what_to_do(self):
+        self.assertIn("codex --version", rcs.windows_floor_error(""))
+
+    def test_version_read_from_stderr_when_stdout_empty(self):
+        proc = mock.Mock(stdout=b"", stderr=b"codex-cli 0.174.0")
+        argv = ["remote-codex-setup.py", "--server", "h:1", "--teamster-dir", self.path("t"), "--check-only"]
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(rcs, "_is_windows", return_value=True), \
+                mock.patch.object(rcs, "resolve_codex", return_value="codex"), \
+                mock.patch.object(rcs.subprocess, "run", return_value=proc), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(rcs.main(), 0)
+
+    def test_windows_unreadable_version_refused(self):
+        rc, out, _, mcp, _ = self._run("", True)
+        self.assertEqual(rc, rcs.EXIT_CODEX_REFUSED)
+        mcp.assert_not_called()
+
+    def test_windows_at_floor_wires(self):
+        rc, out, _, mcp, hooks = self._run("codex-cli 0.174.0", True)
+        self.assertEqual(rc, 0)
+        self.assertIn("CODEX_STATUS=wired", out)
+        mcp.assert_called_once()
+        hooks.assert_called_once()
+
+    def test_posix_old_codex_unchanged(self):
+        rc, out, _, mcp, _ = self._run("codex-cli 0.137.0", False)
+        self.assertEqual(rc, 0)
+        self.assertIn("CODEX_STATUS=wired", out)
+        mcp.assert_called_once()
+
+    def test_launcher_path_argument_becomes_command_windows(self):
+        launcher = "C:\\teamster\\bin\\codex-hook.cmd"
+        _, _, _, _, hooks = self._run("codex-cli 0.174.0", True,
+                                      ["--hook-launcher-windows", launcher])
+        specs = hooks.call_args[0][1]
+        self.assertTrue(specs)
+        for spec in specs:
+            self.assertEqual(spec["command_windows"], launcher)
+
+
+class TestCheckOnly(TestMainFloor):
+    def test_check_only_writes_nothing_and_reports_wired(self):
+        rc, out, _, mcp, hooks = self._run("codex-cli 0.174.0", True, ["--check-only"])
+        self.assertEqual(rc, 0)
+        self.assertIn("CODEX_STATUS=wired", out)
+        mcp.assert_not_called()
+        hooks.assert_not_called()
+
+    def test_check_only_applies_floor(self):
+        rc, out, err, mcp, _ = self._run("codex-cli 0.150.0", True, ["--check-only"])
+        self.assertEqual(rc, rcs.EXIT_CODEX_REFUSED)
+        self.assertTrue(err.startswith("FLOOR:"))
+        mcp.assert_not_called()
+
+    def test_check_only_absent_codex_skips(self):
+        argv = ["remote-codex-setup.py", "--server", "h:1", "--teamster-dir", self.path("t"), "--check-only"]
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(rcs, "resolve_codex", return_value=""), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(rcs.main(), 0)
+        self.assertIn("CODEX_STATUS=skipped", out.getvalue())
+
+
+class TestUninstall(TempDirCase):
+    def _install(self):
+        home = self.path("home")
+        codex_home = os.path.join(home, ".codex")
+        tdir = self.path("teamster")
+        os.makedirs(os.path.join(tdir, "lib", "codex-plugin", "skills", "teamster-status"))
+        with open(os.path.join(tdir, "lib", "codex-plugin", "skills", "teamster-status", "SKILL.md"), "w") as f:
+            f.write("skill")
+        with open(os.path.join(tdir, "lib", "codex-plugin", "agents-protocol.md"), "w") as f:
+            f.write("## Getting Started with Teamster (Codex)\nprotocol body\n")
+        os.makedirs(codex_home)
+        config = os.path.join(codex_home, "config.toml")
+        with open(config, "w") as f:
+            f.write('model = "x"\n[mcp_servers.mine]\nurl = "http://mine"\n')
+        with open(os.path.join(codex_home, "AGENTS.md"), "w") as f:
+            f.write("operator notes\n")
+        specs = rcs.teamster_hook_specs(tdir, "/usr/bin/python3")
+        with mock.patch.object(rcs, "run_doctor_gate", return_value=rcs.DoctorResult(rcs.DOCTOR_OK, "")):
+            rcs.write_mcp_servers(config, "hub:9125")
+            rcs.write_otel_config(config, "production", "http://hub:4318/")
+            rcs.write_hooks(config, specs)
+        rcs.install_skills(os.path.join(tdir, "lib", "codex-plugin", "skills"), codex_home)
+        rcs.merge_codex_agents_md(tdir, codex_home)
+        return home, codex_home, tdir, config
+
+    def _uninstall(self, home, tdir):
+        argv = ["remote-codex-setup.py", "--server", "hub:9125", "--teamster-dir", tdir, "--uninstall"]
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": os.path.join(home, ".codex")}), \
+                mock.patch.object(rcs, "run_doctor_gate", return_value=rcs.DoctorResult(rcs.DOCTOR_OK, "")), \
+                contextlib.redirect_stdout(out):
+            rc = rcs.main()
+        return rc, out.getvalue()
+
+    def test_uninstall_removes_only_teamster_content(self):
+        home, codex_home, tdir, config = self._install()
+        self.assertIn("teamster:hooks", _read(config))
+        rc, out = self._uninstall(home, tdir)
+        self.assertEqual(rc, 0)
+        self.assertIn("CODEX_STATUS=removed", out)
+        content = _read(config)
+        self.assertNotIn("teamster:", content)
+        self.assertIn('model = "x"', content)
+        self.assertIn("[mcp_servers.mine]", content)
+        self.assertEqual(_read(os.path.join(codex_home, "AGENTS.md")).strip(), "operator notes")
+        self.assertFalse(os.path.exists(os.path.join(codex_home, "skills", "teamster-status")))
+
+    def test_legacy_text_uninstall_removes_exact_match(self):
+        home, codex_home, tdir, _ = self._install()
+        agents = os.path.join(codex_home, "AGENTS.md")
+        with open(agents, "w", encoding="utf-8") as f:
+            f.write("operator notes\n## Getting Started with Teamster (Codex)\nprotocol body\n")
+        rc, out = self._uninstall(home, tdir)
+        self.assertIn("CODEX_STATUS=removed", out)
+        self.assertEqual(_read(agents).strip(), "operator notes")
+
+    def test_version_skewed_delimited_block_removed(self):
+        home, codex_home, tdir, _ = self._install()
+        with open(os.path.join(tdir, "lib", "codex-plugin", "agents-protocol.md"), "w") as f:
+            f.write("## Getting Started with Teamster (Codex)\nNEW staged text\n")
+        rc, out = self._uninstall(home, tdir)
+        self.assertIn("CODEX_STATUS=removed", out)
+        self.assertEqual(_read(os.path.join(codex_home, "AGENTS.md")).strip(), "operator notes")
+
+    def test_legacy_mismatch_reports_partial_and_keeps_text(self):
+        home, codex_home, tdir, _ = self._install()
+        agents = os.path.join(codex_home, "AGENTS.md")
+        with open(agents, "w", encoding="utf-8") as f:
+            f.write("## Getting Started with Teamster (Codex)\nOLD text\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, out = self._uninstall(home, tdir)
+        self.assertEqual(rc, 0)
+        self.assertIn("CODEX_STATUS=partial", out)
+        self.assertIn("remove that section by hand", err.getvalue())
+        self.assertIn("OLD text", _read(agents))
+
+    def test_uninstall_is_idempotent(self):
+        home, _, tdir, config = self._install()
+        self._uninstall(home, tdir)
+        before = _read(config)
+        rc, out = self._uninstall(home, tdir)
+        self.assertEqual(rc, 0)
+        self.assertEqual(_read(config), before)
+        self.assertIn("CODEX_STATUS=removed", out)
+
+    def test_uninstall_without_codex_config_succeeds(self):
+        rc, out = self._uninstall(self.path("nohome"), self.path("nostage"))
+        self.assertEqual(rc, 0)
+        self.assertIn("CODEX_STATUS=removed", out)
 
 
 if __name__ == "__main__":

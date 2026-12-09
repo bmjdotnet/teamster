@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# DEPRECATED: superseded by teamster-statusline.py, which has no jq/curl dependency and
+# logs its failures. Installers now wire the .py. This file is kept for ONE release only
+# so a session that cached the old command path keeps rendering; delete it after that.
+# It is also the reference implementation test_statusline_port.py compares the port to.
 # teamster-statusline.sh — forwards Claude Code statusLine / subagentStatusLine
 # JSON to hookd's POST /context endpoint for exact, plan-aware context-window
 # sizing, then chains to any previously-configured statusLine command so the
@@ -20,22 +24,22 @@
 INPUT="$(cat)"
 [ -z "$INPUT" ] && exit 0
 
+have_jq=1
+command -v jq >/dev/null 2>&1 || have_jq=0
+
+# The session this payload describes is the one Claude Code names in it. Not
+# CLAUDE_CODE_SESSION_ID (it stays at the id the process started under after
+# the session continues as another) and not ~/.claude/current-session-id
+# (every Claude process on the host rewrites it). With no session id, nothing
+# is posted rather than another session's.
 SESSION_ID="${TEAMSTER_SESSION_ID:-}"
-if [ -z "$SESSION_ID" ]; then
-    # Prefer CLAUDE_CODE_SESSION_ID (per-session, set in every session's env)
-    # over current-session-id (shared file, racy between concurrent sessions).
-    SESSION_ID="${CLAUDE_CODE_SESSION_ID:-}"
-fi
-if [ -z "$SESSION_ID" ]; then
-    SESSION_ID="$(cat ~/.claude/current-session-id 2>/dev/null || true)"
+if [ -z "$SESSION_ID" ] && [ "$have_jq" = "1" ]; then
+    SESSION_ID="$(echo "$INPUT" | jq -r '.session_id // empty' 2>/dev/null || true)"
 fi
 AGENT_NAME="${TEAMSTER_AGENT_NAME:-}"
 HOST="${TEAMSTER_HOST:-$(hostname -s 2>/dev/null || echo unknown)}"
 HOOKD_URL="${TEAMSTER_HOOK_SERVER_URL:-http://localhost:9125/event}"
 CONTEXT_URL="${HOOKD_URL%/event}/context"
-
-have_jq=1
-command -v jq >/dev/null 2>&1 || have_jq=0
 have_curl=1
 command -v curl >/dev/null 2>&1 || have_curl=0
 

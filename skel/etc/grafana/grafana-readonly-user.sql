@@ -73,9 +73,13 @@ GRANT SELECT ON `__STORE_DB__`.`wms_journal`           TO '__GRAFANA_DB_USER__'@
 -- Outcome cost hierarchy (v42 migration). Materialized by rollup binary.
 GRANT SELECT ON `__STORE_DB__`.`outcome_cost_rollup`   TO '__GRAFANA_DB_USER__'@'%';
 
--- True-cost rollup (WP3 stage 1, v65 migration). Materialized by rollup
--- binary alongside outcome_cost_rollup above; feeds outcome-true-cost.json.
-GRANT SELECT ON `__STORE_DB__`.`outcome_true_cost_rollup` TO '__GRAFANA_DB_USER__'@'%';
+-- Outcome closure (v80 migration). Dollar-free (anchor, node) reachability,
+-- materialized by the rollup binary; inclusive cost is a join to
+-- outcome_cost_rollup above. Same precedent as archived_v1/v2: v80 RENAMEd
+-- outcome_true_cost_rollup to archived_v3_outcome_true_cost_rollup. Do NOT grant
+-- either name — granting a renamed table aborts the batch with ERROR 1146 and
+-- leaves grafana_ro uncreated.
+GRANT SELECT ON `__STORE_DB__`.`outcome_closure`          TO '__GRAFANA_DB_USER__'@'%';
 
 -- Recovery-pass evidence tables (migrations v35/v37/v38/v39). Audit trail for
 -- the attribution recovery passes; the "Last Sweep Activity" panel reads these.

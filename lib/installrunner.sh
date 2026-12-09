@@ -109,8 +109,8 @@ version_lt() {
     local i ai bi max=$(( ${#a[@]} > ${#b[@]} ? ${#a[@]} : ${#b[@]} ))
     for (( i=0; i<max; i++ )); do
         ai="${a[i]:-0}"; bi="${b[i]:-0}"
-        (( ai < bi )) && return 0
-        (( ai > bi )) && return 1
+        (( 10#$ai < 10#$bi )) && return 0
+        (( 10#$ai > 10#$bi )) && return 1
     done
     return 1
 }
@@ -131,6 +131,7 @@ PROMETHEUS_MODE=""    # --prometheus-mode=install|external|managed|none
 GRAFANA_MODE=""       # --grafana-mode=install|external|managed|none
 RELAY_MODE=""         # --relay-mode=none|install
 CODEX_MODE=""         # --codex-mode=install|none (unset = auto-detect)
+MAILBOX_CHANNEL=""    # --mailbox-channel=on|off (unset = keep the existing teamster.yaml values; a fresh install leaves the channel off)
 
 # Per-service endpoint flags
 STORE_DSN=""             # --store-dsn=<mysql://...>
@@ -143,6 +144,7 @@ GRAFANA_ENDPOINT=""      # --grafana-endpoint=<host:port-or-URL>
 OTELCOL_BUILD_FROM_SRC=0    # --otelcol-build-from-src
 PROMETHEUS_BUILD_FROM_SRC=0 # --prometheus-build-from-src
 GRAFANA_BUILD_FROM_SRC=0    # --grafana-build-from-src
+FORCE_DOWNLOAD=0            # --force-download: re-fetch prometheus/otelcol even when an installed binary already meets the version floor
 
 # Per-service config flags
 PROMETHEUS_RETENTION=""       # --prometheus-retention=<duration>
@@ -203,6 +205,8 @@ while [[ $# -gt 0 ]]; do
         --relay-mode)           require_value "$1" "${2-}"; RELAY_MODE="$2"; shift 2 ;;
         --codex-mode=*)         CODEX_MODE="${1#--codex-mode=}"; shift ;;
         --codex-mode)           require_value "$1" "${2-}"; CODEX_MODE="$2"; shift 2 ;;
+        --mailbox-channel=*)    MAILBOX_CHANNEL="${1#--mailbox-channel=}"; shift ;;
+        --mailbox-channel)      require_value "$1" "${2-}"; MAILBOX_CHANNEL="$2"; shift 2 ;;
         # --- per-service endpoint flags ---
         --store-dsn=*)          STORE_DSN="${1#--store-dsn=}"; shift ;;
         --store-dsn)            require_value "$1" "${2-}"; STORE_DSN="$2"; shift 2 ;;
@@ -218,6 +222,7 @@ while [[ $# -gt 0 ]]; do
         --otelcol-build-from-src)    OTELCOL_BUILD_FROM_SRC=1; shift ;;
         --prometheus-build-from-src) PROMETHEUS_BUILD_FROM_SRC=1; shift ;;
         --grafana-build-from-src)    GRAFANA_BUILD_FROM_SRC=1; shift ;;
+        --force-download)            FORCE_DOWNLOAD=1; shift ;;
         # --- per-service config flags ---
         --prometheus-retention=*) PROMETHEUS_RETENTION="${1#--prometheus-retention=}"; shift ;;
         --prometheus-retention)   require_value "$1" "${2-}"; PROMETHEUS_RETENTION="$2"; shift 2 ;;
@@ -268,6 +273,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --grafana-mode=MODE      grafana mode: none (default) | install | external | managed"
             echo "  --relay-mode=MODE        relay mode: none (default) | install"
             echo "  --codex-mode=MODE        codex wiring: auto-detect (default) | install | none"
+            echo "  --mailbox-channel=on|off mailbox waker channel (hub mode): writes mailbox.subscribe.enabled and mailbox.wake.mod"
+            echo "                           into teamster.yaml; unset keeps the existing values (a fresh install leaves it off)"
             echo ""
             echo "Per-service endpoint flags:"
             echo "  --store-dsn=DSN              MySQL DSN (mysql://user:pass@host:port/db)"
@@ -283,6 +290,9 @@ while [[ $# -gt 0 ]]; do
             echo "  --otelcol-build-from-src     Build otelcol-contrib from source instead of downloading"
             echo "  --prometheus-build-from-src  Build prometheus from source instead of downloading"
             echo "  --grafana-build-from-src     Build grafana from source instead of downloading"
+            echo "  --force-download             Re-download prometheus and otelcol-contrib even when the binary already"
+            echo "                               installed in DIR/bin reports a version at or above the pinned floor"
+            echo "                               (default: keep a present binary that meets the floor, newer included)"
             echo "  --prometheus-retention=DUR   Prometheus retention period (default: 365d)"
             echo "  --prometheus-retention-size=SIZE  Prometheus retention size cap (e.g. 50GB; default: none)"
             echo ""
@@ -367,6 +377,10 @@ if [[ "${RELAY_MODE:-none}" == "install" ]]; then
 fi
 [[ -n "$CODEX_MODE" ]] && [[ "$CODEX_MODE" != "install" && "$CODEX_MODE" != "none" ]] \
     && die "--codex-mode must be 'install' or 'none' (unset = auto-detect), got: $CODEX_MODE"
+[[ -n "$MAILBOX_CHANNEL" ]] && [[ "$MAILBOX_CHANNEL" != "on" && "$MAILBOX_CHANNEL" != "off" ]] \
+    && die "--mailbox-channel must be 'on' or 'off' (unset = keep existing), got: $MAILBOX_CHANNEL"
+[[ -n "$MAILBOX_CHANNEL" ]] && [[ "$HOOKD_MODE" == "external" ]] \
+    && die "--mailbox-channel configures a hub's hookd; it cannot be combined with --hookd-mode=external"
 [[ "$OTELCOL_BUILD_FROM_SRC" -eq 1 ]] && [[ "$OTELCOL_MODE" != "install" ]] \
     && die "--otelcol-build-from-src requires --otelcol-mode=install"
 [[ "$PROMETHEUS_BUILD_FROM_SRC" -eq 1 ]] && [[ "$PROMETHEUS_MODE" != "install" ]] \
@@ -378,6 +392,60 @@ fi
         && die "--hookd-mode=external cannot be combined with any --<service>-mode=install (no local hookd to supervise)"; \
 }
 
+# --- raw vs effective grafana-mode ---
+#
+# Two kinds of read, distinguished by QUESTION rather than by position in this
+# file. Getting that distinction wrong, or stating it positionally when it is not
+# positional, is how this comment's predecessors kept going stale.
+#
+# PROVENANCE reads ask "what did the operator actually pass?" and use raw
+# $GRAFANA_MODE. There are exactly four code sites: the --grafana-mode=external
+# endpoint requirement, the --grafana-build-from-src precondition and the
+# --hookd-mode=external exclusion (all three just above), plus the
+# `[[ -n "$GRAFANA_MODE" ]]` guard further down that forwards the flag to the Go
+# installer only when it was given.
+#
+# `grep -n '"\$GRAFANA_MODE"'` finds them — and also finds this paragraph, because
+# the sentence above quotes the guard it is describing. Expect one hit inside this
+# comment block; it is the comment matching itself, not a fifth site. Said here
+# rather than filtered out of the command on purpose: a sentence that describes
+# its own match cannot fall out of step with the command, whereas a
+# `grep -v '^ *[0-9]*:#'` filter is one more thing to keep true. Four predecessors
+# of this comment published a check that disagreed with the code; this is the fix
+# for the fifth.
+#
+# The forwarding guard is BELOW this assignment, which
+# is why this boundary is not a line in the file: defaulting it would forward
+# --grafana-mode=install when the operator named no mode, and defaulting the
+# build-from-src precondition would silently start a source build.
+#
+# DISPATCH reads ask "what mode are we in?" and use $GRAFANA_MODE_EFF, always.
+# An unset mode means install — the rest of the install already behaves that way,
+# and the Go installer defaults `GrafanaMode: "install"`
+# (internal/config/config.go:282).
+#
+# Normalising once, here, rather than writing `${GRAFANA_MODE:-install}` at each
+# site, for two reasons learned the hard way in this block:
+#
+#  1. `${GRAFANA_MODE:-install} == "external"` reads as though an unset mode might
+#     be external, which it never can be. One assignment says what is meant.
+#  2. It makes the invariant mechanically checkable. The obvious check,
+#     `grep -n 'GRAFANA_MODE' | grep -v ':-install'`, is LINE-granular: a line
+#     carrying one defaulted arm and one bare arm is filtered out entirely and
+#     reads clean. That blind spot hid a bare `external` arm on the
+#     grafana_ro provisioning gate below through two rounds of review, after two
+#     earlier revisions of that gate's comment had each claimed "no
+#     mode-dispatching read is bare" while documenting exceptions that were
+#     themselves wrong. With one name, the check is exact and needs no comment to
+#     mediate it:
+#
+#       grep -n '"\$GRAFANA_MODE"' lib/installrunner.sh   # must hit ONLY validation, above
+#       grep -n 'GRAFANA_MODE_EFF' lib/installrunner.sh   # every dispatch read
+#
+# $GRAFANA_MODE is final by this point: it is assigned only at its declaration
+# and by the two --grafana-mode flag branches, all of which precede validation.
+GRAFANA_MODE_EFF="${GRAFANA_MODE:-install}"
+
 # Bug #12 / tmp-relocation: keep Go's per-build tmp + cache out of /tmp
 # (often a 2GB tmpfs that the otelcol source build exhausts mid-make).
 # Use a basedir-local disposable area instead. Safe to rm -rf afterwards.
@@ -385,14 +453,187 @@ export GOTMPDIR="${BASEDIR}/.gotmp"
 export GOCACHE="${BASEDIR}/.gocache"
 mkdir -p "$GOTMPDIR" "$GOCACHE"
 
-# download_prometheus fetches the prometheus release binary and verifies SHA256.
+# installed_version prints the X.Y.Z version an already-installed third-party
+# binary reports, and returns non-zero if it cannot. "Present" here means the
+# binary EXECUTES and the first line of its combined stdout+stderr
+# `--version` output contains a parseable X.Y.Z; a file that merely exists
+# (-f/-x) is deliberately not evidence. That matters because the unconditional
+# download this gates is what self-heals a binary that is the wrong arch after
+# a host migration (uname -m picks the tarball) or truncated/corrupt: such a
+# file normally fails to exec or reports nothing, so it reads as absent and is
+# re-downloaded. (A foreign-arch binary that a registered binfmt_misc/qemu-user
+# handler CAN execute reports its version and is kept; this check cannot see
+# that.) Noise on stderr ahead of the version line makes the parse fail, which
+# fails safe into a download. Only the first line is parsed — prometheus's
+# later lines carry "go version go1.22.2", which would otherwise match. The
+# first dotted triple on that line is taken, so a suffix ("2.45.3+ds",
+# "0.156.0-rc1") and a leading "v" are ignored. A pre-release therefore compares
+# as its release number (rc1 of the floor satisfies the floor); a version with
+# fewer than three numeric parts parses as absent and is re-downloaded.
+installed_version() {
+    local bin="$1" out ver
+    # -f/-x are a cheap precondition, not the evidence: a non-executable file
+    # would fail the exec below anyway (rc 126 -> return 1), so dropping -x
+    # changes no outcome; it only spares an exec attempt and its error text.
+    [[ -f "$bin" && -x "$bin" ]] || return 1
+    out="$(timeout -k 2 10 "$bin" --version 2>&1)" || return 1
+    ver="$(printf '%s\n' "$out" | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+    [[ -n "$ver" ]] || return 1
+    printf '%s' "$ver"
+}
+
+# skip_download_if_present decides whether a pinned third-party download can be
+# skipped. Returns 0 (skip) only when the binary ALREADY INSTALLED at <installed>
+# executes and reports a version >= <floor>; every other outcome returns 1 and
+# the caller downloads exactly as it always did. The pin passed as <floor> is a
+# minimum, not an exact target: a newer installed binary is kept, never
+# downgraded. <installed> is $BASEDIR/bin/<name> (the real install), never
+# $BUILDDIR/<name>: the build dir is only a staging area and may hold a stale
+# binary from an earlier run. --force-download always returns 1.
+#
+# On skip, any stale staged copy at <staged> is removed. teamster-install
+# copies $BUILDDIR/<name> over $BASEDIR/bin/<name> whenever the staged file
+# exists (cmd/teamster-install/main.go, copyModeBinaries) and skips only
+# when it does not, so a leftover staged file from an earlier run would
+# otherwise overwrite the newer binary this function just decided to keep.
+#
+# <integrity_note> is printed verbatim so the operator can see what a skip
+# does and does not verify; nothing is recorded on disk.
+skip_download_if_present() {
+    local label="$1" installed="$2" floor="$3" staged="$4" integrity_note="$5" have
+    if [[ "$FORCE_DOWNLOAD" -eq 1 ]]; then
+        echo "  $label: --force-download given — downloading v${floor} regardless of what is installed"
+        dlog INFO install.bundle "skip check bypassed" "component=$label" "reason=force-download"
+        return 1
+    fi
+    if ! have="$(installed_version "$installed")"; then
+        if [[ -e "$installed" ]]; then
+            echo "  $label: $installed exists but did not run and report a version — treating it as absent, downloading v${floor}"
+            dlog WARN install.bundle "installed binary unusable" "component=$label" "path=$installed"
+        fi
+        return 1
+    fi
+    if version_lt "$have" "$floor"; then
+        echo "  $label: installed v${have} is below the v${floor} floor — downloading v${floor}"
+        dlog INFO install.bundle "installed below floor" "component=$label" "have=$have" "floor=$floor"
+        return 1
+    fi
+    rm -f "$staged"
+    echo ""
+    if [[ "$have" != "$floor" ]]; then
+        echo "  NOTE: $label v${have} is newer than the v${floor} pin and is kept; lowering a pin never downgrades an installed binary (use --force-download to install the pinned version)"
+    fi
+    echo "--- $label v${have} already installed at $installed (floor v${floor}) — skipping download, keeping the existing binary ---"
+    echo "  $integrity_note"
+    echo "  (re-run with --force-download to re-fetch it anyway)"
+    dlog INFO install.bundle "download skipped, existing binary kept" "component=$label" "have=$have" "floor=$floor" "path=$installed"
+    return 0
+}
+
+# die_download_failed ends the run when a download failed and no fallback was
+# taken, with a message that says the TRUE reason. <keep_rc> is
+# keep_existing_after_failed_download's return code: 1 = nothing serviceable is
+# installed, 2 = one is, but --force-download forbids using it. Exits with <rc>,
+# the failing command's own exit status, as errexit did before the fallback existed.
+die_download_failed() {
+    local label="$1" installed="$2" what="$3" rc="$4" keep_rc="$5"
+    if [[ "$keep_rc" -eq 2 ]]; then
+        echo "ERROR: $what. A usable installed $label exists at $installed, but --force-download forbids falling back to it; re-run without --force-download to keep it." >&2
+    else
+        echo "ERROR: $what, and there is no usable installed $label at $installed to fall back to." >&2
+    fi
+    # The helper's whole job is to end the run: never let a caller's 0 turn a
+    # fatal path into exit 0.
+    [[ "$rc" -ne 0 ]] || rc=1
+    exit "$rc"
+}
+
+# keep_existing_after_failed_download is the escape valve for a failed or unusable
+# FETCH, and is a different decision from skip_download_if_present: the skip says "no
+# download was needed"; this says "a download was needed, could not happen, and a
+# working binary is already here". Returns 0 (keep it, upgrade continues) only
+# when the binary already installed at <installed> passes the same evidence test
+# the skip uses (executes, reports a parseable version) and --force-download was
+# not given. Otherwise the caller fails as it always did, and the return code says
+# why so the error message can be true: 1 = nothing serviceable is installed;
+# 2 = a serviceable binary IS installed but --force-download forbids using it.
+# --force-download is the operator saying "do not trust what is installed", so
+# falling back to that binary would contradict the flag: a forced fetch that fails
+# stays fatal.
+#
+# A fallback exits 0. The alarm is on stderr only, so a caller that reads just the
+# exit status, or captures stdout without 2>&1, sees an ordinary success; the
+# stderr block below is the message that governs. (The "keeping existing" line that
+# teamster-install prints on stdout afterwards is only its copy loop noting that
+# nothing was staged; it is not the verdict.)
+#
+# The callers invoke this in exactly two situations, split by whether integrity
+# could be checked at all:
+#   - curl itself failed (network, DNS, proxy, an HTTP error such as a 504, a
+#     timeout, an auth redirect that curl -f rejects): no bytes to judge.
+#   - the download "succeeded" but tar cannot unpack it AND no SHA256 pin was
+#     checked. Without a pin, bad bytes and a bad fetch are indistinguishable in
+#     principle, and the observed instance is exactly this: a host logged out of
+#     GitHub gets an HTML login page with HTTP 200, so curl reports success and
+#     the body is not an archive. Aborting there blocks an upgrade of a host that
+#     already has a working component on a transient or auth-mediated failure.
+# The callers do NOT invoke it for a SHA256 mismatch (the bytes are provably
+# wrong: an integrity alarm, not an outage), nor for a tar failure after the SHA
+# matched (the bytes were verified, so failing to unpack them is a real defect
+# that falling back would hide). The extraction case is keyed on whether a pin was
+# actually checked, never on the component name, and it consumes the single
+# _sha_pinned value that also gated sha256sum. So filling in prometheus's
+# placeholder SHAs tightens it to the strict path with no further edit, but ONLY
+# because it flows through that one expression: a second copy of "is a pin
+# present" would keep saying "unpinned" after the placeholders are gone.
+#
+# The kept binary may be BELOW the floor, which the skip path never allows; that
+# is why the message is built to be unmistakable in install output read months
+# later and goes to stderr unconditionally. As with the skip, any stale staged
+# copy at <staged> is removed first, or teamster-install's copy loop would
+# overwrite the binary just kept.
+keep_existing_after_failed_download() {
+    local label="$1" installed="$2" floor="$3" staged="$4" why="$5" integrity_note="$6" have
+    have="$(installed_version "$installed")" || return 1
+    [[ "$FORCE_DOWNLOAD" -eq 0 ]] || return 2
+    rm -f "$staged"
+    {
+        echo ""
+        printf -- "${C_BOLD_RED}!!! DOWNLOAD FAILED, KEEPING THE EXISTING %s v%s (NOT A ROUTINE SKIP) !!!${C_RESET}\n" "$label" "$have"
+        echo "    Why:        $why"
+        echo "    Kept:       $installed (v${have})"
+        if version_lt "$have" "$floor"; then
+            echo "    Status:     BELOW the required floor v${floor}; this host will run an out-of-date $label"
+        else
+            echo "    Status:     at or above the floor v${floor}, but the pinned release could not be fetched or verified"
+        fi
+        echo "    Integrity:  NOT verified. $integrity_note"
+        echo "    To fix:     once the fetch can succeed, re-run the installer with --force-download."
+        echo "                That run aborts if the fetch still fails; it does not fall back again."
+        echo ""
+    } >&2
+    dlog WARN install.bundle "download failed, existing binary kept" "component=$label" "have=$have" "floor=$floor" "path=$installed" "why=$why"
+    return 0
+}
+
+# download_prometheus fetches the prometheus release binary and verifies SHA256,
+# unless a binary already installed under $BASEDIR/bin meets the version floor
+# (skip_download_if_present above).
 download_prometheus() {
     local builddir="$1"
+    # The pin is also the floor: an installed prometheus >= this version is kept.
     local version="2.51.2"
     # SHA256 of the release tarballs. Update when pinning a new version.
     # TODO(release): pin from actual release artifacts (https://github.com/prometheus/prometheus/releases)
     local sha256_linux_amd64="PLACEHOLDER_UPDATE_AT_PIN_TIME"
     local sha256_linux_arm64="PLACEHOLDER_UPDATE_AT_PIN_TIME"
+
+    # --prometheus-build-from-src is currently a no-op, so this skip has no
+    # build-from-source gate. Whoever wires that flag up must gate the skip on it
+    # as install_otelcol does, or the skip will precede the build decision.
+    skip_download_if_present prometheus "$BASEDIR/bin/prometheus" "$version" "$builddir/prometheus" \
+        "no SHA256 is pinned for prometheus, so a download would not have been integrity-checked either" \
+        && return 0
 
     local arch
     arch="$(uname -m)"
@@ -412,7 +653,17 @@ download_prometheus() {
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' RETURN
 
-    curl -fsSL --retry 3 -o "$tmp/$tarball" "$url"
+    local _curl_rc=0
+    curl -fsSL --retry 3 -o "$tmp/$tarball" "$url" || _curl_rc=$?
+    if [[ "$_curl_rc" -ne 0 ]]; then
+        local _keep_rc=0
+        keep_existing_after_failed_download prometheus "$BASEDIR/bin/prometheus" "$version" "$builddir/prometheus" \
+            "curl exited $_curl_rc fetching $url" \
+            "No SHA256 is pinned for prometheus, and this binary was not obtained or checked by this run." \
+            || _keep_rc=$?
+        [[ "$_keep_rc" -ne 0 ]] || return 0
+        die_download_failed prometheus "$BASEDIR/bin/prometheus" "failed to download prometheus v${version} from $url (curl exit $_curl_rc)" "$_curl_rc" "$_keep_rc"
+    fi
 
     # SHA256 verify — skipped when placeholder is still in place.
     local _expected_sha=""
@@ -420,14 +671,38 @@ download_prometheus() {
         amd64) _expected_sha="$sha256_linux_amd64" ;;
         arm64) _expected_sha="$sha256_linux_arm64" ;;
     esac
+    # _sha_pinned is THE answer to "was a pin present for this component on this
+    # arch": it is set here, once, in the same branch that runs sha256sum, and the
+    # extraction-failure handling below consumes it rather than re-deriving it. An
+    # arch with no sha256_<arch> (empty _expected_sha) is unpinned for this run
+    # even if another arch of the same component is pinned.
+    local _sha_pinned=0
     if [[ -n "$_expected_sha" && "$_expected_sha" != "PLACEHOLDER_UPDATE_AT_PIN_TIME" ]]; then
+        _sha_pinned=1
         echo "${_expected_sha}  $tmp/$tarball" | sha256sum --check --status \
             || { echo "ERROR: prometheus SHA256 mismatch" >&2; exit 1; }
     else
         echo "  WARNING: SHA256 not pinned for prometheus ${os_name}/${arch}; skipping integrity check"
     fi
 
-    tar -xzf "$tmp/$tarball" -C "$tmp" --strip-components=1 "prometheus-${version}.${os_name}-${arch}/prometheus"
+    local _tar_rc=0
+    tar -xzf "$tmp/$tarball" -C "$tmp" --strip-components=1 "prometheus-${version}.${os_name}-${arch}/prometheus" || _tar_rc=$?
+    if [[ "$_tar_rc" -ne 0 ]]; then
+        # Keyed on _sha_pinned, the SAME value that gated the sha256sum check
+        # above (set once, never re-derived), so the strict and loose branches
+        # cannot disagree about whether a pin was checked.
+        if [[ "$_sha_pinned" -eq 1 ]]; then
+            echo "ERROR: could not extract prometheus v${version} from $url (tar exit $_tar_rc). The SHA256 pin matched, so these are the pinned bytes and an extraction failure is a real defect, not a fetch problem; deliberately NOT falling back to the installed prometheus." >&2
+            exit "$_tar_rc"
+        fi
+        local _keep_rc=0
+        keep_existing_after_failed_download prometheus "$BASEDIR/bin/prometheus" "$version" "$builddir/prometheus" \
+            "the download succeeded but is not a usable archive (tar exit $_tar_rc) and no SHA256 pin exists to tell bad bytes from a bad fetch (e.g. a login or block page served with HTTP 200)" \
+            "No SHA256 is pinned for prometheus, and this binary was not obtained or checked by this run." \
+            || _keep_rc=$?
+        [[ "$_keep_rc" -ne 0 ]] || return 0
+        die_download_failed prometheus "$BASEDIR/bin/prometheus" "could not extract prometheus v${version} from $url (tar exit $_tar_rc); no SHA256 pin exists to tell bad bytes from a bad fetch" "$_tar_rc" "$_keep_rc"
+    fi
     cp "$tmp/prometheus" "$builddir/prometheus"
     chmod 0755 "$builddir/prometheus"
     echo "  prometheus v${version} staged to $builddir/prometheus"
@@ -453,6 +728,11 @@ install_otelcol() {
     # (`prometheus.WriteRequest`, still the default), compatible with the
     # bundled Prometheus 2.51.2 above. Full write-up + dual-runtime boot/traffic
     # proof: teamster-codex-kit research/evidence-round3/otelcol-temporality-bump/.
+    # All of the above was verified for 0.156.0 exactly. The install skip below
+    # treats this pin as a FLOOR, so any newer installed otelcol-contrib (and any
+    # newer installed prometheus) is kept against a config authored for these
+    # pins; it proves nothing about those versions. A pin bump should re-check
+    # that the config still loads on the versions the floor will now accept.
     local version="0.156.0"
     # SHA256 of the release tarballs, computed locally from the artifacts
     # downloaded over HTTPS, then cross-checked against the project's own
@@ -465,6 +745,15 @@ install_otelcol() {
     # self-downloaded tarball — not done here, flagged for a future pass.
     local sha256_amd64="ee70d7b1221be8a9cc4700f48bf985c04b1ab8aaeef24409fe79623849e2f9f2"
     local sha256_arm64="1f9afe1d245b4babbb4bcb7d6b57ba2836b3b23c5f61b38abc00ab461f049288"
+
+    # The pin is also the floor: an installed otelcol-contrib >= this version is
+    # kept. An explicit --otelcol-build-from-src is a request to build, so it
+    # never skips.
+    if [[ "$OTELCOL_BUILD_FROM_SRC" -eq 0 ]]; then
+        skip_download_if_present otelcol-contrib "$BASEDIR/bin/otelcol-contrib" "$version" "$builddir/otelcol-contrib" \
+            "NOTE: the existing otelcol-contrib is accepted by version only; the SHA256 pin below verifies downloads, so this binary's integrity is not checked on this path" \
+            && return 0
+    fi
 
     if [[ "$OTELCOL_BUILD_FROM_SRC" -eq 1 ]]; then
         echo ""
@@ -504,7 +793,17 @@ install_otelcol() {
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' RETURN
 
-    curl -fsSL --retry 3 -o "$tmp/$tarball" "$url"
+    local _curl_rc=0
+    curl -fsSL --retry 3 -o "$tmp/$tarball" "$url" || _curl_rc=$?
+    if [[ "$_curl_rc" -ne 0 ]]; then
+        local _keep_rc=0
+        keep_existing_after_failed_download otelcol-contrib "$BASEDIR/bin/otelcol-contrib" "$version" "$builddir/otelcol-contrib" \
+            "curl exited $_curl_rc fetching $url" \
+            "The SHA256 pin was not checked against this binary; it is accepted by version only." \
+            || _keep_rc=$?
+        [[ "$_keep_rc" -ne 0 ]] || return 0
+        die_download_failed otelcol-contrib "$BASEDIR/bin/otelcol-contrib" "failed to download otelcol-contrib v${version} from $url (curl exit $_curl_rc)" "$_curl_rc" "$_keep_rc"
+    fi
 
     # SHA256 verify — skipped when placeholder is still in place.
     local _expected_sha=""
@@ -512,14 +811,34 @@ install_otelcol() {
         amd64) _expected_sha="$sha256_amd64" ;;
         arm64) _expected_sha="$sha256_arm64" ;;
     esac
+    # _sha_pinned: see download_prometheus. Same single value, same rule.
+    local _sha_pinned=0
     if [[ -n "$_expected_sha" && "$_expected_sha" != "PLACEHOLDER_UPDATE_AT_PIN_TIME" ]]; then
+        _sha_pinned=1
         echo "${_expected_sha}  $tmp/$tarball" | sha256sum --check --status \
             || { echo "ERROR: otelcol-contrib SHA256 mismatch" >&2; exit 1; }
     else
         echo "  WARNING: SHA256 not pinned for otelcol-contrib ${os_name}/${arch}; skipping integrity check"
     fi
 
-    tar -xzf "$tmp/$tarball" -C "$tmp" "otelcol-contrib"
+    local _tar_rc=0
+    tar -xzf "$tmp/$tarball" -C "$tmp" "otelcol-contrib" || _tar_rc=$?
+    if [[ "$_tar_rc" -ne 0 ]]; then
+        # Keyed on _sha_pinned, the SAME value that gated the sha256sum check
+        # above (set once, never re-derived), so the strict and loose branches
+        # cannot disagree about whether a pin was checked.
+        if [[ "$_sha_pinned" -eq 1 ]]; then
+            echo "ERROR: could not extract otelcol-contrib v${version} from $url (tar exit $_tar_rc). The SHA256 pin matched, so these are the pinned bytes and an extraction failure is a real defect, not a fetch problem; deliberately NOT falling back to the installed otelcol-contrib." >&2
+            exit "$_tar_rc"
+        fi
+        local _keep_rc=0
+        keep_existing_after_failed_download otelcol-contrib "$BASEDIR/bin/otelcol-contrib" "$version" "$builddir/otelcol-contrib" \
+            "the download succeeded but is not a usable archive (tar exit $_tar_rc) and no SHA256 pin exists to tell bad bytes from a bad fetch (e.g. a login or block page served with HTTP 200)" \
+            "The SHA256 pin was not checked against this binary; it is accepted by version only." \
+            || _keep_rc=$?
+        [[ "$_keep_rc" -ne 0 ]] || return 0
+        die_download_failed otelcol-contrib "$BASEDIR/bin/otelcol-contrib" "could not extract otelcol-contrib v${version} from $url (tar exit $_tar_rc); no SHA256 pin exists to tell bad bytes from a bad fetch" "$_tar_rc" "$_keep_rc"
+    fi
     cp "$tmp/otelcol-contrib" "$builddir/otelcol-contrib"
     chmod 0755 "$builddir/otelcol-contrib"
     echo "  otelcol-contrib v${version} staged to $builddir/otelcol-contrib"
@@ -1166,14 +1485,29 @@ if [[ "$HOOKD_MODE" == "external" ]]; then
     cp "$REPO/skel/lib/scripts/token-scraper.py" "$BASEDIR/bin/token-scraper"
     chmod +x "$BASEDIR/bin/token-scraper"
 
-    cp -r "$REPO/skel/lib/plugin"         "$BASEDIR/lib/"
-    cp -r "$REPO/skel/lib/.claude-plugin"  "$BASEDIR/lib/"
+    # Replace, don't overlay: cp -r over an old install keeps files the repo
+    # has since dropped (stale skill references agents would still read).
+    mirror_owned_dir() {
+        local src="$1" dst="$2"
+        [[ -n "$src" && -n "$dst" && "$dst" != "/" && -d "$src" ]] \
+            || { echo "ERROR: mirror_owned_dir: bad src=$src dst=$dst"; exit 1; }
+        local next="$dst.new.$$" prev="$dst.old.$$"
+        rm -rf "$next" "$prev"
+        cp -r "$src" "$next"
+        if [[ -e "$dst" ]]; then mv "$dst" "$prev"; fi
+        mv "$next" "$dst"
+        rm -rf "$prev"
+    }
+    mirror_owned_dir "$REPO/skel/lib/plugin"        "$BASEDIR/lib/plugin"
+    mirror_owned_dir "$REPO/skel/lib/.claude-plugin" "$BASEDIR/lib/.claude-plugin"
 
     # Codex remote support (WP-R4c parity with install-remote.sh). Staged
     # unconditionally — remote-codex-setup.py probes for the codex CLI itself
     # and no-ops (CODEX_STATUS=skipped) when it's absent or --codex-mode=none.
     cp "$REPO/skel/lib/scripts/codex-scraper.py" "$BASEDIR/bin/codex-scraper"
     chmod +x "$BASEDIR/bin/codex-scraper"
+    cp "$REPO/skel/lib/scripts/codex-context-subscriber.py" "$BASEDIR/bin/codex-context-subscriber"
+    chmod +x "$BASEDIR/bin/codex-context-subscriber"
     # codex-hook.py + teamster.py ship together in lib/hook/ (codex-hook.py
     # imports teamster.py as a same-directory module) — a SECOND copy of
     # teamster.py from the one already staged (renamed, executable) at
@@ -1182,13 +1516,24 @@ if [[ "$HOOKD_MODE" == "external" ]]; then
     cp "$REPO/skel/lib/hook/codex-hook.py" "$BASEDIR/lib/hook/codex-hook.py"
     cp "$REPO/skel/lib/hook/teamster.py"   "$BASEDIR/lib/hook/teamster.py"
     cp "$REPO/skel/lib/scripts/remote-codex-setup.py" "$BASEDIR/lib/scripts/remote-codex-setup.py"
-    cp -r "$REPO/skel/lib/codex-plugin"    "$BASEDIR/lib/"
+    mirror_owned_dir "$REPO/skel/lib/codex-plugin"  "$BASEDIR/lib/codex-plugin"
 
     cp "$REPO/skel/lib/scripts/remote-setup.sh" "$BASEDIR/lib/scripts/remote-setup.sh"
     chmod +x "$BASEDIR/lib/scripts/remote-setup.sh"
+    # CLAUDE.md protocol block for remote-setup.sh step 4: the checked-in copy
+    # of what the hub installer renders (no Go here to render it), pinned
+    # equal by TestClaudeMDBundleFileIsCurrent.
+    cp "$REPO/skel/lib/claude-md-block.json" "$BASEDIR/lib/claude-md-block.json"
+    cp "$REPO/skel/lib/scripts/claude-md-merge.py" "$BASEDIR/lib/scripts/claude-md-merge.py"
+    # Claude Code floor for the plugin's hooks/ module (remote-setup.sh step 2b).
+    cp "$REPO/skel/lib/claude-mod-floor" "$BASEDIR/lib/claude-mod-floor"
+    cp "$REPO/skel/lib/scripts/mod-floor.py" "$BASEDIR/lib/scripts/mod-floor.py"
+    # remote-setup.sh points statusLine here (parity with install-remote.sh).
+    cp "$REPO/skel/lib/scripts/teamster-statusline.py" "$BASEDIR/lib/scripts/teamster-statusline.py"
+    chmod +x "$BASEDIR/lib/scripts/teamster-statusline.py"
 
     # Stamp VERSION so the Python hook client reports the correct version
-    TEAMSTER_VERSION="$(cd "$REPO" && git describe --tags --dirty 2>/dev/null || cat "$REPO/VERSION" 2>/dev/null || echo dev)"
+    TEAMSTER_VERSION="$(cd "$REPO" && git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null || cat "$REPO/VERSION" 2>/dev/null || echo dev)"
     printf '%s\n' "$TEAMSTER_VERSION" > "$BASEDIR/VERSION"
     # Clean stale skill directories from prior installs
     rm -rf "$BASEDIR/lib/plugin/skills/init" "$BASEDIR/lib/plugin/skills/muster" 2>/dev/null || true
@@ -1204,7 +1549,7 @@ if [[ "$HOOKD_MODE" == "external" ]]; then
     # $HOOKD_ENDPOINT — there is no local filesystem path to the hub's config
     # to probe. Auto-detect-only for Codex OTEL wiring in this topology; a
     # codex-less host or --codex-mode=none installs unaffected either way.
-    bash "$BASEDIR/lib/scripts/remote-setup.sh" --server "$HOOKD_ENDPOINT" --codex-mode "${CODEX_MODE:-auto}"
+    bash "$BASEDIR/lib/scripts/remote-setup.sh" --server "$HOOKD_ENDPOINT" --codex-mode "${CODEX_MODE:-auto}" --basedir "$BASEDIR"
 
     echo ""
     echo "--- Verifying hook path ---"
@@ -1212,6 +1557,7 @@ if [[ "$HOOKD_MODE" == "external" ]]; then
     echo '{"hook_event_name":"install-verify","session_id":"local-install"}' \
         | TEAMSTER_HOOK_SERVER_URL="http://$HOOKD_ENDPOINT/event" \
           TEAMSTER_HOST="$SHORT_HOST" \
+          TEAMSTER_BASEDIR="$BASEDIR" \
           "$BASEDIR/bin/teamster"
     echo "  Verify on hub: feed | grep install-verify"
 
@@ -1236,7 +1582,10 @@ echo ""
 # the APT PACKAGE name. They differ for golang-go (binary is `go`) — without
 # this split, command -v golang-go always failed and apt was invoked every
 # run (a no-op, but misleading: "Pre-reqs installed: golang-go" on every run).
-APT_PREREQS=(curl tar unzip git make golang-go)
+# sqlite3: `teamster backup` shells out to it for grafana.db (the pre-upgrade backup
+# below runs before anything else could install it). jq: kept as a pre-req while the
+# old teamster-statusline.sh may still be wired on hosts not yet re-installed.
+APT_PREREQS=(curl tar unzip git make golang-go sqlite3 jq)
 declare -A APT_PKG_BIN=([golang-go]=go)
 APT_MISSING=()
 for _pkg in "${APT_PREREQS[@]}"; do
@@ -1262,7 +1611,7 @@ if [[ "${#APT_MISSING[@]}" -gt 0 ]]; then
     fi
     echo "  Pre-reqs installed: ${APT_MISSING[*]}"
 else
-    echo "All apt pre-reqs satisfied (curl, tar, git, make, golang-go)"
+    echo "All apt pre-reqs satisfied (${APT_PREREQS[*]})"
     dlog INFO install.apt "all pre-reqs satisfied" "checked=${APT_PREREQS[*]}"
 fi
 unset _pkg _bin _rc
@@ -1646,10 +1995,29 @@ printf -- "${C_BOLD_CYAN}--- Compiling ---${C_RESET}\n"
 dlog INFO install.compile "start" "builddir=$BUILDDIR"
 mkdir -p "$BUILDDIR"
 
-# Derive the single version source. A tagged tree: git describe decorates the
-# nearest tag (e.g. 0.1.0, or 0.1.0-3-gabc123-dirty) and that wins. A tagless
-# tree (a fresh public clone): git describe --tags WITHOUT --always returns
-# empty, so we fall back to the committed VERSION floor (e.g. 0.1.0), then "dev".
+# Derive the single version source. In practice TODAY the committed VERSION file is
+# the sole source on every tree: no tag matching v<digit>* exists anywhere — 145
+# tags locally, zero of them version-shaped, and zero tags of any kind on the public
+# remote — so `git describe` below returns empty everywhere and the fallback always
+# fires. The describe arm is for when a release IS tagged: it then decorates the
+# nearest v<digit>* tag (e.g. v0.1.0, or v0.1.0-3-gabc123-dirty) and that wins over
+# the file. Both arms are kept because the release process intends tags (`tm
+# explain`: v* tags may reach the public remote) even though none have yet.
+#
+# --match 'v[0-9]*' is load-bearing, not cosmetic. This repo's dev flow tags
+# prolifically in namespaces that are NOT versions — wt-archive/<branch> for every
+# folded worktree and pre-publish/<sha>-<ts> for every publish — and an unfiltered
+# `git describe --tags` takes the nearest tag of ANY shape. Measured on
+# release/v0.3.2 before this filter existed: the derivation returned
+# `wt-archive/team-name-fix-15-g119248c`, which was then stamped into every binary's
+# --version, written to $BASEDIR/VERSION (and pushed from there to every enrolled
+# remote), read by the three Python components that resolve their own version from
+# that file (the hook client skel/lib/hook/teamster.py:106 and the two scrapers
+# skel/lib/scripts/token-scraper.py:41 and codex-scraper.py:66), and exported as the
+# `version` label of the teamster_build_info metric. It worked on earlier releases
+# only by accident: no tag happened to be an ancestor of main, so describe failed
+# and the VERSION fallback fired. The filter makes a non-version tag unusable as a
+# version at EVERY commit, which the fallback alone cannot do.
 # --always is deliberately omitted: it would emit a bare commit hash on a tagless
 # tree, never empty, silently bypassing the VERSION floor. The commit hash is
 # stamped separately from git rev-parse below, so dropping --always loses nothing.
@@ -1663,7 +2031,7 @@ mkdir -p "$BUILDDIR"
 # and exports the values it already resolved at the source instead. Unset
 # for every other caller, so `${VAR:-...}` falls straight through to the
 # original derivation — byte-for-byte unchanged behavior.
-TEAMSTER_VERSION="${TEAMSTER_VERSION:-$(cd "$REPO" && git describe --tags --dirty 2>/dev/null || true)}"
+TEAMSTER_VERSION="${TEAMSTER_VERSION:-$(cd "$REPO" && git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null || true)}"
 [[ -z "$TEAMSTER_VERSION" ]] && TEAMSTER_VERSION="$(cat "$REPO/VERSION" 2>/dev/null || echo dev)"
 TEAMSTER_COMMIT="${TEAMSTER_COMMIT:-$(cd "$REPO" && git rev-parse --short HEAD 2>/dev/null || echo none)}"
 TEAMSTER_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1695,7 +2063,7 @@ if [[ "${OTELCOL_MODE:-install}" == "install" ]]; then
     install_otelcol "$BUILDDIR"
     dtrace install.bundle "<<" install_otelcol
 fi
-if [[ "${GRAFANA_MODE:-install}" == "install" ]]; then
+if [[ "$GRAFANA_MODE_EFF" == "install" ]]; then
     dtrace install.bundle ">>" install_grafana
     install_grafana "$BUILDDIR"
     dtrace install.bundle "<<" install_grafana
@@ -1830,6 +2198,7 @@ INSTALL_FLAGS=(--basedir="$BASEDIR" --repo="$REPO" --builddir="$BUILDDIR")
 [[ -n "$RELAY_TARGET" ]]         && INSTALL_FLAGS+=(--relay-target="$RELAY_TARGET")
 [[ -n "$REPL_PUSH_REMOTE" ]]    && INSTALL_FLAGS+=(--repl-push-remote="$REPL_PUSH_REMOTE")
 [[ -n "$CODEX_MODE" ]]          && INSTALL_FLAGS+=(--codex-mode="$CODEX_MODE")
+[[ -n "$MAILBOX_CHANNEL" ]]     && INSTALL_FLAGS+=(--mailbox-channel="$MAILBOX_CHANNEL")
 dlog INFO install.subproc "exec teamster-install" "cmd=$(printf '%q ' "$BUILDDIR/teamster-install" "${INSTALL_FLAGS[@]}")"
 if "$BUILDDIR/teamster-install" "${INSTALL_FLAGS[@]}"; then
     dlog INFO install.subproc "teamster-install done" "rc=0"
@@ -2244,7 +2613,7 @@ fi
 
 # grafana supervisor-group unit (anchor for scripts/test-installrunner-masking.sh)
 if [[ "$WIRE" -eq 1 ]] && [[ "$HOOKD_READ_ONLY" -eq 0 ]] && [[ "$HOOKD_MODE" != "supervisor" ]] && \
-   [[ "$HOOKD_MODE" != "external" ]] && [[ "${GRAFANA_MODE:-install}" == "install" ]] && \
+   [[ "$HOOKD_MODE" != "external" ]] && [[ "$GRAFANA_MODE_EFF" == "install" ]] && \
    command -v systemctl &>/dev/null; then
     GRAFANA_SVC_SRC="$BASEDIR/etc/teamster-grafana.service"
     if [[ -f "$GRAFANA_SVC_SRC" ]]; then
@@ -2530,7 +2899,34 @@ fi
 # supervisor — the StoreDSN account lacks CREATE USER under managed mode. Runs
 # after migrations so the schema/tables the GRANT targets exist. Non-fatal: a
 # failure prints an actionable manual step (no silent skip).
-if [[ "$GRAFANA_MODE" == "install" || "$GRAFANA_MODE" == "external" ]] && [[ -n "${MIGRATE_DSN:-}" ]] && [[ "$WIRE" -eq 1 ]]; then
+#
+# $GRAFANA_MODE_EFF, not $GRAFANA_MODE: see the raw-vs-effective note at that
+# variable's assignment, which is the single authority on the distinction. This
+# gate is a DISPATCH read, so it uses the effective mode; an unset mode means
+# install.
+#
+# On a fresh `lib/installrunner.sh --basedir=... --wire` with no --grafana-mode,
+# `install_grafana` runs and the Go installer provisions the datasource and every
+# dashboard, while this gate skipped — leaving Grafana up, panels provisioned, and
+# no grafana_ro at all, so every panel returns ERROR 1142. Permanently: nothing
+# later heals it. v0.4.0 is the release that makes it visible rather than merely
+# stale, because outcome_closure is a NEW grant.
+#
+# Do not reintroduce a condition keyed on $BASEDIR/var/grafana/grafana_ro_password.
+# It looks like a sound "already provisioned" signal — it is written only after a
+# GRANT succeeds — but it fails twice: it cannot exist on a fresh install, which is
+# the case above; and `_ro_fail` (in provision_grafana_ro above) deletes it on a
+# confirmed GRANT failure, so a gate keyed on it erases its own trigger and can
+# never fire again on that host.
+#
+# Constructs are named rather than line-cited on purpose: the first draft of this
+# comment cited five line numbers and every one of them was stale the moment the
+# comment was inserted, because the comment shifted the lines it pointed at.
+#
+# An explicit --grafana-mode=none or =managed still skips, which is correct: those
+# are the modes where this host's Grafana is not ours to wire a DB user for.
+if [[ -n "${MIGRATE_DSN:-}" ]] && [[ "$WIRE" -eq 1 ]] \
+   && [[ "$GRAFANA_MODE_EFF" == "install" || "$GRAFANA_MODE_EFF" == "external" ]]; then
     echo ""
     printf -- "${C_BOLD_WHITE}--> Provisioning Grafana read-only DB user...${C_RESET}\n"
     provision_grafana_ro "$MIGRATE_DSN" "$BASEDIR" || true
@@ -2705,7 +3101,7 @@ fi
 # with any freshly-staged plugin loaded — surface that explicitly here rather
 # than re-invoking `teamster start` a second time. An external/shared grafana
 # is handled separately above (reload-only, never restarted by Teamster).
-if [[ "$WIRE" -eq 1 ]] && [[ "${GRAFANA_MODE:-install}" == "install" ]] && [[ "$SUPERVISOR_WAS_RUNNING" -eq 1 ]]; then
+if [[ "$WIRE" -eq 1 ]] && [[ "$GRAFANA_MODE_EFF" == "install" ]] && [[ "$SUPERVISOR_WAS_RUNNING" -eq 1 ]]; then
     printf -- "${C_GREEN}    staged grafana plugins loaded${C_RESET}\n"
 fi
 
@@ -2722,7 +3118,7 @@ printf -- "${C_BOLD_CYAN}=== Install complete ===${C_RESET}\n"
 # at all (no --grafana-port flag; GRAFANA_ENDPOINT isn't required there), so
 # it falls back to a generic pointer instead of guessing.
 GRAFANA_PORT=""
-if [[ "$GRAFANA_MODE" == "install" ]]; then
+if [[ "$GRAFANA_MODE_EFF" == "install" ]]; then
     GRAFANA_PORT=$(python3 -c "
 import json
 try:
@@ -2742,9 +3138,31 @@ echo ""
 printf -- "${C_BOLD_WHITE}  2. Use /teamster:start${C_RESET} at the beginning of each work session.\n"
 printf -- "     It sets up cost tracking and picks team vs solo mode.\n"
 echo ""
-if [[ "$GRAFANA_MODE" == "install" || "$GRAFANA_MODE" == "managed" ]]; then
+if [[ "$GRAFANA_MODE_EFF" == "install" || "$GRAFANA_MODE_EFF" == "external" || "$GRAFANA_MODE_EFF" == "managed" ]]; then
     printf -- "${C_BOLD_WHITE}  3. View your dashboards${C_RESET} at:\n"
-    if [[ -n "$GRAFANA_PORT" ]]; then
+    # external is tested FIRST, before the port branch. It would currently fall
+    # through to the generic arm anyway (GRAFANA_PORT is only ever set in the
+    # install branch above), but relying on that would couple this branch to the
+    # port block's condition — and it also must not reach the admin/admin line
+    # below, which is advice about the Grafana WE install, not about the
+    # operator's existing one.
+    #
+    # The endpoint is printed bare, with no path appended and no port. Bare
+    # because an operator-supplied endpoint may already carry a path (a reverse
+    # proxy at https://host/grafana) or already end in /dashboards, and telling
+    # those apart means parsing a URL to decide what to concatenate — more
+    # machinery, and more ways to be wrong, than the navigation wording the
+    # managed arm already uses for exactly this reason. No port because
+    # GRAFANA_PORT is an install-mode value read from settings.json; for external
+    # the endpoint is the whole answer. --grafana-mode=external dies without
+    # --grafana-endpoint during flag validation, so this is never empty.
+    #
+    # Passed as a printf ARGUMENT rather than interpolated into the format
+    # string: an operator URL can legitimately contain percent-encoding
+    # (%20, %2F), which printf would read as a conversion specifier.
+    if [[ "$GRAFANA_MODE_EFF" == "external" ]]; then
+        printf -- "     ${C_CYAN}%s${C_RESET} → Dashboards → Teamster\n" "$GRAFANA_ENDPOINT"
+    elif [[ -n "$GRAFANA_PORT" ]]; then
         printf -- "     ${C_CYAN}http://${SHORT_HOST}:${GRAFANA_PORT}/dashboards${C_RESET}\n"
         printf -- "     Login with ${C_BOLD_WHITE}admin/admin${C_RESET} — change the password on first login.\n"
     else

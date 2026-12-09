@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/bmjdotnet/teamster/internal/store"
 )
 
 func writeTranscriptLines(t *testing.T, path string, lines []map[string]any) {
@@ -236,7 +238,7 @@ func TestFindTranscriptPathLead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := findTranscriptPath("sess-123", "")
+	got, err := findTranscriptPath("sess-123", "", "", "")
 	if err != nil {
 		t.Fatalf("findTranscriptPath: %v", err)
 	}
@@ -245,7 +247,7 @@ func TestFindTranscriptPathLead(t *testing.T) {
 	}
 }
 
-func TestFindTranscriptPathSubagentMatchesByMetaAgentType(t *testing.T) {
+func TestFindTranscriptPathSubagentByRosterAgentID(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
@@ -253,21 +255,33 @@ func TestFindTranscriptPathSubagentMatchesByMetaAgentType(t *testing.T) {
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Two candidates: one for "engine", one for "store" — must match the
-	// right one via .meta.json, not by guessing the filename.
 	enginePath := filepath.Join(subDir, "agent-axyz123.jsonl")
 	storePath := filepath.Join(subDir, "agent-aabc999.jsonl")
 	os.WriteFile(enginePath, []byte("{}\n"), 0o644)
 	os.WriteFile(storePath, []byte("{}\n"), 0o644)
-	os.WriteFile(filepath.Join(subDir, "agent-axyz123.meta.json"), []byte(`{"agentType":"engine"}`), 0o644)
-	os.WriteFile(filepath.Join(subDir, "agent-aabc999.meta.json"), []byte(`{"agentType":"store"}`), 0o644)
 
-	got, err := findTranscriptPath("sess-lead", "@engine")
-	if err != nil {
-		t.Fatalf("findTranscriptPath: %v", err)
+	got, err := findTranscriptPath("sess-lead", "@engine", "axyz123", store.BackendInProcess)
+	if err != nil || got != enginePath {
+		t.Fatalf("findTranscriptPath(@engine) = %q, %v; want %q", got, err, enginePath)
 	}
-	if got != enginePath {
-		t.Errorf("findTranscriptPath(@engine) = %q, want %q", got, enginePath)
+	if _, err := findTranscriptPath("sess-lead", "@engine", "", store.BackendInProcess); err == nil {
+		t.Error("a non-lead row without an agent_id must not resolve a transcript")
+	}
+}
+
+// A pane teammate's transcript is its own session's top-level file.
+func TestFindTranscriptPathPaneTeammate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	projDir := filepath.Join(home, ".claude", "projects", "-mnt-ai-gh")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	panePath := filepath.Join(projDir, "sess-pane.jsonl")
+	os.WriteFile(panePath, []byte("{}\n"), 0o644)
+	got, err := findTranscriptPath("sess-pane", "@store", "", store.BackendPane)
+	if err != nil || got != panePath {
+		t.Fatalf("findTranscriptPath(pane) = %q, %v; want %q", got, err, panePath)
 	}
 }
 
@@ -275,7 +289,7 @@ func TestFindTranscriptPathNotFound(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	if _, err := findTranscriptPath("no-such-session", ""); err == nil {
+	if _, err := findTranscriptPath("no-such-session", "", "", ""); err == nil {
 		t.Error("expected an error for a session with no local transcript (e.g. remote or Codex session)")
 	}
 }
@@ -285,7 +299,7 @@ func TestCompositionTrackerUpdateReturnsNilWithoutTranscript(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	tracker := newCompositionTracker()
-	if got := tracker.Update("no-such-session", ""); got != nil {
+	if got := tracker.Update("no-such-session", "", "", ""); got != nil {
 		t.Errorf("Update() = %v, want nil (no transcript found)", *got)
 	}
 }
@@ -302,7 +316,7 @@ func TestCompositionTrackerUpdateProducesJSON(t *testing.T) {
 	writeTranscriptLines(t, sessPath, asstTurn("msg_A", "req_A", 100, "some assistant text here", "Bash", "ls -la", "tool_1"))
 
 	tracker := newCompositionTracker()
-	got := tracker.Update("sess-123", "")
+	got := tracker.Update("sess-123", "", "", "")
 	if got == nil {
 		t.Fatal("Update() = nil, want a composition JSON string")
 	}

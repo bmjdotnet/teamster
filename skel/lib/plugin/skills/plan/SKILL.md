@@ -69,7 +69,7 @@ After approval:
    follows — `wms_claimWorkUnit` hands this brief back to the agent when it
    claims the unit.
 3. Send a short pointer via SendMessage: the WorkUnit id, and the
-   instruction "your FIRST action is `wms_claimWorkUnit('<id>')`" — this
+   instruction "your FIRST action is `wms_claimWorkUnit(id=<id>)`" — this
    returns the brief and transitions the unit to `active` atomically, and
    requests a focus interval alongside it (hookd opens it asynchronously,
    best-effort; it may decline). Point the agent at

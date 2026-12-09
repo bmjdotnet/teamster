@@ -95,9 +95,11 @@ func TestResolverSeedPricesLikeEmbeddedTables(t *testing.T) {
 	models = append(models, "o3", "claude-unknown-model", "gpt-5.2-codex")
 
 	captureWarns(t)
+	// After the v2 delta's correction instant, so every card row compared is current.
+	at := store.ModelPricingV2CorrectionAt.Add(24 * time.Hour)
 	for _, model := range models {
 		runtime := runtimeFor(model)
-		got := r.Price(ctx, runtime, model, rTime0, testTokens)
+		got := r.Price(ctx, runtime, model, at, testTokens)
 		want := ComputeCost(model, testTokens.Input, testTokens.Output, testTokens.CacheRead, testTokens.CacheWrite5m, testTokens.CacheWrite1h)
 		if !close12(got.CostUSD, want) {
 			t.Errorf("%s: store-backed %v != embedded %v (source %s)", model, got.CostUSD, want, got.Source)
@@ -380,9 +382,11 @@ func TestResolverSonnet55ResolvesViaItsOwnRow(t *testing.T) {
 	if err := r.Refresh(ctx); err != nil {
 		t.Fatalf("Refresh: %v", err)
 	}
-	five := r.Price(ctx, "claude_code", "claude-sonnet-5", rTime0, testTokens)
-	fiveFive := r.Price(ctx, "claude_code", "claude-sonnet-5-5", rTime0, testTokens)
-	dated := r.Price(ctx, "claude_code", "claude-sonnet-5-5-20261101", rTime0, testTokens)
+	// No cache reads: sonnet-5-5's cache-read rate ($0.10) differs from sonnet-5's ($0.20); every other bucket is equal.
+	tk := Tokens{Input: 1000, Output: 500, CacheWrite5m: 100, CacheWrite1h: 50}
+	five := r.Price(ctx, "claude_code", "claude-sonnet-5", rTime0, tk)
+	fiveFive := r.Price(ctx, "claude_code", "claude-sonnet-5-5", rTime0, tk)
+	dated := r.Price(ctx, "claude_code", "claude-sonnet-5-5-20261101", rTime0, tk)
 	if fiveFive.Source != SourceStore || five.RateID == 0 || fiveFive.RateID == five.RateID {
 		t.Errorf("sonnet-5-5 rate id %d vs sonnet-5 %d: want distinct rows", fiveFive.RateID, five.RateID)
 	}
@@ -390,6 +394,62 @@ func TestResolverSonnet55ResolvesViaItsOwnRow(t *testing.T) {
 		t.Errorf("dated sonnet-5-5 id resolved row %d, want sonnet-5-5's row %d (longest prefix)", dated.RateID, fiveFive.RateID)
 	}
 	if !close12(fiveFive.CostUSD, five.CostUSD) {
-		t.Errorf("sonnet-5-5 $%v != sonnet-5 $%v: the published rates are equal today", fiveFive.CostUSD, five.CostUSD)
+		t.Errorf("sonnet-5-5 $%v != sonnet-5 $%v: every bucket but cache read is equal", fiveFive.CostUSD, five.CostUSD)
+	}
+}
+
+// The 2026-12 delta closes the v73 sonnet-5-5 row at the correction instant:
+// history before it resolves to a shadowing $0.10 row (the v73 row stays untouched), later rows get the
+// corrected one, and the models the v73 seed lacked now resolve.
+func TestResolverV2DeltaCorrectionAndNewModels(t *testing.T) {
+	ctx := context.Background()
+	r := NewResolver(newSeededStore(t))
+	if err := r.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	captureWarns(t)
+	cr := Tokens{CacheRead: 1_000_000}
+	before := r.Price(ctx, "claude_code", "claude-sonnet-5-5", store.ModelPricingV2CorrectionAt.Add(-time.Second), cr)
+	after := r.Price(ctx, "claude_code", "claude-sonnet-5-5", store.ModelPricingV2CorrectionAt, cr)
+	// The v73 row's $0.20 was wrong for its whole life, so history also resolves to $0.10 (a shadowing row).
+	if !close12(before.CostUSD, 0.10) || !close12(after.CostUSD, 0.10) {
+		t.Errorf("sonnet-5-5 cache read before/after = %v/%v, want 0.10/0.10", before.CostUSD, after.CostUSD)
+	}
+	if before.RateID == after.RateID {
+		t.Errorf("sonnet-5-5 before and after resolve the same rate row %d", before.RateID)
+	}
+	for _, c := range []struct {
+		runtime, model string
+		in             float64
+	}{
+		{"claude_code", "claude-haiku-5-5", 0.10}, {"claude_code", "claude-fable-5-2", 8},
+		{"codex", "gpt-6.2-astra", 8}, {"codex", "gpt-6.2-sol", 2}, {"codex", "gpt-6.1-terra", 1},
+	} {
+		got := r.Price(ctx, c.runtime, c.model, rTime0, Tokens{Input: 1_000_000})
+		if got.Source != SourceStore || !close12(got.CostUSD, c.in) {
+			t.Errorf("%s: source %s cost %v, want store-priced %v", c.model, got.Source, got.CostUSD, c.in)
+		}
+	}
+}
+
+// The store-backed chain applies the same name-segment boundary: a dated
+// claude-fable-5 snapshot is not claimed by the claude-fable-5-2 row.
+func TestResolverPrefixBoundary(t *testing.T) {
+	ctx := context.Background()
+	r := NewResolver(newSeededStore(t))
+	if err := r.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	captureWarns(t)
+	at := store.ModelPricingV2CorrectionAt.Add(24 * time.Hour)
+	cr := Tokens{CacheRead: 1_000_000}
+	for model, want := range map[string]float64{
+		"claude-fable-5-20260801":   1.00,
+		"claude-fable-5-2":          0.20,
+		"claude-fable-5-2-20261201": 0.20,
+	} {
+		if got := r.Price(ctx, "claude_code", model, at, cr); !close12(got.CostUSD, want) {
+			t.Errorf("%s cache read = %v, want %v", model, got.CostUSD, want)
+		}
 	}
 }

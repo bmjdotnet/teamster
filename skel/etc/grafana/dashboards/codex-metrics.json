@@ -705,8 +705,8 @@
             "uid": "teamster-prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(rate(codex_turn_token_usage_sum{model=~\"$model\", token_type=\"total\"}[$__rate_interval])) by (model)",
-          "legendFormat": "{{model}}",
+          "expr": "sum by (ml) (label_replace(label_replace(label_replace(label_replace(rate(codex_turn_token_usage_sum{model=~\"$model\", token_type=\"total\"}[$__rate_interval]), \"ml\", \"$1\", \"model\", \"(.*)\"), \"ml\", \"$1\", \"ml\", \".*(fable|opus|sonnet|haiku).*\"), \"ml\", \"codex\", \"ml\", \"gpt-.*-codex\"), \"ml\", \"$1\", \"ml\", \"gpt-[0-9.]+-([a-z][a-z0-9]*).*\"))",
+          "legendFormat": "{{ml}}",
           "range": true,
           "refId": "A"
         }
@@ -1062,8 +1062,8 @@
             "uid": "teamster-prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(rate(codex_conversation_turn_count_total{model=~\"$model\"}[$__rate_interval])) by (model) * 3600",
-          "legendFormat": "{{model}}",
+          "expr": "sum by (ml) (label_replace(label_replace(label_replace(label_replace(rate(codex_conversation_turn_count_total{model=~\"$model\"}[$__rate_interval]), \"ml\", \"$1\", \"model\", \"(.*)\"), \"ml\", \"$1\", \"ml\", \".*(fable|opus|sonnet|haiku).*\"), \"ml\", \"codex\", \"ml\", \"gpt-.*-codex\"), \"ml\", \"$1\", \"ml\", \"gpt-[0-9.]+-([a-z][a-z0-9]*).*\")) * 3600",
+          "legendFormat": "{{ml}}",
           "range": true,
           "refId": "A"
         }

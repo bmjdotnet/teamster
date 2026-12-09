@@ -40,10 +40,12 @@ type promQueryResponse struct {
 
 // ToolCounts queries teamster_tool_calls_total (internal/observability/metrics.go)
 // for the given host and returns map[agent_name]map[tool]count. The metric
-// carries labels {tool, host, agent_name, status} — no session_id, so this
-// is a per-host, per-agent aggregate rather than per-session; agent_name is
-// unique enough within a host for the collector's purposes (one live
-// session per agent_name in normal operation).
+// carries labels {tool, host, agent_name, status} — no session_id, so this is
+// a host-wide aggregate by agent_name: every lead on a host shares one ""
+// bucket and same-named teammates of different sessions merge, and it resets
+// with hookd. It is therefore only the FALLBACK for an agent whose transcript
+// is not on this host (stored with tool_counts_scope "host"); agents with a
+// local transcript are counted exactly, per session, from it.
 func (c *promClient) ToolCounts(ctx context.Context, host string) (map[string]map[string]int64, error) {
 	q := fmt.Sprintf(`sum by (tool, agent_name) (teamster_tool_calls_total{host=%q})`, host)
 	u := c.baseURL + "/api/v1/query?" + url.Values{"query": {q}}.Encode()

@@ -25,6 +25,7 @@ type Metrics struct {
 	StoreQueryDuration    *prometheus.HistogramVec
 	StoreDualWriteErrors  *prometheus.CounterVec
 	ActiveSessionsPruned  *prometheus.CounterVec
+	IdentityUnclassified  prometheus.Counter
 	BuildInfo             *prometheus.GaugeVec
 }
 
@@ -88,6 +89,11 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Sessions pruned from the active tracker by reason.",
 		}, []string{"reason"}),
 
+		IdentityUnclassified: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "teamster_identity_unclassified_total",
+			Help: "Events from agents whose backend could not be classified.",
+		}),
+
 		// BuildInfo: always value 1, all information carried in labels — the
 		// standard *_build_info convention. A second, independent-in-transport
 		// disclosure channel alongside /health (WP1 §6, R7): /health's commit
@@ -114,6 +120,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.StoreQueryDuration,
 		m.StoreDualWriteErrors,
 		m.ActiveSessionsPruned,
+		m.IdentityUnclassified,
 		m.BuildInfo,
 	)
 	return m

@@ -166,7 +166,7 @@ func EnrichRecord(data map[string]interface{}, registry *intercept.Registry) {
 				set("_tool_display", "Classifying __"+strA("entityType")+"__ __"+strA("entityID")+"__")
 			}
 
-		} else if toolName != "ToolSearch" {
+		} else if toolName != "ToolSearch" && toolName != "tool_search" && toolName != "" {
 			result := GetToolTarget(toolName, toolInput)
 			switch result.Type {
 			case "bash_split":
@@ -179,7 +179,14 @@ func EnrichRecord(data map[string]interface{}, registry *intercept.Registry) {
 				}
 			case "bash_exec_only":
 				if result.Command != "" {
-					set("_bash_cmd", redact.Redact(result.Command))
+					cmd := redact.Redact(result.Command)
+					set("_bash_cmd", cmd)
+					if str("_runtime") == "codex" {
+						if summary := commandSummary(cmd); summary != "" {
+							set("_tool_tag", " ACT")
+							set("_tool_display", summary)
+						}
+					}
 				}
 			case "task_done":
 				set("_tool_tag", "DONE")
@@ -333,4 +340,20 @@ func EnrichRecord(data map[string]interface{}, registry *intercept.Registry) {
 		set("_tool_tag", "DONE")
 		set("_tool_display", display)
 	}
+}
+
+// commandSummary is the display line for a shell call that has no description
+// (Codex never sends one): the first non-blank line of the command, truncated.
+func commandSummary(cmd string) string {
+	for _, l := range strings.Split(cmd, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if r := []rune(l); len(r) > 120 {
+			l = string(r[:120]) + "..."
+		}
+		return l
+	}
+	return ""
 }

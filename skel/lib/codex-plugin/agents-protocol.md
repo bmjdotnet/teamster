@@ -49,7 +49,7 @@ unprompted. If a tool you expect isn't callable:
 
 The `activity` server provides three tools (search for them first if your
 build defer-loads MCP tools — see "Finding WMS/activity MCP tools" above).
-Use them:
+Use them, plus the WMS focus call:
 
 1. `reportActivity(type, message)` -- call at the start of each turn before
    doing work. Types: thought, reading, writing, executing, planning, reviewing.
@@ -61,10 +61,12 @@ Use them:
 3. `completeActivity(message)` -- call when you finish a task or turn
    objective. Short phrase: 'fixed auth bug, tests pass'.
 
-4. `wms_setFocus(entityType, entityID, focus)` -- call once when you
-   start working on a WMS entity (Outcome or WorkUnit). This is the
+4. `wms_claimWorkUnit(id=<work unit id>)` -- call first when you start
+   work scoped to a WorkUnit. It returns your brief and requests the
    cost-bearing focus: every token you spend lands on the entity your
-   WMS focus points at. Set it once; it stays active until you change it.
+   WMS focus points at. Use `wms_setFocus(entityType, entityID, focus)`
+   for an Outcome or work not scoped to a WorkUnit, or if the claim's focus
+   doesn't land. The focus stays active until you change it.
    Without it, your cost lands in `unallocated`.
 
 This is how Teamster monitors what you're doing. Every turn. No exceptions.

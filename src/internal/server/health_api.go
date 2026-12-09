@@ -53,7 +53,7 @@ func (s *Server) handleHealthAgentsAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(payload) //nolint:errcheck
+	w.Write(s.withTeamGoal(r.Context(), s.withMailboxDepth(payload))) //nolint:errcheck
 }
 
 // handleHealthSnapshotAPI serves GET /health/api/agents/{roster_id}, an

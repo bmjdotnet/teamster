@@ -21,8 +21,11 @@ import (
 type MCPServerSpec struct {
 	// ID is the mcp_servers table key, e.g. "wms" or "activity".
 	ID string
-	// Command is the absolute path to the server binary.
+	// Command is the absolute path to the server binary (stdio transport).
 	Command string
+	// URL, when set, registers the server over streamable HTTP instead of
+	// Command; Env is then omitted, since no process is spawned.
+	URL string
 	// DefaultToolsApprovalMode is normally "approve" (the verified one-line
 	// fix for codex exec's silent-cancel-without-a-TTY behavior). Left
 	// empty, the key is omitted entirely rather than written as "".
@@ -41,11 +44,15 @@ func (s MCPServerSpec) literalHeader() string { return mcpServerLiteralHeader(s.
 func (s MCPServerSpec) render() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[mcp_servers.%s]\n", s.ID)
-	fmt.Fprintf(&b, "command = %s\n", quoteTOMLString(s.Command))
+	if s.URL != "" {
+		fmt.Fprintf(&b, "url = %s\n", quoteTOMLString(s.URL))
+	} else {
+		fmt.Fprintf(&b, "command = %s\n", quoteTOMLString(s.Command))
+	}
 	if s.DefaultToolsApprovalMode != "" {
 		fmt.Fprintf(&b, "default_tools_approval_mode = %s\n", quoteTOMLString(s.DefaultToolsApprovalMode))
 	}
-	if len(s.Env) > 0 {
+	if s.URL == "" && len(s.Env) > 0 {
 		keys := make([]string, 0, len(s.Env))
 		for k := range s.Env {
 			keys = append(keys, k)

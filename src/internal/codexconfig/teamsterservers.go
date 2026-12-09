@@ -3,6 +3,9 @@ package codexconfig
 import (
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/bmjdotnet/teamster/internal/toolgrants"
 )
 
 // DefaultConfigPath returns the config.toml path Codex reads by default:
@@ -16,24 +19,24 @@ func DefaultConfigPath(home string) string {
 	return filepath.Join(home, ".codex", "config.toml")
 }
 
-// TeamsterMCPServerSpecs builds the two [mcp_servers.*] tables Teamster
-// registers with Codex: activity (no-op MCP surface — real signal comes
-// from the JSONL tailer/hooks, same posture as the Claude Code
-// registration) and wms (Outcome/WorkUnit CRUD). Both carry
-// default_tools_approval_mode="approve", the verified one-line fix for
-// codex exec's silent-cancel-without-a-TTY behavior (must not ship before
-// WP1's identity fix — see README.md's sequencing gate, already landed as
-// of this package's introduction) — and an explicit env block, so neither
-// depends on shell-inheritance the way today's Claude Code registration
-// still does (installer-gap.md §2.1 row 5).
+// TeamsterMCPServerSpecs builds the [mcp_servers.*] tables Teamster
+// registers with Codex: one per server in toolgrants.CodexServers. All carry
+// default_tools_approval_mode="approve", the verified fix for codex exec's
+// silent-cancel-without-a-TTY behavior, so no call prompts.
 //
-// basedir is BASEDIR (bin/activity-mcp and bin/wms-mcp live under it).
-// storeDSN, hookServerURL, and host are the same values the installer
-// already computes for the Claude Code registration (mergeSettings /
-// applyDomainServer) — this function only renders them into Codex's
-// per-server env shape, it does not re-derive them. Any of the three left
-// empty is simply omitted from the rendered env table rather than written
-// as "".
+// activity, wms, roster and health run as their stdio binaries under
+// basedir/bin with an explicit env block. Each of those binaries identifies
+// a Codex caller from the x-codex-turn-metadata.session_id Codex sends on
+// every tools/call (TEAMSTER_RUNTIME=codex covers the rest). The mailbox
+// has no stdio binary; it is registered over HTTP at hookd's /mcp/mailbox,
+// derived from hookServerURL. hookd passes Codex's turn metadata through to
+// the mailbox package, which resolves the session from it the same way.
+// With hookServerURL empty there is no hookd to reach, so the mailbox is
+// left out.
+//
+// storeDSN, hookServerURL, and host are the values the installer already
+// computes for the Claude Code registration; any left empty is omitted
+// from the rendered env table rather than written as "".
 func TeamsterMCPServerSpecs(basedir, storeDSN, hookServerURL, host string) []MCPServerSpec {
 	env := map[string]string{"TEAMSTER_RUNTIME": "codex"}
 	if storeDSN != "" {
@@ -46,20 +49,28 @@ func TeamsterMCPServerSpecs(basedir, storeDSN, hookServerURL, host string) []MCP
 		env["TEAMSTER_HOST"] = host
 	}
 
-	return []MCPServerSpec{
-		{
-			ID:                       "activity",
-			Command:                  filepath.Join(basedir, "bin", "activity-mcp"),
+	var specs []MCPServerSpec
+	for _, id := range toolgrants.CodexServers {
+		if id == "mailbox" {
+			if hookServerURL == "" {
+				continue
+			}
+			base := strings.TrimSuffix(strings.TrimRight(hookServerURL, "/"), "/event")
+			specs = append(specs, MCPServerSpec{
+				ID:                       id,
+				URL:                      base + "/mcp/mailbox",
+				DefaultToolsApprovalMode: "approve",
+			})
+			continue
+		}
+		specs = append(specs, MCPServerSpec{
+			ID:                       id,
+			Command:                  filepath.Join(basedir, "bin", id+"-mcp"),
 			DefaultToolsApprovalMode: "approve",
 			Env:                      copyEnv(env),
-		},
-		{
-			ID:                       "wms",
-			Command:                  filepath.Join(basedir, "bin", "wms-mcp"),
-			DefaultToolsApprovalMode: "approve",
-			Env:                      copyEnv(env),
-		},
+		})
 	}
+	return specs
 }
 
 // copyEnv gives each spec its own map — MCPServerSpec.Env is a plain map

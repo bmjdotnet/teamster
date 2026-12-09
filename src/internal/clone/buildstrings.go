@@ -51,12 +51,12 @@ func DeriveBuildStrings(ctx context.Context, run CommandRunner, source, fullHash
 // chain, anchored at fullHash instead of the working tree's current
 // HEAD/on-disk VERSION file:
 //
-//	git describe --tags <full_hash> || git show <full_hash>:VERSION || echo dev
+//	git describe --tags --match 'v[0-9]*' <full_hash> || git show <full_hash>:VERSION || echo dev
 //
 // Never combines --dirty with a commit-ish (WP1 §1.3's corrected note —
 // that combination is a hard error, exit 128, not a silent no-op).
 func deriveVersionString(ctx context.Context, run CommandRunner, source, fullHash string) (string, error) {
-	if out, err := run(ctx, "", "git", "-C", source, "describe", "--tags", fullHash); err == nil {
+	if out, err := run(ctx, "", "git", "-C", source, "describe", "--tags", "--match", "v[0-9]*", fullHash); err == nil {
 		return strings.TrimSpace(out), nil
 	}
 	if out, err := run(ctx, "", "git", "-C", source, "show", fullHash+":VERSION"); err == nil {

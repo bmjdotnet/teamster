@@ -1027,10 +1027,17 @@ func (s *Store) TagEntity(ctx context.Context, entityType, entityID, tagKey, tag
 	// key's cardinality and category so all of a key's values stay consistent.
 	// The ON DUPLICATE branch sets only LAST_INSERT_ID, so an existing tag's
 	// category/cardinality/is_seed are never clobbered.
+	// A newly minted value joins its key's retired state (all rows retired =>
+	// retired), so binding a retired key never un-retires it. COALESCE covers a
+	// brand-new key with no rows. The duplicate branch still touches only id.
+	keyRetired, err := s.keyRetiredFlag(ctx, tagKey)
+	if err != nil {
+		return err
+	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO tags (tag_key, tag_value, is_seed, category, cardinality, description) VALUES (?, ?, 0, ?, ?, ?)
+		`INSERT INTO tags (tag_key, tag_value, is_seed, category, cardinality, description, retired) VALUES (?, ?, 0, ?, ?, ?, ?)
 		 ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`,
-		tagKey, tagValue, category, cardinality, description,
+		tagKey, tagValue, category, cardinality, description, keyRetired,
 	)
 	if err != nil {
 		return err
@@ -1182,6 +1189,23 @@ func (s *Store) RetireTagValue(ctx context.Context, tagKey, tagValue string) err
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return store.NotFound("RetireTagValue", "tag", tagKey+":"+tagValue)
+	}
+	return nil
+}
+
+// UnretireTagValue clears a single tag value's retired flag (retired=0).
+func (s *Store) UnretireTagValue(ctx context.Context, tagKey, tagValue string) error {
+	if tagKey == "" || tagValue == "" {
+		return fmt.Errorf("UnretireTagValue: tagKey and tagValue are required")
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE tags SET retired = 0 WHERE tag_key = ? AND tag_value = ?`, tagKey, tagValue)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return store.NotFound("UnretireTagValue", "tag", tagKey+":"+tagValue)
 	}
 	return nil
 }
@@ -1358,7 +1382,7 @@ func (s *Store) ReconcileVocabulary(ctx context.Context, specs []wms.TagSpec) er
 // category/cardinality/description, seeding its explicit values (or a ” stub
 // for create-on-apply keys). It is the runtime equivalent of a yaml `tags:`
 // entry. Idempotent: re-defining converges (is_seed=1, category/cardinality
-// refreshed). An existing tag's description is preserved when already set.
+// refreshed). The description is the KEY's (key_description), filled only when empty.
 //
 // It refuses a system-managed key (deny-list): those lifecycle keys are owned
 // by migrations, so letting config/admin overwrite their category/cardinality
@@ -1385,16 +1409,23 @@ func (s *Store) DefineTag(ctx context.Context, spec wms.TagSpec) error {
 	if len(values) == 0 {
 		values = []string{""} // create-on-apply stub
 	}
+	// New rows join the key's retired state (sticky retire): re-declaring a
+	// retired key, e.g. in the install-time reconcile, must not un-retire it.
+	// Existing rows keep their flag (the conflict branch never touches retired).
+	keyRetired, err := s.keyRetiredFlag(ctx, spec.Key)
+	if err != nil {
+		return err
+	}
 	for _, v := range values {
 		if _, err := s.db.ExecContext(ctx,
-			`INSERT INTO tags (tag_key, tag_value, is_seed, category, cardinality, description)
-			 VALUES (?, ?, 1, ?, ?, ?)
+			`INSERT INTO tags (tag_key, tag_value, is_seed, category, cardinality, key_description, retired)
+			 VALUES (?, ?, 1, ?, ?, ?, ?)
 			 ON DUPLICATE KEY UPDATE
 			     is_seed     = 1,
 			     category    = VALUES(category),
 			     cardinality = VALUES(cardinality),
-			     description = IF(description = '', VALUES(description), description)`,
-			spec.Key, v, category, cardinality, spec.Description,
+			     key_description = IF(key_description = '', VALUES(key_description), key_description)`,
+			spec.Key, v, category, cardinality, spec.Description, keyRetired,
 		); err != nil {
 			return err
 		}
@@ -1405,6 +1436,13 @@ func (s *Store) DefineTag(ctx context.Context, spec wms.TagSpec) error {
 		`UPDATE tags SET cardinality = ? WHERE tag_key = ?`, cardinality, spec.Key,
 	); err != nil {
 		return err
+	}
+	if spec.Description != "" {
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE tags SET key_description = ? WHERE tag_key = ? AND key_description = ''`, spec.Description, spec.Key,
+		); err != nil {
+			return err
+		}
 	}
 	// required is per-key like cardinality. Only written when the caller set it
 	// (non-nil pointer) — a plain DefineTag that omits Required leaves the flag
@@ -1454,9 +1492,9 @@ func (s *Store) DefineTag(ctx context.Context, spec wms.TagSpec) error {
 	return nil
 }
 
-// RetireTag demotes a key from the seed vocabulary (is_seed=0). Non-destructive:
+// RetireTag retires a key (retired=1, is_seed=0 on every row). Non-destructive:
 // the tags rows and all entity_tags bindings survive, so the key can be
-// re-promoted later via DefineTag or the yaml vocabulary.
+// restored later via UnretireTag or re-promoted via DefineTag.
 //
 // It refuses a system-managed key (deny-list) — the writer-coupled lifecycle
 // keys (phase/work-type/resolution/lifecycle) are owned by migrations and
@@ -1471,14 +1509,57 @@ func (s *Store) RetireTag(ctx context.Context, tagKey string) error {
 	if systemManagedKeys[tagKey] {
 		return fmt.Errorf("RetireTag: %q is a system-managed key and cannot be retired", tagKey)
 	}
+	var required int
+	switch err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM tags WHERE tag_key = ? AND required = 1 LIMIT 1`, tagKey,
+	).Scan(&required); {
+	case err == nil:
+		return fmt.Errorf("RetireTag: %q is a required key; retiring it would silently drop it from the required-tag checks. Clear required first (teamster tags required <key> off, wms_defineTag with required:false, or t in teamster setup tags)", tagKey)
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return err
+	}
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE tags SET is_seed = 0 WHERE tag_key = ?`, tagKey)
+		`UPDATE tags SET retired = 1, is_seed = 0 WHERE tag_key = ?`, tagKey)
 	return err
+}
+
+// UnretireTag restores a key retired by RetireTag: retired=0 and is_seed=1 on
+// every RETIRED row; a live key is a no-op (it never promotes a live non-seed
+// key). This also clears the retired flag on values retired individually
+// beforehand (key retire/resurrect is stored in the same column). Refuses
+// system-managed keys, like RetireTag.
+func (s *Store) UnretireTag(ctx context.Context, tagKey string) error {
+	if tagKey == "" {
+		return fmt.Errorf("UnretireTag: tagKey is required")
+	}
+	if systemManagedKeys[tagKey] {
+		return fmt.Errorf("UnretireTag: %q is a system-managed key and cannot be restored", tagKey)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE tags SET retired = 0, is_seed = 1 WHERE tag_key = ? AND retired = 1`, tagKey)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM tags WHERE tag_key = ? LIMIT 1`, tagKey,
+	).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.NotFound("UnretireTag", "tag key", tagKey)
+		}
+		return err
+	}
+	return nil
 }
 
 // --- Sessions ---
 
 func (s *Store) UpsertSession(ctx context.Context, sess store.Session) error {
+	sess.TeamName = store.NormalizeTeamName("UpsertSession", sess.SessionID, sess.TeamName)
 	if err := store.ValidateSession(sess); err != nil {
 		return fmt.Errorf("UpsertSession: %w", err)
 	}
@@ -1512,11 +1593,11 @@ func (s *Store) UpsertSession(ctx context.Context, sess store.Session) error {
 			focus = COALESCE(NULLIF(VALUES(focus),''), focus),
 			last_seen = VALUES(last_seen),
 			status = VALUES(status),
-			runtime = VALUES(runtime),
-			cwd = VALUES(cwd),
+			runtime = IF(runtime = 'codex', runtime, VALUES(runtime)),
+			cwd = COALESCE(NULLIF(VALUES(cwd),''), cwd),
 			model = COALESCE(NULLIF(VALUES(model),''), model),
-			originator = VALUES(originator),
-			cli_version = VALUES(cli_version)`,
+			originator = COALESCE(NULLIF(VALUES(originator),''), originator),
+			cli_version = COALESCE(NULLIF(VALUES(cli_version),''), cli_version)`,
 		sess.SessionID, sess.AgentName, sess.Host, sess.Username, sess.TeamName,
 		sess.ProjectID, sess.GoalID, sess.TaskID, sess.WorkitemID,
 		sess.Focus, sess.FirstSeen, sess.LastSeen, string(sess.Status),
@@ -1593,6 +1674,9 @@ func (s *Store) UpdateSessionFocus(ctx context.Context, key store.SessionKey, fo
 }
 
 func (s *Store) SetSessionTeam(ctx context.Context, sessionID, teamName string) error {
+	if err := store.RejectAutoTeamName("SetSessionTeam", teamName); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE sessions SET team_name = ?, last_seen = ? WHERE session_id = ?`,
 		teamName, nowUTC(), sessionID,

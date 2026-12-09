@@ -95,7 +95,7 @@ func TestSetFocusTimeline(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tl, err := SetFocusTimeline(projects, sessionID)
+	tl, err := SetFocusTimeline(projects, sessionID, nil)
 	if err != nil {
 		t.Fatalf("SetFocusTimeline: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestSetFocusTimeline(t *testing.T) {
 // TestSetFocusTimelineMissingTranscript: a session with no transcript on disk is
 // not an error; the timeline is empty and every FocusAt yields ok=false.
 func TestSetFocusTimelineMissingTranscript(t *testing.T) {
-	tl, err := SetFocusTimeline(t.TempDir(), "no-such-session")
+	tl, err := SetFocusTimeline(t.TempDir(), "no-such-session", nil)
 	if err != nil {
 		t.Fatalf("missing transcript should not error: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestSetFocusTimelineTextMentionFalsePositive(t *testing.T) {
 		`{"type":"user","timestamp":"2026-06-10T01:03:00.000Z","message":{"content":"<system-reminder>setFocus tool_use mcp__wms__wms_setFocus</system-reminder>"}}`,
 	})
 
-	tl, err := SetFocusTimeline(projects, sessionID)
+	tl, err := SetFocusTimeline(projects, sessionID, nil)
 	if err != nil {
 		t.Fatalf("SetFocusTimeline: %v", err)
 	}
@@ -211,7 +211,7 @@ func TestSetFocusTimelineNameVariants(t *testing.T) {
 		`{"type":"assistant","timestamp":"2026-06-10T01:02:00.000Z","message":{"id":"m3","content":[{"type":"tool_use","name":"setFocus","input":{"entityType":"outcome","entityID":"out-3","focus":"bare name"}}]}}`,
 	})
 
-	tl, err := SetFocusTimeline(projects, sessionID)
+	tl, err := SetFocusTimeline(projects, sessionID, nil)
 	if err != nil {
 		t.Fatalf("SetFocusTimeline: %v", err)
 	}
@@ -323,5 +323,43 @@ func writeLines(t *testing.T, path string, lines []string) {
 	}
 	if err := os.WriteFile(path, []byte(buf), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The roster name for a subagent's agent_id keys its focus thread, the same
+// name hookd keys its token_ledger rows by (e.g. a numbered @Explore-2). The
+// sidecar agentType is only the fallback for an agent_id the roster lacks.
+func TestSetFocusTimeline_RosterNameWins(t *testing.T) {
+	projects := t.TempDir()
+	sessionID := "sess-roster"
+	projDir := filepath.Join(projects, "proj")
+	subDir := filepath.Join(projDir, sessionID, "subagents")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, filepath.Join(projDir, sessionID+".jsonl"), nil)
+	for _, id := range []string{"aknown", "aunknown"} {
+		writeLines(t, filepath.Join(subDir, "agent-"+id+".jsonl"), []string{
+			focusLine("2026-06-10T02:36:00.000Z", "workunit", "wu-"+id, id),
+		})
+		if err := os.WriteFile(filepath.Join(subDir, "agent-"+id+".meta.json"), []byte(`{"agentType":"Explore"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := func(sid, agentID string) string {
+		if sid == sessionID && agentID == "aknown" {
+			return "@Explore-2"
+		}
+		return ""
+	}
+	tl, err := SetFocusTimeline(projects, sessionID, names)
+	if err != nil {
+		t.Fatalf("SetFocusTimeline: %v", err)
+	}
+	if evs := tl.Events["@Explore-2"]; len(evs) != 1 || evs[0].EntityID != "wu-aknown" {
+		t.Errorf("roster-named thread = %+v, want wu-aknown under @Explore-2", evs)
+	}
+	if evs := tl.Events["@Explore"]; len(evs) != 1 || evs[0].EntityID != "wu-aunknown" {
+		t.Errorf("hint-named thread = %+v, want wu-aunknown under @Explore", evs)
 	}
 }

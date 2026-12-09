@@ -83,7 +83,25 @@ func VerifyToken(ctx context.Context, s store.RosterStore, rawToken string) (sto
 // RegisterPeer creates an agent_roster entry and mints a token for it.
 // If opts.SessionID is empty, the entry is created unbound (spawn-time).
 // Returns the roster_id and raw bearer token.
+//
+// The registerPeer MCP tool no longer calls this: it returns the raw token to
+// the model, which writes it into a transcript on disk, and the token never
+// expires. See CreatePeer.
 func RegisterPeer(ctx context.Context, s store.RosterStore, opts RegisterOpts) (string, string, error) {
+	rosterID, err := CreatePeer(ctx, s, opts)
+	if err != nil {
+		return "", "", err
+	}
+	rawToken, err := MintToken(ctx, s, rosterID)
+	if err != nil {
+		return "", "", fmt.Errorf("minting token: %w", err)
+	}
+	return rosterID, rawToken, nil
+}
+
+// CreatePeer creates an agent_roster entry without minting a credential.
+// If opts.SessionID is empty, the entry is created unbound (spawn-time).
+func CreatePeer(ctx context.Context, s store.RosterStore, opts RegisterOpts) (string, error) {
 	rosterID := GenerateRosterID()
 
 	entry := store.RosterEntry{
@@ -106,13 +124,7 @@ func RegisterPeer(ctx context.Context, s store.RosterStore, opts RegisterOpts) (
 	}
 
 	if err := s.CreateRosterEntry(ctx, entry); err != nil {
-		return "", "", fmt.Errorf("creating roster entry: %w", err)
+		return "", fmt.Errorf("creating roster entry: %w", err)
 	}
-
-	rawToken, err := MintToken(ctx, s, rosterID)
-	if err != nil {
-		return "", "", fmt.Errorf("minting token: %w", err)
-	}
-
-	return rosterID, rawToken, nil
+	return rosterID, nil
 }

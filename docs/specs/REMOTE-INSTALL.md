@@ -71,6 +71,8 @@ override. See `isStaleLocalhostURL` / `hubHost()` in
 ├── bin/
 │   ├── teamster              # Python hook client (executable, ~100 lines)
 │   └── token-scraper         # Python token scraper (executable, ~350 lines)
+├── etc/
+│   └── teamster-remote.json  # hub URL + host label, written by remote-setup.sh
 └── lib/
     └── plugin/               # Claude Code plugin (skills + marketplace.json)
 ```
@@ -124,13 +126,22 @@ Behavior:
 1. Read Claude Code hook JSON from stdin
 2. Extract enriching fields (host, tool kind, agent identity)
 3. POST to `${TEAMSTER_HOOK_SERVER_URL}` (set in `~/.claude/settings.json`
-   to `http://<hub>:9125/event`)
+   to `http://<hub>:9125/event`), falling back to `hub_url` in
+   `etc/teamster-remote.json` when the env var is absent
 4. If the POST fails or times out within ~2s, exit 0 silently — never block
    Claude Code on hub availability
 
-Uses only `json`, `urllib.request`, `os`, `socket`, `sys`. No third-party
-deps. Shebang `#!/usr/bin/env python3`. Requires Python 3.6+ (universal on
-Linux/macOS for the last 5+ years).
+Stdin is read as bytes and decoded as UTF-8, so a non-UTF-8 default locale
+(Windows) cannot garble an event. Uses only the standard library. No
+third-party deps. Shebang `#!/usr/bin/env python3`. Parses on Python 3.8+
+(universal on Linux/macOS for the last 5+ years); the Windows work targets
+CPython 3.11+.
+
+Claude Code runs it two ways, chosen by the installer (see the hooks block
+under `settings.json` below): on 2.1.295 or later, exec form runs
+`lib/hook/teamster.py` through the probed interpreter and `bin/teamster` is
+not used; below that, or when the version is unreadable, the string form
+runs `bin/teamster` through its shebang. Both are the same file.
 
 The Go `teamster` hook client on the hub continues to exist for hub-local
 sessions. The Python version is functionally equivalent for the parts that
@@ -222,11 +233,44 @@ schedules `codex-scraper` — cron every 10 minutes on Linux, a launchd
 LaunchAgent (`net.bmj.teamster.codex-scraper`, `StartInterval=600`) on macOS
 — but only if Step 7 actually wired Codex on this remote.
 
-Note: `codex-context-subscriber` (the Codex context-gauge daemon, see
-`CODEX-INSTALL.md`) is hub-only: it is not staged on remotes or client-mode
-installs and has no cron/launchd launcher there, so Codex sessions on a remote
-still show 0 context. The script is stdlib Python and remote-compatible; the
-missing piece is the staging and launcher wiring in `install-remote`.
+Step 9 then installs `codex-context-subscriber` (the Codex context-gauge
+daemon, see `CODEX-INSTALL.md`), again only if Step 7 wired Codex on this
+remote. It is staged as `~/teamster/bin/codex-context-subscriber` and, unlike
+`codex-scraper`, is a long-running daemon rather than a oneshot: a KeepAlive
+LaunchAgent (`net.bmj.teamster.codex-context-subscriber`) on macOS, an
+`@reboot` cron entry plus an immediate background start on Linux (skipped with
+"already running" if one is already up, so re-running `remote-setup.sh` does
+not start a second). This is the
+one daemon a remote runs, and only when Codex is wired. It reports to the hub
+over HTTP (`/context`, `/session`). Client-mode installs run the same
+`remote-setup.sh` with `--codex-mode` defaulting to auto-detect, so they get it
+whenever the `codex` CLI is present on that host. There is no `teamster stop`/`status` on a
+remote to manage it (`bin/teamster` there is the Python hook client); see the
+remote uninstall recipe in `CODEX-INSTALL.md`.
+
+**Context reporting.** On a remote whose Claude Code loads the plugin's mod,
+the mod reports every agent's context to the hub's `/context` over HTTP (it
+takes the hub URL from `TEAMSTER_HOOK_SERVER_URL` and the host from
+`TEAMSTER_HOST`, both in settings.json env), in interactive sessions only (the
+mod is inert in `claude -p`). `subagentStatusLine` is no longer wired: Claude
+Code removed it in 2.1.323, so `remote-setup.sh` (the old step 2c) neither adds
+nor heals it. An entry an earlier install wrote, or one the operator owns, is
+left exactly as found; on a Claude Code older than 2.1.323 a leftover entry
+keeps working. Step 2b still records the mod-floor verdict in
+`lib/mod-status.json`. The main `statusLine` is unchanged.
+
+**Transcript context breakdown on remotes.** Hub-side derivation cannot read a
+remote's transcripts, so the remote `token-scraper.py` rebuilds them itself (Claude
+Code 2.1.300 and later; the Go `internal/transcript` algorithm is the reference,
+pinned by parity fixtures). After each poll's telemetry is posted and its cursors saved
+it POSTs each agent's estimated breakdown to the hub's `/context` as
+`source:"transcript"`; hookd stores it with `context_source` `scraper`, never over a
+fresh mod/statusline report's totals, and attaches it as `messages` children when the
+agent's stored breakdown is the mod's exact one. Counts-only state (no message text)
+is kept in `<data_dir>/scraper-breakdown/`. Set `TEAMSTER_CONTEXT_BREAKDOWN=off` in the
+scraper's environment to disable the pass, or `TEAMSTER_CONTEXT_BREAKDOWN_LEAD=off`
+to skip the lead's own transcript only. A hub that answers 409 or is unreachable is
+retried on the next poll; a dead hub costs one 2 s timeout per poll.
 
 **`--hookd-mode=external` client-mode installs** (run on the client itself,
 pointed at a hub over HTTP via `--hookd-endpoint`, rather than SSH'd from the
@@ -257,12 +301,28 @@ nothing about remote delivery changes that logic.
 
 ### OTEL
 
-In scope for `teamster install-remote`, gated on the **hub's own** otelcol
-actually running (`--otelcol-mode=install`): it reads the hub's local
-`teamster.yaml` for `otelcol.mode`/`otelcol.codex_http_port` and only passes
-`--otel-codex-port`/`--otel-environment` through to `remote-codex-setup.py`
-when both are set — a hub with no collector wires nothing to point a remote
-exporter at.
+In scope for `teamster install-remote`, gated on the hub's `otelcol.mode`.
+It reads the hub's local `teamster.yaml` for `otelcol.mode` and
+`otelcol.codex_http_port`, and passes `--otel-codex-port`/`--otel-environment`
+through to `remote-codex-setup.py` (or `otel_codex_port` in the Windows
+`setup-config.json`) as follows:
+
+| `otelcol.mode` | Forwarded | Why |
+|---|---|---|
+| `install` | yes | the hub runs its own otelcol with the dedicated `otlp/codex` receiver |
+| `managed` | yes | operator ruling: remotes export to the operator-owned collector at `<hub host>:codex_http_port` |
+| `external` | no | the yaml records no endpoint for a Codex receiver, so there is nothing to point a remote at |
+| `none` | no | no collector |
+
+A remote exports to the hub host and `codex_http_port` (default 4329). Codex's
+OTLP exporter posts to the bare root of its endpoint, so that port needs a
+**dedicated** `otlp/codex` receiver (`http`, `metrics_url_path: /`); the shared
+Claude receiver on 4318 cannot serve it. Under `install` Teamster writes that
+receiver. Under `managed` Teamster does not own the collector's config, so the
+operator must add it. `install-remote` checks, from the hub, that something
+answers at `<hub host>:codex_http_port` and prints a WARNING if not; it still
+forwards the port. A missing or non-numeric port forwards nothing. Claude Code
+remotes have no OTEL wiring in this path at all, so this gate is Codex-only.
 
 **`--hookd-mode=external` client-mode installs never wire Codex OTEL — by
 design, not as a pending TODO.** Client-mode runs directly on the target
@@ -306,6 +366,58 @@ names, same `~/teamster`/`~/.codex` paths, just no SSH wrapper.
 
 ## Config merges on the remote (non-destructive)
 
+### `<basedir>/etc/teamster-remote.json`
+
+Written by `remote-setup.sh` step 1b, after the settings.json merge and before
+Codex wiring, so the Codex hook can read it:
+
+```json
+{
+  "version": 1,
+  "hub_url": "http://<hub>:9125/event",
+  "host": "<TEAMSTER_HOST as in settings.json>",
+  "basedir": "<absolute basedir>",
+  "codex_otel_port": 4329,
+  "written_by": "remote-setup",
+  "written_at": "2026-12-05T03:00:00Z"
+}
+```
+
+`host` is exactly the value written to settings.json `env.TEAMSTER_HOST`, with
+no re-casing. `codex_otel_port` appears only when `--otel-codex-port` was
+given; readers ignore keys they do not know. The file is UTF-8 without BOM,
+LF line endings, written to `.tmp` and renamed into place (retrying on a
+Windows `PermissionError`; the `.tmp` is removed if the rename fails).
+
+It exists mainly for the Codex hook, which has no env field and so cannot
+receive the hub URL any other way; it is also the fallback for the Claude hook
+and the statusline when settings.json's env block is not in play. The
+scrapers do not read it: they get their env from the cron or launchd entry
+that starts them. The readers (`teamster.py`, `codex-hook.py`,
+`teamster-statusline.py`) resolve the hub URL and host in this order:
+
+1. explicit env (`TEAMSTER_HOOK_SERVER_URL`, `TEAMSTER_HOST`)
+2. `teamster-remote.json`
+3. `<basedir>/etc/teamster.yaml` (`codex-hook.py` only; hub-local installs)
+4. each reader's own built-in default (`codex-hook.py` and the statusline fall
+   back to `http://<hostname or localhost>:9125/event`)
+
+Env stays first, so a remote installed before this file existed keeps working
+until it is re-installed. A missing or unparseable file falls through silently.
+For those three readers `<basedir>` resolves as `TEAMSTER_BASEDIR`, else the
+tree the running script lives in (`lib/hook/teamster.py` is the marker
+`_basedir()` checks for, from `bin/` or `lib/hook/`), else `~/teamster`. The
+scrapers use `TEAMSTER_BASEDIR`, else `~/teamster`.
+
+`CLAUDE_CONFIG_DIR` is honoured when set: the hook client reads the teams
+directory from it, and `token-scraper.py` reads `settings.json` and the
+session transcripts (`projects/*/*.jsonl`) from it, instead of `~/.claude`.
+`remote-setup.sh` itself still writes to `~/.claude`.
+
+When a scraper or the context subscriber runs without a stderr (Windows
+`pythonw`), it logs to `<basedir>/var/<name>.log` instead:
+`token-scraper.log`, `codex-scraper.log`, `codex-context-subscriber.log`.
+
 ### `~/.claude/settings.json`
 
 Merged keys (existing keys preserved, never overwritten):
@@ -313,15 +425,15 @@ Merged keys (existing keys preserved, never overwritten):
 ```json
 {
   "hooks": {
-    "UserPromptSubmit": [{"matcher":"","hooks":[{"type":"command","command":"~/teamster/bin/teamster","timeout":10}]}],
-    "PreToolUse":       [{"matcher":"","hooks":[{"type":"command","command":"~/teamster/bin/teamster","timeout":10}]}],
-    "PostToolUse":      [{"matcher":"","hooks":[{"type":"command","command":"~/teamster/bin/teamster","timeout":10}]}],
-    "PostToolUseFailure":[{"matcher":"","hooks":[{"type":"command","command":"~/teamster/bin/teamster","timeout":10}]}],
-    "Stop":             [{"matcher":"","hooks":[{"type":"command","command":"~/teamster/bin/teamster","timeout":10}]}],
-    "SubagentStart":    [{"matcher":"","hooks":[{"type":"command","command":"~/teamster/bin/teamster","timeout":10}]}],
-    "SubagentStop":     [{"matcher":"","hooks":[{"type":"command","command":"~/teamster/bin/teamster","timeout":10}]}],
-    "TeammateIdle":     [{"matcher":"","hooks":[{"type":"command","command":"~/teamster/bin/teamster","timeout":10}]}],
-    "TaskCompleted":    [{"matcher":"","hooks":[{"type":"command","command":"~/teamster/bin/teamster","timeout":10}]}]
+    "UserPromptSubmit": [{"matcher":"","hooks":[<hook>]}],
+    "PreToolUse":       [{"matcher":"","hooks":[<hook>]}],
+    "PostToolUse":      [{"matcher":"","hooks":[<hook>]}],
+    "PostToolUseFailure":[{"matcher":"","hooks":[<hook>]}],
+    "Stop":             [{"matcher":"","hooks":[<hook>]}],
+    "SubagentStart":    [{"matcher":"","hooks":[<hook>]}],
+    "SubagentStop":     [{"matcher":"","hooks":[<hook>]}],
+    "TeammateIdle":     [{"matcher":"","hooks":[<hook>]}],
+    "TaskCompleted":    [{"matcher":"","hooks":[<hook>]}]
   },
   "env": {
     "TEAMSTER_HOOK_SERVER_URL": "http://<hub>:9125/event",
@@ -334,15 +446,35 @@ Merged keys (existing keys preserved, never overwritten):
 }
 ```
 
+`<hook>` is one of two forms, chosen by `remote-setup.sh` step 1 from
+`claude --version`:
+
+- **Exec form**, Claude Code 2.1.295 or later:
+  `{"type":"command","command":"<abs python3>","args":["<basedir>/lib/hook/teamster.py"],"timeout":10,"onFailure":"continue"}`.
+  Claude Code spawns the interpreter directly, so no shell, shebang or
+  executable bit is involved. `args` needs 2.1.139 and `onFailure` 2.1.295; an
+  older build may drop the keys and run the bare interpreter on the event
+  JSON, which is why the gate sits at the later of the two.
+- **String form**, below 2.1.295 or when the version cannot be read:
+  `{"type":"command","command":"<basedir>/bin/teamster","timeout":10}`.
+
+A re-run converts our entry in place in either direction (an upgraded Claude
+Code moves it to exec form, a downgrade moves it back), keeps operator hooks
+and their order, and drops any further copies of ours in the same event, so a
+host that had both the tilde and absolute string forms ends with one hook.
+The step prints the form it chose. `<abs python3>` is the interpreter the
+installer probed, or the one running the merge if that was not absolute.
+
 `TEAMSTER_HOST` is the short hostname of the remote. The hook client uses
 this when constructing event payloads so the hub can attribute events to
-the right host. Falls back to `socket.gethostname()` if unset.
+the right host. If unset it falls back to `host` in `teamster-remote.json`,
+then to the short `socket.gethostname()`.
 
 `remote-setup.sh` **pins** `TEAMSTER_HOST` to `hostname -s` (the short host)
-in two places so every event from the remote reports under one consistent
-label regardless of DNS search domain: in `settings.json` `env` (above) and as
-an `export TEAMSTER_HOST="<short-host>"` line in the login rc file (alongside
-`TEAMSTER_HOOK_SERVER_URL`). The launchd plist (macOS) also sets it in its
+in three places so every event from the remote reports under one consistent
+label regardless of DNS search domain: in `settings.json` `env` (above), in
+`etc/teamster-remote.json` (`host`), and as an `export TEAMSTER_HOST="<short-host>"`
+line in the login rc file (alongside `TEAMSTER_HOOK_SERVER_URL`). The launchd plist (macOS) also sets it in its
 `EnvironmentVariables` dict so the token-scraper reports under the same label.
 Both rc-file writes use a portable `_sed_i` helper (BSD `sed -i ''` on macOS,
 GNU `sed -i` on Linux).
@@ -443,7 +575,7 @@ refactoring.
 | `/mcp/wms` | POST | JSON-RPC 2.0 | New: WMS MCP |
 | `/telemetry` | POST | JSON | Per-message/token-count cost ledger ingest (Claude Code `token-scraper` and Codex `codex-scraper`, hub or remote) |
 | `/session` | POST | JSON | Codex sessions-row upsert (`codex-scraper`, hub or remote); rejected in read-only mode like `/mcp/*` |
-| `/context` | POST | JSON | Context-window gauge report (Claude Code statusline; Codex `codex-context-subscriber`, hub only for now; posts `runtime=codex` + `context_source=codex_appserver` together) |
+| `/context` | POST | JSON | Context-window gauge report (Claude Code statusline and the plugin's mod, `source=mod` with `agent_id`, lead also `context_breakdown`; remote `token-scraper.py`, `source=transcript` with a transcript `context_breakdown`; Codex `codex-context-subscriber`, hub or remote; posts `runtime=codex` + `context_source=codex_appserver` together) |
 | `/health` | GET | — | Existing |
 | `/` | GET | — | Existing dashboard |
 | `/wms` | GET | — | Existing WMS dashboard |
@@ -502,7 +634,7 @@ and `skel/lib/hook/teamster.py` for the implementation.
 
 Required:
 - SSH access (password or key)
-- `python3` (3.6+, virtually universal)
+- `python3` (3.8+, virtually universal)
 - `claude` CLI installed and authenticated
 
 Optional:
@@ -542,7 +674,7 @@ teamster install-remote user@your-mac
 **macOS-specific prerequisites:**
 
 - SSH access (same as Linux)
-- `python3` 3.6+ — available via Xcode Command Line Tools (`xcode-select --install`)
+- `python3` 3.8+ — available via Xcode Command Line Tools (`xcode-select --install`)
   or Homebrew
 - `claude` CLI installed and authenticated
 - macOS 10.13 (High Sierra) or later — required for `launchctl bootstrap`
@@ -642,8 +774,9 @@ unset in normal operation. Example: `TEAMSTER_DEBUG_RAW=1 claude`.
 Running `teamster install-remote user@host` repeatedly is safe:
 
 - Plugin and bin files are overwritten (updated)
-- `settings.json` merge is additive (existing keys preserved; existing
-  hooks deduped by command path)
+- `settings.json` merge is additive (existing keys preserved; our hook entry
+  is converted in place to the current form and deduplicated, see above)
+- `etc/teamster-remote.json` is rewritten whole on every run
 - `claude mcp add` is idempotent if existing entries are removed first or
   the script checks `claude mcp list` before adding
 - `CLAUDE.md` append checks for existing marker text
@@ -693,6 +826,175 @@ ssh user@mac "
   sed -i '' '/teamster\\/bin/d' ~/.zshrc
 "
 ```
+
+## Windows remotes
+
+> **Status: unverified on real Windows.** The code is covered by unit tests
+> with faked `schtasks`, `icacls` and child processes, and by review. It has
+> not yet run on a real Windows host. Treat the first install as acceptance
+> testing, and expect fixes to follow it.
+
+Native Windows (not WSL) is supported as a **remote only**, for Claude Code and
+Codex CLI. The POSIX path (`remote-setup.sh`) is unchanged; Windows uses a
+separate Python orchestrator, `lib/scripts/remote-setup.py`, so the same
+script serves both the ssh push and the zip-bundle fallback.
+
+### Prerequisites on the Windows host
+
+- **OpenSSH Server**, running, with the hub's key authorized. For an
+  administrator account the key goes in
+  `C:\ProgramData\ssh\administrators_authorized_keys` (ASCII, ACL limited to
+  Administrators and SYSTEM); `~\.ssh\authorized_keys` is ignored for admins.
+  The one-time setup is in the kit's `SETUP-WINDOWS-SSH.md`. Verify from the
+  hub with `ssh <user>@<host> 'cmd.exe /c ver'`. Accept the host key once,
+  interactively, before any `BatchMode` run.
+- **CPython 3.11 or newer from python.org**, installed with the `py` launcher.
+  The Microsoft Store `python` alias (under `WindowsApps`) is rejected. Check
+  in PowerShell with `py -3 --version`. A `pythonw.exe` must sit beside
+  `python.exe`; the scheduled tasks use it so no console window appears.
+- **Claude Code 2.1.336 or newer** and/or **Codex 0.174.0 or newer**. A runtime
+  that is not installed is skipped; one that is installed but older than the
+  floor makes the installer refuse before changing anything.
+- An install directory whose path has **no spaces**. The default is
+  `%USERPROFILE%\teamster`; if the profile path contains a space, pass
+  `--remote-basedir` (for example `C:\teamster`).
+- Network access from the Windows host to the hub on TCP/9125.
+
+### Installing
+
+From the hub:
+
+```bash
+# SSH push; the OS is detected (POSIX if `true` succeeds, otherwise `cmd.exe /c ver`)
+teamster install-remote user@win-host --target-os windows --server hub.example.com:9125
+
+# Profile path with a space, or any other non-default location
+teamster install-remote user@win-host --target-os windows --remote-basedir 'C:\teamster'
+
+# Show the plan; nothing is contacted or changed
+teamster install-remote user@win-host --target-os windows --dry-run
+```
+
+`--target-os` is `auto` (default), `posix` or `windows`. `--remote-basedir` is
+valid only for a Windows target. The hub probes `py -3`, stages the payload
+with `tar`, ships it, and runs `remote-setup.py` from the staged tree on the
+remote.
+
+**Bundle fallback** (no ssh): build a zip on the hub, copy it to the Windows
+host, and run it there.
+
+```bash
+teamster install-remote --emit-bundle teamster-windows.zip --server hub.example.com:9125
+```
+
+The zip contains the payload, `setup-config.json` (the hub address; edit
+`server` if the host reaches the hub under a different name), and a
+`README.txt`. On the Windows host, in PowerShell 5.1 or later, run one command
+at a time:
+
+```powershell
+Expand-Archive -Path .\teamster-windows.zip -DestinationPath C:\teamster-bundle
+py -3 C:\teamster-bundle\teamster\lib\scripts\remote-setup.py --config C:\teamster-bundle\setup-config.json
+```
+
+Add `--basedir C:\teamster` to the second command when the profile path has a
+space. Re-running either form is safe: it upgrades in place.
+
+`remote-setup.py` exits 0 on success, 2 when preflight refused (nothing was
+changed) and 1 when it failed after changes began.
+
+### What gets installed
+
+All paths are under `<basedir>` (default `%USERPROFILE%\teamster`):
+
+| Item | Purpose |
+|---|---|
+| `lib\`, `bin\`, `VERSION` | the client tree copied from the stage; `lib\plugin`, `lib\.claude-plugin` and `lib\codex-plugin` are replaced wholesale on upgrade |
+| `etc\teamster-remote.json` | hub address and install location, UTF-8 without BOM; same contract as POSIX (see above) |
+| `bin\codex-hook.cmd` | Codex hook launcher, written only when Codex is wired |
+| `var\` | logs and scraper state; kept on uninstall unless `--purge` |
+| Claude wiring | hooks, status line, `CLAUDE.md` block, MCP servers and plugin, applied by `remote-claude-setup.py` |
+| Codex wiring | hooks (with a Windows `commandWindows` entry, trusted via `codex app-server hooks/list`), MCP config and plugin, applied by `remote-codex-setup.py` |
+
+Claude Code 2.1.336 or newer is required on Windows; older versions are
+refused. Hooks are written in exec form: the resolved `python.exe` is called
+directly with `lib\hook\teamster.py` as an argument, with `onFailure:
+continue`.
+
+**Scheduled tasks**, in the `\Teamster` folder of Task Scheduler, run as the
+installing user with an interactive token and no console window:
+
+| Task | Runs |
+|---|---|
+| `token-scraper` | every minute |
+| `codex-scraper` | every 10 minutes (only when Codex is wired) |
+| `codex-rollout-context` | at logon, kept running and restarted on failure (only when Codex is wired) |
+
+Windows CPython has no `AF_UNIX`, so the POSIX Codex context subscriber is not
+used. `codex-rollout-context` tails the Codex rollout files and reports the
+context gauge instead.
+
+Running instances are stopped before files are replaced and before tasks are
+removed, then `token-scraper` and `codex-rollout-context` are started. A task
+starts immediately only if the user is logged on; otherwise it starts at the
+next logon, and the installer's closing line lists what is running and what is
+pending.
+
+### Ownership fix-up for elevated ssh
+
+For an administrator account, files an ssh session creates are owned by
+`Administrators`, which the user's normal (non-elevated) sessions and the
+scheduled tasks may be unable to modify. When the session is elevated, the
+installer resets the owner to the installing user's SID and grants that user
+full control on a bounded list: `<basedir>`, and the Claude and Codex
+configuration files and directories it touches (`settings.json`, `CLAUDE.md`,
+`.claude.json`, the plugins directory, the Codex home, `config.toml`,
+`AGENTS.md` and the Codex skills directory). Session data (transcripts,
+rollouts) is not recursed into. A non-elevated session skips this step.
+
+### Uninstall
+
+Run the installed copy, one command at a time:
+
+```powershell
+py -3 $env:USERPROFILE\teamster\lib\scripts\remote-setup.py --uninstall
+py -3 C:\teamster\lib\scripts\remote-setup.py --uninstall --basedir C:\teamster
+```
+
+(The second form is for a custom `--remote-basedir`.) It stops and removes the
+tasks, removes our hooks, status line, `CLAUDE.md` block and Codex wiring, then
+deletes `bin`, `lib`, `etc` and `VERSION`. User data is kept, and so is `var`
+unless `--purge` is added. Each runtime's undo reports a status:
+
+- **removed**: all of its wiring is gone; the files are deleted.
+- **partial**: the hook wiring is gone but something that cannot reference the
+  files remains (for example MCP registrations when `claude` is not on `PATH`,
+  or an unrecognised Teamster section in `AGENTS.md`). The files are deleted
+  and the manual cleanup commands are printed in the final summary.
+- **failed**, or a non-zero exit: hooks may still point into `lib`, so the
+  files are **kept**, the tasks stay removed, and the installer exits 1. Fix the
+  cause and re-run `--uninstall`.
+
+### Known limits
+
+- Unverified on real Windows until acceptance (see the status note above).
+- The hub check at the end of an install only does `GET /health`; it sends no
+  event, and an unreachable hub is a warning, not a failure.
+- The install-time `/health` check uses Python `urllib`, which follows the
+  Windows system proxy setting (or the `HTTP_PROXY` family of environment
+  variables when set). The Python hook client uses `urllib` too. On a desktop
+  with a proxy configured, the hub can show as unreachable although it is
+  fine. To tell: run `py -3 -c "import urllib.request as u; print(u.getproxies())"`
+  in PowerShell; a non-empty result means a proxy is in play. Exempt the hub
+  host for the current session with `$env:NO_PROXY = "hub.example.com"`, and
+  set it permanently with
+  `[Environment]::SetEnvironmentVariable("NO_PROXY", "hub.example.com", "User")`.
+  Running Claude and Codex sessions and the scheduled tasks only pick it up
+  after a restart: sign out and back in, or restart them and end and run the
+  tailer task.
+- Files under `lib\plugin` held open by a running Claude Code cannot be
+  replaced; the installer reports them. Close Claude Code and re-run.
+- Compressed (`.jsonl.zst`) Codex rollouts are skipped and logged.
 
 ## What's intentionally NOT included
 

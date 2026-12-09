@@ -314,3 +314,33 @@ func TestConformanceDim4_WriteBriefDirectiveIntervalPrecondition(t *testing.T) {
 		}
 	})
 }
+
+// TestConformanceDim4_EmptyIDCreateIsPrecondition pins the store-level guard
+// behind the MCP boundary: an empty or whitespace-only id is refused before
+// the INSERT on every backend (both schemas accept an empty string as a
+// primary key, which is how a ghost workunit with an empty id once reached the
+// live hub), and nothing is written.
+func TestConformanceDim4_EmptyIDCreateIsPrecondition(t *testing.T) {
+	run(t, func(t *testing.T, s store.Store) {
+		ctx := context.Background()
+		if err := s.CreateOutcome(ctx, &wms.Outcome{ID: "dim4-emptyid-o1", Title: "O", Status: wms.StatusActive}); err != nil {
+			t.Fatalf("CreateOutcome: %v", err)
+		}
+		for _, id := range []string{"", "   ", "\t\n"} {
+			err := s.CreateOutcome(ctx, &wms.Outcome{ID: id, Title: "O", Status: wms.StatusActive})
+			if !errors.Is(err, store.ErrPrecondition) {
+				t.Errorf("CreateOutcome(id=%q) err = %v, want ErrPrecondition", id, err)
+			}
+			err = s.CreateWorkUnit(ctx, &wms.WorkUnit{ID: id, OutcomeID: "dim4-emptyid-o1", Title: "W", Status: wms.StatusPending})
+			if !errors.Is(err, store.ErrPrecondition) {
+				t.Errorf("CreateWorkUnit(id=%q) err = %v, want ErrPrecondition", id, err)
+			}
+		}
+		if _, err := s.GetOutcome(ctx, ""); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("GetOutcome(\"\") after rejected create err = %v, want ErrNotFound", err)
+		}
+		if _, err := s.GetWorkUnit(ctx, ""); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("GetWorkUnit(\"\") after rejected create err = %v, want ErrNotFound", err)
+		}
+	})
+}

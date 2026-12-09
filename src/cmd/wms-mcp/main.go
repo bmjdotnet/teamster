@@ -146,6 +146,10 @@ func main() {
 			respond(req.ID, map[string]interface{}{"tools": mcpwms.ToolDefs})
 
 		case "tools/call":
+			if callErr := mcpwms.CheckStdioIdentity(req.Params); callErr != nil {
+				respondError(req.ID, callErr.Code, callErr.Message)
+				continue
+			}
 			result, callErr := mcpwms.HandleToolCall(wmsStore, eng, req.Params)
 			if callErr != nil {
 				respondError(req.ID, callErr.Code, callErr.Message)

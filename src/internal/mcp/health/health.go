@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -35,9 +34,21 @@ type callParams struct {
 // this package transport-agnostic and decoupled — same rationale as the
 // duplicated CallError/Result types below.
 type meta struct {
-	SessionID string         `json:"session_id"`
-	AgentType string         `json:"agent_type"`
+	SessionID string `json:"session_id"`
+	AgentType string `json:"agent_type"`
+	// AgentName is the caller's resolved name, injected by hookd; see the
+	// roster package's meta.
+	AgentName string         `json:"agent_name"`
 	CodexTurn *codexTurnMeta `json:"x-codex-turn-metadata"`
+}
+
+// agent is the caller's roster agent_name: "@" plus the hookd-resolved name,
+// "" for the lead, else the raw agent_type as before.
+func (m *meta) agent() string {
+	if n := strings.TrimPrefix(m.AgentName, "@"); n != "" {
+		return "@" + n
+	}
+	return m.AgentType
 }
 
 // codexTurnMeta is the subset of Codex's per-turn MCP metadata this package
@@ -46,52 +57,39 @@ type codexTurnMeta struct {
 	SessionID string `json:"session_id"`
 }
 
-// resolveSessionID mirrors internal/mcp/roster.resolveSessionID — see there
-// for the fallback-priority rationale.
+// resolveSessionID mirrors internal/mcp/roster.resolveSessionID: Codex turn
+// metadata or an explicit (hookd-injected) _meta.session_id, never the shared
+// ~/.claude/current-session-id. Every health tool is a read, so a caller with
+// no identity runs unscoped rather than being refused.
 func resolveSessionID(m *meta) {
 	if m.CodexTurn != nil && m.CodexTurn.SessionID != "" {
 		m.SessionID = m.CodexTurn.SessionID
 		return
 	}
-	if m.SessionID != "" {
-		return
-	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("TEAMSTER_RUNTIME")), "codex") {
+	if m.SessionID == "" && strings.EqualFold(strings.TrimSpace(os.Getenv("TEAMSTER_RUNTIME")), "codex") {
 		m.SessionID = "unknown-codex"
-		return
 	}
-	m.SessionID = readCurrentSessionID()
-}
-
-func readCurrentSessionID() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	data, err := os.ReadFile(filepath.Join(home, ".claude", "current-session-id"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
 }
 
 // resolveCallerTeam resolves the calling agent's team_name via its roster
-// entry (the only field with a live write path — registerPeer). Best-effort:
-// any failure yields "", which callers treat as "no team" and fall back to
-// session-scoping.
-func resolveCallerTeam(ctx context.Context, mainStore store.Store, sessionID, agentName string) string {
+// entry (the only field with a live write path — registerPeer). known reports
+// whether the caller has a roster entry at all: an unresolvable session or an
+// agent not yet registered is unknown, and callers pass unknown callers
+// through unscoped (the scoping is a relevance filter, not a boundary). A
+// known caller with no team gets session-scoping.
+func resolveCallerTeam(ctx context.Context, mainStore store.Store, sessionID, agentName string) (team string, known bool) {
 	if sessionID == "" {
-		return ""
+		return "", false
 	}
 	rosterID, err := mainStore.ResolveRosterID(ctx, sessionID, agentName)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	entry, err := mainStore.GetRosterEntry(ctx, rosterID)
 	if err != nil {
-		return ""
+		return "", false
 	}
-	return entry.TeamName
+	return entry.TeamName, true
 }
 
 // CallError represents a JSON-RPC error for a tools/call.
@@ -151,8 +149,19 @@ func FormatError(e *CallError) map[string]interface{} {
 // ask) leaves IsProcessing false for every row.
 type TurnStateLookup func(sessionID, agentName string) bool
 
-// HandleToolCall dispatches a tools/call request to the appropriate handler.
+// HandleToolCall dispatches a tools/call request for the stdio health-mcp.
 func HandleToolCall(mainStore store.Store, gaugeStore gauge.GaugeStore, turnLookup TurnStateLookup, rawParams json.RawMessage) (Result, *CallError) {
+	return handleToolCall(mainStore, gaugeStore, turnLookup, rawParams)
+}
+
+// HandleToolCallHTTP is HandleToolCall for hookd's HTTP transport, where hookd
+// has already injected _meta from the call's PreToolUse (see
+// internal/mcp/roster.HandleToolCallHTTP).
+func HandleToolCallHTTP(mainStore store.Store, gaugeStore gauge.GaugeStore, turnLookup TurnStateLookup, rawParams json.RawMessage) (Result, *CallError) {
+	return handleToolCall(mainStore, gaugeStore, turnLookup, rawParams)
+}
+
+func handleToolCall(mainStore store.Store, gaugeStore gauge.GaugeStore, turnLookup TurnStateLookup, rawParams json.RawMessage) (Result, *CallError) {
 	var p callParams
 	if err := json.Unmarshal(rawParams, &p); err != nil {
 		return Result{}, validationErr("invalid params")
@@ -166,17 +175,21 @@ func HandleToolCall(mainStore store.Store, gaugeStore gauge.GaugeStore, turnLook
 	ctx := context.Background()
 
 	resolveSessionID(&p.Meta)
-	callerTeam := resolveCallerTeam(ctx, mainStore, p.Meta.SessionID, p.Meta.AgentType)
+	callerTeam, known := resolveCallerTeam(ctx, mainStore, p.Meta.SessionID, p.Meta.agent())
+	scopeSessionID := p.Meta.SessionID
+	if !known {
+		scopeSessionID = ""
+	}
 
 	switch p.Name {
 	case "health_listAgents":
-		return handleListAgents(ctx, mainStore, gaugeStore, turnLookup, p.Arguments, p.Meta.SessionID, callerTeam)
+		return handleListAgents(ctx, mainStore, gaugeStore, turnLookup, p.Arguments, scopeSessionID, callerTeam)
 	case "health_getAgentSnapshot":
 		return handleGetAgentSnapshot(ctx, mainStore, gaugeStore, turnLookup, strArg("roster_id"))
 	case "health_getTeamSummary":
 		return handleGetTeamSummary(ctx, mainStore, gaugeStore, strArg("team_name"), callerTeam)
 	case "health_getPressureAlerts":
-		return handleGetPressureAlerts(ctx, mainStore, gaugeStore, turnLookup, p.Meta.SessionID, callerTeam)
+		return handleGetPressureAlerts(ctx, mainStore, gaugeStore, turnLookup, scopeSessionID, callerTeam)
 	default:
 		return Result{}, &CallError{Code: -32601, Message: "unknown tool: " + p.Name}
 	}
@@ -212,6 +225,10 @@ type agentHealthView struct {
 	ToolCallsTotal      int64   `json:"tool_calls_total"`
 	LastActivityTs      *string `json:"last_activity_ts,omitempty"`
 	LastActivityDisplay string  `json:"last_activity_display,omitempty"`
+	// SessionFirstSeen is when the row's session was first seen — the
+	// earliest of these across a team's members is the team's age. Nil when
+	// no session row exists yet.
+	SessionFirstSeen *string `json:"session_first_seen,omitempty"`
 	// LastActivityTag is the tag (READ/EDIT/GOAL/THNK/DONE/...) that colors
 	// LastActivityDisplay, sourced from gauge.GaugeRow.LastActivityTool —
 	// that column is misleadingly named "tool" but has held the tag value
@@ -232,7 +249,10 @@ type agentHealthView struct {
 	// fetch) render a composition-colored context bar — ctop's SegmentedBar
 	// used to be selected-row-only because this field was snapshot-only.
 	CompositionJSON *string `json:"composition_json,omitempty"`
-	IsProcessing    bool    `json:"is_processing"`
+	// ContextSource is which signal last wrote the context fields
+	// (statusline, mod, transcript, heuristic, ...).
+	ContextSource string `json:"context_source,omitempty"`
+	IsProcessing  bool   `json:"is_processing"`
 }
 
 type agentSnapshotView struct {
@@ -244,8 +264,15 @@ type agentSnapshotView struct {
 	ContextResetSuspected bool    `json:"context_reset_suspected"`
 	CompositionJSON       *string `json:"composition_json,omitempty"`
 	ToolCallCountsJSON    *string `json:"tool_call_counts_json,omitempty"`
-	StatuslineJSON        *string `json:"statusline_json,omitempty"`
-	FidelityNotes         *string `json:"fidelity_notes,omitempty"`
+	// ToolCountsScope says what tool_call_counts_json counts: "agent" (this
+	// agent's own session, from its transcript) or "host" (host+agent_name
+	// wide fallback). Absent on old rows, which readers treat as "agent".
+	ToolCountsScope string  `json:"tool_counts_scope,omitempty"`
+	StatuslineJSON  *string `json:"statusline_json,omitempty"`
+	FidelityNotes   *string `json:"fidelity_notes,omitempty"`
+	// ContextBreakdown is the gauge's stored breakdown object, emitted
+	// verbatim; omitted when empty or not valid JSON.
+	ContextBreakdown json.RawMessage `json:"context_breakdown,omitempty"`
 }
 
 type teamSummaryView struct {
@@ -277,6 +304,7 @@ func buildHealthView(g gauge.GaugeRow, rosterEntry *store.RosterEntry, session *
 		LastActivityDisplay: g.LastActivityDisplay,
 		LastActivityTag:     g.LastActivityTool,
 		CompositionJSON:     g.CompositionJSON,
+		ContextSource:       g.ContextSource,
 	}
 
 	if g.LastActivityTs != nil {
@@ -306,6 +334,10 @@ func buildHealthView(g gauge.GaugeRow, rosterEntry *store.RosterEntry, session *
 	}
 	if session != nil {
 		v.Username = session.Username
+		if !session.FirstSeen.IsZero() {
+			ts := session.FirstSeen.UTC().Format("2006-01-02T15:04:05Z")
+			v.SessionFirstSeen = &ts
+		}
 	}
 
 	if turnLookup != nil {
@@ -377,7 +409,9 @@ func parseLivenessFilter(args map[string]interface{}) map[string]bool {
 // callerAllowsRow reports whether the caller may see a gauge row: same team
 // if the caller belongs to one, else just the caller's own session (solo
 // mode / before /teamster:bootstrap). If the caller's identity could not be
-// resolved at all (no session_id), rows pass through unscoped.
+// resolved at all (no session_id, or no roster entry for it), the caller
+// passes an empty callerSessionID and rows pass through unscoped. This is a
+// relevance filter, not a security boundary.
 func callerAllowsRow(g gauge.GaugeRow, rosterEntry *store.RosterEntry, callerSessionID, callerTeam string) bool {
 	if callerTeam != "" {
 		return rosterEntry != nil && rosterEntry.TeamName == callerTeam
@@ -490,6 +524,10 @@ func handleListAgents(ctx context.Context, mainStore store.Store, gaugeStore gau
 				v.CurrentFocus = session.Focus
 			}
 			v.Username = session.Username
+			if !session.FirstSeen.IsZero() {
+				ts := session.FirstSeen.UTC().Format("2006-01-02T15:04:05Z")
+				v.SessionFirstSeen = &ts
+			}
 			if session.Model != "" {
 				v.Model = session.Model
 			}
@@ -516,6 +554,9 @@ func handleListAgents(ctx context.Context, mainStore store.Store, gaugeStore gau
 		views = append(views, v)
 	}
 
+	if views == nil {
+		views = []agentHealthView{}
+	}
 	return JSONResult(views), nil
 }
 
@@ -528,11 +569,26 @@ func handleGetAgentSnapshot(ctx context.Context, mainStore store.Store, gaugeSto
 	if err != nil {
 		return Result{}, internalErr(err.Error())
 	}
+	var g gauge.GaugeRow
 	if len(rows) == 0 {
-		return Result{}, notFoundErr("no gauge data for roster_id: " + rosterID)
+		// The collector creates a gauge row on its next tick (15-30 s), so a
+		// just-registered agent (a claude -p run, a new teammate) has a roster
+		// entry first. Serve that as a "pending" snapshot instead of a 404.
+		entry, rerr := mainStore.GetRosterEntry(ctx, rosterID)
+		if rerr != nil {
+			return Result{}, notFoundErr("no gauge data for roster_id: " + rosterID)
+		}
+		rid := rosterID
+		g = gauge.GaugeRow{
+			RosterID: &rid, Host: entry.Host, AgentName: entry.AgentName, Runtime: entry.Runtime,
+			Model: entry.Model, CollectorStatus: "pending",
+		}
+		if entry.SessionID != nil {
+			g.SessionID = *entry.SessionID
+		}
+	} else {
+		g = rows[0]
 	}
-
-	g := rows[0]
 	rosterEntry, session := enrichGaugeRow(ctx, mainStore, g)
 	base := buildHealthView(g, rosterEntry, session, turnLookup)
 
@@ -545,8 +601,10 @@ func handleGetAgentSnapshot(ctx context.Context, mainStore store.Store, gaugeSto
 		ContextResetSuspected: g.ContextResetSuspected,
 		CompositionJSON:       g.CompositionJSON,
 		ToolCallCountsJSON:    g.ToolCallCountsJSON,
+		ToolCountsScope:       g.ToolCountsScope,
 		StatuslineJSON:        g.StatuslineJSON,
 		FidelityNotes:         g.FidelityNotes,
+		ContextBreakdown:      breakdownRaw(g.ContextBreakdownJSON),
 	}
 
 	return JSONResult(snapshot), nil
@@ -632,6 +690,9 @@ func handleGetPressureAlerts(ctx context.Context, mainStore store.Store, gaugeSt
 		alerts = append(alerts, buildHealthView(g, rosterEntry, session, turnLookup))
 	}
 
+	if alerts == nil {
+		alerts = []agentHealthView{}
+	}
 	return JSONResult(alerts), nil
 }
 
@@ -663,7 +724,7 @@ var ToolDefs = []map[string]interface{}{
 	},
 	{
 		"name":        "health_getAgentSnapshot",
-		"description": "Get full health snapshot for a single agent by roster_id. Includes context window details, composition, and tool call counts.",
+		"description": "Get full health snapshot for a single agent by roster_id. Includes context window details, composition, and tool call counts, plus context_source (which signal reported the context: mod, statusline, transcript, token_ledger, ...) and context_breakdown (per-category context usage, present only when reported; omitted from the list endpoint). Two producers, named by its own source field: \"engine\" (lead; exact, from the mod; its messages category may carry estimated children, a transcript-derived sub-split with children_source and children_measured_at, which sum to the parent and must not be added to totals) and \"transcript\" (subagents and teammates; estimated from the session transcript, with method, total_basis usage|mod, chars_per_token, accuracy_pct when at least 3 samples exist, and cc_version). Fields: source, measured_at, window, total_tokens, categories[{name,tokens,kind,children}]; unknown keys and category names are passed through verbatim. tool_call_counts_json holds per-tool call counts; tool_counts_scope says whether they are this agent's own session (\"agent\", from its transcript; absent means the same) or a host-wide fallback (\"host\"). An agent that is registered but has no gauge row yet returns a roster-only snapshot with collector_status \"pending\".",
 		"inputSchema": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
@@ -691,4 +752,11 @@ var ToolDefs = []map[string]interface{}{
 			"properties": map[string]interface{}{},
 		},
 	},
+}
+
+func breakdownRaw(s string) json.RawMessage {
+	if s == "" || !json.Valid([]byte(s)) {
+		return nil
+	}
+	return json.RawMessage(s)
 }

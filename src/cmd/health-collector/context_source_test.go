@@ -187,3 +187,24 @@ func TestChooseContextWindow_StaleStatusline_NotAffectedByCodexSource(t *testing
 		t.Fatalf("got %d/%q, want heuristic default for stale Claude statusline", window, source)
 	}
 }
+
+func TestChooseContextWindow_FreshMod_Preferred(t *testing.T) {
+	reportedAt := time.Now().Add(-10 * time.Second)
+	existing := gauge.GaugeRow{
+		ContextWindowTokens: 200_000, ContextTokensUsed: 40_000, ContextFillPct: 0.2,
+		ContextSource: gauge.ContextSourceMod, ContextReportedAt: &reportedAt,
+	}
+	window, used, _, fill, source := chooseContextWindow(existing, true, time.Now(), 999, "claude-opus-4-6")
+	if source != gauge.ContextSourceMod || window != 200_000 || used != 40_000 || fill != 0.2 {
+		t.Fatalf("got %d/%d/%v/%q, want the mod row", window, used, fill, source)
+	}
+}
+
+func TestChooseContextWindow_StaleMod_FallsBack(t *testing.T) {
+	reportedAt := time.Now().Add(-2 * statuslineStaleAfter)
+	existing := gauge.GaugeRow{ContextWindowTokens: 200_000, ContextSource: gauge.ContextSourceMod, ContextReportedAt: &reportedAt}
+	_, _, _, _, source := chooseContextWindow(existing, true, time.Now(), 1000, "claude-opus-4-6")
+	if source != gauge.ContextSourceHeuristic {
+		t.Fatalf("source = %q, want heuristic for a stale mod report", source)
+	}
+}

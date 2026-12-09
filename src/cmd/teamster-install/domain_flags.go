@@ -32,6 +32,7 @@ type portConfig struct {
 	prometheus    int
 	grafana       int
 	otelGRPC      int
+	healthMetrics int // health-collector /metrics port (teamster.yaml health-collector.metrics_port)
 	hookServerURL string
 }
 

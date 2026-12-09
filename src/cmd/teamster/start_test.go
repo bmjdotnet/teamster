@@ -510,9 +510,7 @@ func fakeExecutables(t *testing.T, exitCode int, marker string) {
 			t.Fatal(err)
 		}
 	}
-	origPath := os.Getenv("PATH")
-	t.Cleanup(func() { os.Setenv("PATH", origPath) })
-	os.Setenv("PATH", dir+":"+origPath)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 }
 
 // zeroAllPorts sets every port field in cfg to 0. portFor returns 0 for a
@@ -544,13 +542,13 @@ func zeroAllPorts(cfg *config.Config) {
 // zeroAllPorts is a hand-maintained list of config field names, which can
 // drift from portFor (start.go) the moment a component's port lookup reads a
 // field this list doesn't zero — silently, since nothing would fail. This
-// asserts through portFor itself, for the exact five names supervisorStop's
-// allComponents iterates, so it cannot drift from the function the kill path
-// actually reads: add a sixth component or a new field to the lookup, and
-// this still catches it, naming the port it would have killed.
+// asserts through portFor itself, for every name in supervisorStopComponents
+// (the list supervisorStop iterates), so it cannot drift from the function the
+// kill path actually reads: add a sixth component or a new field to the
+// lookup, and this still catches it, naming the port it would have killed.
 func assertNoRealPorts(t *testing.T, cfg config.Config) {
 	t.Helper()
-	for _, name := range []string{"health-collector", "grafana", "prometheus", "otelcol", "hookd"} {
+	for _, name := range supervisorStopComponents {
 		if p := portFor(name, cfg); p != 0 {
 			t.Fatalf("precondition: portFor(%q) = %d, want 0 — this test would SIGKILL whatever owns that port", name, p)
 		}

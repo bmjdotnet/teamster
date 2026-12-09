@@ -91,6 +91,9 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := context.Background()
+	if sess.Runtime == "codex" && row.AgentID != "" && row.AgentName != "" {
+		s.adoptHookRoleRow(ctx, row)
+	}
 	if err := s.obsStore.UpsertSession(ctx, sess); err != nil {
 		http.Error(w, "session upsert failed", http.StatusInternalServerError)
 		return
@@ -135,11 +138,50 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 			slog.Debug("session: subagent parent not registered yet", "session", row.SessionID)
 		}
 	}
-	if err := s.obsStore.UpsertRosterEntry(ctx, rosterEntry); err != nil {
+	if err := s.upsertRoster(ctx, rosterEntry); err != nil {
 		slog.Warn("session: upsert roster entry", "session", row.SessionID, "agent", row.AgentName, "error", err)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(`{"status":"ok"}`)) //nolint:errcheck
+}
+
+// adoptHookRoleRow reconciles a Codex subagent whose hook events registered it
+// under its role (agent_type, e.g. @lan_builder) before this /session post
+// delivered its nickname. Both rows name one agent_id; ResolveByAgentID orders
+// by created_at, so the older role row would otherwise keep naming every later
+// hook event. The role row is renamed to the nickname (same roster_id), or, if
+// a nickname row already exists, only releases the agent_id. A row owned by a
+// different agent_id is never touched (the store checks the id).
+func (s *Server) adoptHookRoleRow(ctx context.Context, row SessionRow) {
+	old, err := s.obsStore.ResolveByAgentID(ctx, row.SessionID, row.AgentID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			slog.Warn("session: resolve agent_id for adoption", "session", row.SessionID, "agent_id", row.AgentID, "error", err)
+		}
+		return
+	}
+	if old == "" || old == row.AgentName {
+		return
+	}
+	adopted, err := s.obsStore.AdoptRosterAgentName(ctx, row.SessionID, old, row.AgentName, row.AgentID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			slog.Warn("session: adopt role row", "session", row.SessionID, "from", old, "to", row.AgentName, "error", err)
+		}
+		return
+	}
+	slog.Info("session: reconciled hook-created role row", "session", row.SessionID,
+		"from", old, "to", row.AgentName, "agent_id", row.AgentID, "renamed", adopted)
+	instKey := row.SessionID + "|" + row.AgentID
+	s.regMu.Lock()
+	if inst, ok := s.instanceRegistry[instKey]; ok && inst.name == old {
+		inst.name = row.AgentName
+		s.instanceRegistry[instKey] = inst
+	}
+	s.regMu.Unlock()
+	s.agentNameCache.invalidate(instKey)
+	s.gaugeRosterIDs.Delete(rosterLinkKey(row.SessionID, old))
+	s.lineage.flush()
 }

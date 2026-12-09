@@ -37,12 +37,12 @@ func newModelCaptureTestServer(t *testing.T) *Server {
 	t.Cleanup(func() { obsStore.Close() })
 
 	tracker := observability.NewSessionTracker("testhost", 5*time.Minute, 30*time.Second, nil)
-	return &Server{
+	return stopHealsOnCleanup(t, &Server{
 		cfg:      config.Config{Host: "testhost"},
 		sessions: tracker,
 		metrics:  observability.NewMetrics(prometheus.NewRegistry()),
 		obsStore: obsStore,
-	}
+	})
 }
 
 // TestDispatchObservabilityCapturesModelAtRegistration is the structural fix

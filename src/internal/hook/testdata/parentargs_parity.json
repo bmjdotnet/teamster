@@ -1,0 +1,661 @@
+{
+ "_comment": "Shared by src/internal/hook/parity_test.go and skel/lib/scripts/test_teamster_parentargs.py: the Go client and teamster.py must agree on every case.",
+ "walk": [
+  {
+   "name": "hook -> sh -> tmux teammate claude (measured shape)",
+   "table": {
+    "20": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "/home/user/teamster/bin/teamster"
+     ],
+     "ppid": 10
+    },
+    "10": {
+     "argv": [
+      "/home/user/.local/share/claude/versions/2.1.317",
+      "--agent-id",
+      "installer@session-997584b0",
+      "--agent-name",
+      "installer",
+      "--team-name",
+      "session-997584b0",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-type",
+      "claude",
+      "--model",
+      "sonnet"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 20,
+   "want": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "want_pid": 10
+  },
+  {
+   "name": "claude is the direct parent",
+   "table": {
+    "10": {
+     "argv": [
+      "/home/user/.local/share/claude/versions/2.1.317",
+      "--agent-id",
+      "installer@session-997584b0",
+      "--agent-name",
+      "installer",
+      "--team-name",
+      "session-997584b0",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-type",
+      "claude",
+      "--model",
+      "sonnet"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 10,
+   "want": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "want_pid": 10
+  },
+  {
+   "name": "unrecognised wrapper is climbed through",
+   "table": {
+    "30": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "teamster"
+     ],
+     "ppid": 20
+    },
+    "20": {
+     "argv": [
+      "/usr/bin/env",
+      "FOO=1",
+      "teamster"
+     ],
+     "ppid": 10
+    },
+    "10": {
+     "argv": [
+      "/home/user/.local/share/claude/versions/2.1.317",
+      "--agent-id",
+      "installer@session-997584b0",
+      "--agent-name",
+      "installer",
+      "--team-name",
+      "session-997584b0",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-type",
+      "claude",
+      "--model",
+      "sonnet"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 30,
+   "want": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "want_pid": 10
+  },
+  {
+   "name": "lead claude carries no identity flags",
+   "table": {
+    "20": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "teamster"
+     ],
+     "ppid": 10
+    },
+    "10": {
+     "argv": [
+      "/home/user/.local/bin/claude",
+      "--model",
+      "opus"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 20,
+   "want": null,
+   "want_pid": 10
+  },
+  {
+   "name": "flagless claude --print under a teammate stops the walk",
+   "table": {
+    "50": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "/home/user/teamster/bin/teamster"
+     ],
+     "ppid": 40
+    },
+    "40": {
+     "argv": [
+      "/home/user/.local/bin/claude",
+      "--print",
+      "--model",
+      "sonnet",
+      "-p",
+      "/teamster:sweep"
+     ],
+     "ppid": 30
+    },
+    "30": {
+     "argv": [
+      "/bin/bash",
+      "-c",
+      "claude",
+      "--print"
+     ],
+     "ppid": 10
+    },
+    "10": {
+     "argv": [
+      "/home/user/.local/share/claude/versions/2.1.317",
+      "--agent-id",
+      "installer@session-997584b0",
+      "--agent-name",
+      "installer",
+      "--team-name",
+      "session-997584b0",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-type",
+      "claude",
+      "--model",
+      "sonnet"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 50,
+   "want": null,
+   "want_pid": 40
+  },
+  {
+   "name": "hop cap",
+   "table": {
+    "60": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "a"
+     ],
+     "ppid": 50
+    },
+    "50": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "b"
+     ],
+     "ppid": 40
+    },
+    "40": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "c"
+     ],
+     "ppid": 30
+    },
+    "30": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "d"
+     ],
+     "ppid": 20
+    },
+    "20": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "e"
+     ],
+     "ppid": 10
+    },
+    "10": {
+     "argv": [
+      "/home/user/.local/share/claude/versions/2.1.317",
+      "--agent-id",
+      "installer@session-997584b0",
+      "--agent-name",
+      "installer",
+      "--team-name",
+      "session-997584b0",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-type",
+      "claude",
+      "--model",
+      "sonnet"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 60,
+   "want": null,
+   "want_pid": null
+  },
+  {
+   "name": "exactly four hops reaches the owner",
+   "table": {
+    "40": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "c"
+     ],
+     "ppid": 30
+    },
+    "30": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "d"
+     ],
+     "ppid": 20
+    },
+    "20": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "e"
+     ],
+     "ppid": 10
+    },
+    "10": {
+     "argv": [
+      "/home/user/.local/share/claude/versions/2.1.317",
+      "--agent-id",
+      "installer@session-997584b0",
+      "--agent-name",
+      "installer",
+      "--team-name",
+      "session-997584b0",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-type",
+      "claude",
+      "--model",
+      "sonnet"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 40,
+   "want": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "want_pid": 10
+  },
+  {
+   "name": "--flag=value form",
+   "table": {
+    "10": {
+     "argv": [
+      "claude",
+      "--agent-name=eq",
+      "--parent-session-id=997584b0-6d81-4edd-8949-ab0039338f13"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 10,
+   "want": {
+    "agent_name": "eq",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": ""
+   },
+   "want_pid": 10
+  },
+  {
+   "name": "only --agent-name is not enough",
+   "table": {
+    "10": {
+     "argv": [
+      "claude",
+      "--agent-name",
+      "x"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 10,
+   "want": null,
+   "want_pid": 10
+  },
+  {
+   "name": "trailing flag without value is ignored",
+   "table": {
+    "10": {
+     "argv": [
+      "claude",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-name"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 10,
+   "want": null,
+   "want_pid": 10
+  },
+  {
+   "name": "known limit: unrecognised nested claude is climbed past",
+   "table": {
+    "40": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "probe.sh"
+     ],
+     "ppid": 30
+    },
+    "30": {
+     "argv": [
+      "node",
+      "/opt/npm/lib/cli.js",
+      "-p",
+      "hi"
+     ],
+     "ppid": 10
+    },
+    "10": {
+     "argv": [
+      "/home/user/.local/share/claude/versions/2.1.317",
+      "--agent-id",
+      "installer@session-997584b0",
+      "--agent-name",
+      "installer",
+      "--team-name",
+      "session-997584b0",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-type",
+      "claude",
+      "--model",
+      "sonnet"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 40,
+   "want": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "want_pid": 10
+  },
+  {
+   "name": "walk stops at pid 1",
+   "table": {
+    "20": {
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "x"
+     ],
+     "ppid": 1
+    },
+    "1": {
+     "argv": [
+      "/home/user/.local/share/claude/versions/2.1.317",
+      "--agent-id",
+      "installer@session-997584b0",
+      "--agent-name",
+      "installer",
+      "--team-name",
+      "session-997584b0",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-type",
+      "claude",
+      "--model",
+      "sonnet"
+     ],
+     "ppid": 0
+    }
+   },
+   "start": 20,
+   "want": null,
+   "want_pid": null
+  },
+  {
+   "name": "unreadable pid",
+   "table": {},
+   "start": 99,
+   "want": null,
+   "want_pid": null
+  },
+  {
+   "name": "empty cmdline (kernel thread / zombie) is climbed",
+   "table": {
+    "20": {
+     "argv": [
+      ""
+     ],
+     "ppid": 10
+    },
+    "10": {
+     "argv": [
+      "/home/user/.local/share/claude/versions/2.1.317",
+      "--agent-id",
+      "installer@session-997584b0",
+      "--agent-name",
+      "installer",
+      "--team-name",
+      "session-997584b0",
+      "--parent-session-id",
+      "997584b0-6d81-4edd-8949-ab0039338f13",
+      "--agent-type",
+      "claude",
+      "--model",
+      "sonnet"
+     ],
+     "ppid": 5
+    }
+   },
+   "start": 20,
+   "want": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "want_pid": 10
+  }
+ ],
+ "apply": [
+  {
+   "name": "tmux lead: no identity",
+   "identity": null,
+   "event": {
+    "session_id": "997584b0-6d81-4edd-8949-ab0039338f13"
+   },
+   "want": {},
+   "skip_trace": false
+  },
+  {
+   "name": "tmux teammate main thread",
+   "identity": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "event": {
+    "session_id": "9dd30586-0000-4000-8000-000000000001",
+    "agent_type": "claude"
+   },
+   "want": {
+    "_agent_name": "@installer",
+    "_agent_name_src": "argv",
+    "_parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13"
+   },
+   "skip_trace": false
+  },
+  {
+   "name": "teammate-spawned subagent keeps its own name, leaves trace",
+   "identity": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "event": {
+    "session_id": "9dd30586-0000-4000-8000-000000000001",
+    "agent_type": "general-purpose",
+    "agent_id": "a3120074ce0e76e32"
+   },
+   "want": {},
+   "skip_trace": true
+  },
+  {
+   "name": "main thread stamped with its OWN agent_id",
+   "identity": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "event": {
+    "session_id": "9dd30586-0000-4000-8000-000000000001",
+    "agent_type": "claude",
+    "agent_id": "installer@session-997584b0"
+   },
+   "want": {
+    "_agent_name": "@installer",
+    "_agent_name_src": "argv",
+    "_parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13"
+   },
+   "skip_trace": false
+  },
+  {
+   "name": "in-process teammate under a flagged ancestor",
+   "identity": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "event": {
+    "session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_type": "gate",
+    "agent_id": "agate-5d454a0781cd3fa3"
+   },
+   "want": {},
+   "skip_trace": false
+  },
+  {
+   "name": "hint equal to own session is dropped",
+   "identity": {
+    "agent_name": "x",
+    "parent_session_id": "9dd30586-0000-4000-8000-000000000001",
+    "agent_id": ""
+   },
+   "event": {
+    "session_id": "9dd30586-0000-4000-8000-000000000001",
+    "agent_type": "claude"
+   },
+   "want": {},
+   "skip_trace": false
+  },
+  {
+   "name": "64-char name rejected",
+   "identity": {
+    "agent_name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": ""
+   },
+   "event": {
+    "session_id": "9dd30586-0000-4000-8000-000000000001"
+   },
+   "want": {},
+   "skip_trace": false
+  },
+  {
+   "name": "63-char name accepted",
+   "identity": {
+    "agent_name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": ""
+   },
+   "event": {
+    "session_id": "9dd30586-0000-4000-8000-000000000001"
+   },
+   "want": {
+    "_agent_name": "@nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+    "_agent_name_src": "argv",
+    "_parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13"
+   },
+   "skip_trace": false
+  },
+  {
+   "name": "leading @ is not doubled",
+   "identity": {
+    "agent_name": "@x",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": ""
+   },
+   "event": {
+    "session_id": "9dd30586-0000-4000-8000-000000000001"
+   },
+   "want": {
+    "_agent_name": "@x",
+    "_agent_name_src": "argv",
+    "_parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13"
+   },
+   "skip_trace": false
+  },
+  {
+   "name": "name with whitespace rejected",
+   "identity": {
+    "agent_name": "a\tb",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": ""
+   },
+   "event": {
+    "session_id": "9dd30586-0000-4000-8000-000000000001"
+   },
+   "want": {},
+   "skip_trace": false
+  },
+  {
+   "name": "missing session_id is 'unknown'",
+   "identity": {
+    "agent_name": "installer",
+    "parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13",
+    "agent_id": "installer@session-997584b0"
+   },
+   "event": {},
+   "want": {
+    "_agent_name": "@installer",
+    "_agent_name_src": "argv",
+    "_parent_session_id": "997584b0-6d81-4edd-8949-ab0039338f13"
+   },
+   "skip_trace": false
+  }
+ ]
+}

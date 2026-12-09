@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 
+	"github.com/bmjdotnet/teamster/internal/lineage"
 	rosterutil "github.com/bmjdotnet/teamster/internal/roster"
 	"github.com/bmjdotnet/teamster/internal/store"
 )
@@ -26,9 +26,22 @@ type callParams struct {
 // transport-agnostic and decoupled from the wms package (same rationale as
 // the duplicated CallError/Result types below).
 type meta struct {
-	SessionID string         `json:"session_id"`
-	AgentType string         `json:"agent_type"`
+	SessionID string `json:"session_id"`
+	AgentType string `json:"agent_type"`
+	// AgentName is the caller's resolved name, injected by hookd from the
+	// call's PreToolUse; AgentType is "general-purpose" for every pane
+	// teammate and cannot find its roster row.
+	AgentName string         `json:"agent_name"`
 	CodexTurn *codexTurnMeta `json:"x-codex-turn-metadata"`
+}
+
+// agent is the caller's roster agent_name: "@" plus the hookd-resolved name,
+// "" for the lead, else the raw agent_type as before.
+func (m *meta) agent() string {
+	if n := strings.TrimPrefix(m.AgentName, "@"); n != "" {
+		return "@" + n
+	}
+	return m.AgentType
 }
 
 // codexTurnMeta is the subset of Codex's per-turn MCP metadata this package
@@ -37,65 +50,51 @@ type codexTurnMeta struct {
 	SessionID string `json:"session_id"`
 }
 
-// resolveSessionID fills in m.SessionID, in priority order: Codex's native
-// turn metadata, an explicit _meta.session_id, or (for anything that isn't
-// positively Codex) the ~/.claude/current-session-id fallback file written by
-// the hook client — see internal/mcp/wms.resolveSessionID for the full
-// rationale; this mirrors it without the ConnectionClientName plumbing, since
-// roster-mcp/health-mcp don't track clientInfo (equivalent to it always being
-// "", which is fallback-eligible there too).
+// resolveSessionID fills in m.SessionID from Codex's turn metadata or an
+// explicit _meta.session_id (hookd injects it on the HTTP transport from the
+// call's own PreToolUse). There is no guess from ~/.claude/current-session-id:
+// every Claude process on the host rewrites it, so under concurrent sessions
+// it named whichever session wrote last. A caller with no identity passes
+// through unscoped, and registerPeer without one is refused at the transport.
 func resolveSessionID(m *meta) {
 	if m.CodexTurn != nil && m.CodexTurn.SessionID != "" {
 		m.SessionID = m.CodexTurn.SessionID
 		return
 	}
-	if m.SessionID != "" {
-		return
-	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("TEAMSTER_RUNTIME")), "codex") {
+	if m.SessionID == "" && strings.EqualFold(strings.TrimSpace(os.Getenv("TEAMSTER_RUNTIME")), "codex") {
 		m.SessionID = "unknown-codex"
-		return
 	}
-	m.SessionID = readCurrentSessionID()
-}
-
-func readCurrentSessionID() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	data, err := os.ReadFile(filepath.Join(home, ".claude", "current-session-id"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
 }
 
 // resolveCallerTeam resolves the calling agent's team_name via its roster
-// entry (the only field with a live write path — registerPeer). Best-effort:
-// any failure (unresolvable session, agent not yet registered) yields "",
-// which callers treat as "no team" and fall back to session-scoping.
-func resolveCallerTeam(ctx context.Context, s store.Store, sessionID, agentName string) string {
+// entry (the only field with a live write path — registerPeer). known reports
+// whether the caller has a roster entry at all: an unresolvable session or an
+// agent not yet registered is unknown, and callers pass unknown callers
+// through unscoped (the scoping is a relevance filter, not a boundary). A
+// known caller with no team gets session-scoping.
+func resolveCallerTeam(ctx context.Context, s store.Store, sessionID, agentName string) (team string, known bool) {
 	if sessionID == "" {
-		return ""
+		return "", false
 	}
 	rosterID, err := s.ResolveRosterID(ctx, sessionID, agentName)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	entry, err := s.GetRosterEntry(ctx, rosterID)
 	if err != nil {
-		return ""
+		return "", false
 	}
-	return entry.TeamName
+	return entry.TeamName, true
 }
 
 // scopeRosterEntries restricts entries to what the caller is allowed to see:
 // same team_name if the caller belongs to one, else just the caller's own
 // session (solo mode / before /teamster:bootstrap). If the caller's identity
-// could not be resolved at all (no session_id — e.g. a remote HTTP caller
-// with no hookd identity injection wired for this endpoint), entries pass
-// through unscoped rather than going dark for a caller we can't identify.
+// could not be resolved at all (no session_id, or a session_id with no roster
+// entry — e.g. a remote HTTP caller, a probe, or a not-yet-registered
+// session), the caller passes in an empty callerSessionID and entries pass
+// through unscoped rather than going dark. This is a relevance filter, not a
+// security boundary.
 func scopeRosterEntries(entries []store.RosterEntry, callerSessionID, callerTeam string) []store.RosterEntry {
 	if callerTeam != "" {
 		var out []store.RosterEntry
@@ -169,8 +168,22 @@ func classifyStoreErr(err error) *CallError {
 	return internalErr(err.Error())
 }
 
-// HandleToolCall dispatches a tools/call request to the appropriate handler.
+// HandleToolCall dispatches a tools/call request for the stdio roster-mcp.
+// Identity comes from the request alone, as on HTTP; cmd/roster-mcp refuses a
+// registerPeer it cannot attribute (CheckStdioIdentity) before calling this.
 func HandleToolCall(s store.Store, rawParams json.RawMessage) (Result, *CallError) {
+	return handleToolCall(s, rawParams)
+}
+
+// HandleToolCallHTTP is HandleToolCall for hookd's HTTP transport, where hookd
+// has already injected _meta from the call's PreToolUse (matched by
+// tool_use_id; measured on Claude Code 2.1.319: its own _meta carries only
+// claudecode/toolUseId and progressToken, never a session_id).
+func HandleToolCallHTTP(s store.Store, rawParams json.RawMessage) (Result, *CallError) {
+	return handleToolCall(s, rawParams)
+}
+
+func handleToolCall(s store.Store, rawParams json.RawMessage) (Result, *CallError) {
 	var p callParams
 	if err := json.Unmarshal(rawParams, &p); err != nil {
 		return Result{}, validationErr("invalid params")
@@ -184,11 +197,15 @@ func HandleToolCall(s store.Store, rawParams json.RawMessage) (Result, *CallErro
 	ctx := context.Background()
 
 	resolveSessionID(&p.Meta)
-	callerTeam := resolveCallerTeam(ctx, s, p.Meta.SessionID, p.Meta.AgentType)
+	callerTeam, known := resolveCallerTeam(ctx, s, p.Meta.SessionID, p.Meta.agent())
+	scopeSessionID := p.Meta.SessionID
+	if !known {
+		scopeSessionID = ""
+	}
 
 	switch p.Name {
 	case "roster_listAgents":
-		return handleListAgents(ctx, s, p.Arguments, p.Meta.SessionID, callerTeam)
+		return handleListAgents(ctx, s, p.Arguments, scopeSessionID, callerTeam)
 	case "roster_getAgent":
 		return handleGetAgent(ctx, s, strArg("roster_id"))
 	case "roster_resolveId":
@@ -196,6 +213,9 @@ func HandleToolCall(s store.Store, rawParams json.RawMessage) (Result, *CallErro
 	case "registerPeer":
 		if v, _ := p.Arguments["session_id"].(string); v == "" && p.Meta.SessionID != "" {
 			p.Arguments["session_id"] = p.Meta.SessionID
+		}
+		if p.Meta.CodexTurn != nil && strArg("runtime") == "" {
+			p.Arguments["runtime"] = "codex"
 		}
 		return handleRegisterPeer(ctx, s, p.Arguments, strArg)
 	case "verifyToken":
@@ -356,6 +376,9 @@ func handleListAgents(ctx context.Context, s store.Store, args map[string]interf
 		views = append(views, buildView(entry, session, nil))
 	}
 
+	if views == nil {
+		views = []agentView{}
+	}
 	return JSONResult(views), nil
 }
 
@@ -426,6 +449,9 @@ func handleRegisterPeer(ctx context.Context, s store.Store, args map[string]inte
 
 	sessionID := strArg("session_id")
 	teamName := strArg("team_name")
+	if rosterutil.IsAutoTeamName(teamName) {
+		return Result{}, validationErr("team_name " + teamName + " is Claude Code's implicit per-session team name (session-<8 hex>), not a registered team name: it comes from the harness, not from you, and every roster, health and ctop reader would show it as a real team. Pass a name only if one was already chosen before this call (by the operator, or in the session-protocol naming step). If you would be choosing it now, omit team_name instead: the session then has no registered team and ctop shows '?', which is correct. Do not invent a name just to satisfy this error.")
+	}
 	busTeam := strArg("bus_team")
 	model := strArg("model")
 
@@ -454,19 +480,11 @@ func handleRegisterPeer(ctx context.Context, s store.Store, args map[string]inte
 				return Result{}, classifyStoreErr(err)
 			}
 
-			bearerToken, err := rosterutil.MintToken(ctx, s, existingID)
-			if err != nil {
-				return Result{}, internalErr(err.Error())
-			}
-
 			if teamName != "" {
 				propagateSessionTeam(ctx, s, sessionID, teamName, existingID)
 			}
 
-			return JSONResult(map[string]string{
-				"roster_id":    existingID,
-				"bearer_token": bearerToken,
-			}), nil
+			return JSONResult(map[string]string{"roster_id": existingID}), nil
 		}
 	}
 
@@ -484,7 +502,7 @@ func handleRegisterPeer(ctx context.Context, s store.Store, args map[string]inte
 		opts.ParentRef = &parentRef
 	}
 
-	rosterID, bearerToken, err := rosterutil.RegisterPeer(ctx, s, opts)
+	rosterID, err := rosterutil.CreatePeer(ctx, s, opts)
 	if err != nil {
 		return Result{}, classifyStoreErr(err)
 	}
@@ -493,19 +511,18 @@ func handleRegisterPeer(ctx context.Context, s store.Store, args map[string]inte
 		propagateSessionTeam(ctx, s, opts.SessionID, opts.TeamName, rosterID)
 	}
 
-	return JSONResult(map[string]string{
-		"roster_id":    rosterID,
-		"bearer_token": bearerToken,
-	}), nil
+	return JSONResult(map[string]string{"roster_id": rosterID}), nil
 }
 
 // propagateSessionTeam mirrors a newly-set team_name onto the session row
 // (sessions.team_name is unscoped by agent_name, so this covers every
-// agent_name sharing sessionID in one write) and onto any sibling
-// agent_roster entries for the same session_id that were created before this
-// team assignment (e.g. auto-registered teammates that joined before
-// /teamster:bootstrap named the team). Best-effort: a failed lookup or update
-// here must not fail the registerPeer call that already succeeded.
+// agent_name sharing a session_id in one write) and onto every roster entry
+// that belongs to the registering lead: siblings sharing its session_id, and
+// descendants reached through the parent_ref chain, which on macOS/remote are
+// separate top-level sessions with their own session_id. Entries are written
+// with the single-column SetRosterTeamName, never a whole-row Upsert, so a
+// concurrent update to another column is not lost. Best-effort: a failed
+// lookup or update must not fail the registerPeer call that already succeeded.
 func propagateSessionTeam(ctx context.Context, s store.Store, sessionID, teamName, newRosterID string) {
 	_ = s.SetSessionTeam(ctx, sessionID, teamName)
 
@@ -513,15 +530,38 @@ func propagateSessionTeam(ctx context.Context, s store.Store, sessionID, teamNam
 	if err != nil {
 		return
 	}
+	byID := make(map[string]store.RosterEntry, len(entries))
 	for _, e := range entries {
-		if e.RosterID == newRosterID || e.TeamName == teamName {
+		byID[e.RosterID] = e
+	}
+	rootOf := func(e store.RosterEntry) string {
+		return lineage.Root(e.RosterID, func(id string) (string, bool) {
+			cur, ok := byID[id]
+			if !ok || cur.ParentRef == nil || *cur.ParentRef == "" {
+				return "", false
+			}
+			if _, ok := byID[*cur.ParentRef]; !ok {
+				return "", false
+			}
+			return *cur.ParentRef, true
+		})
+	}
+	seenSessions := map[string]bool{sessionID: true}
+	for _, e := range entries {
+		if e.RosterID == newRosterID {
 			continue
 		}
-		if e.SessionID == nil || *e.SessionID != sessionID {
+		sameSession := e.SessionID != nil && *e.SessionID == sessionID
+		if !sameSession && rootOf(e) != newRosterID {
 			continue
 		}
-		e.TeamName = teamName
-		_ = s.UpsertRosterEntry(ctx, e)
+		if e.TeamName != teamName {
+			_ = s.SetRosterTeamName(ctx, e.RosterID, teamName)
+		}
+		if e.SessionID != nil && !seenSessions[*e.SessionID] {
+			seenSessions[*e.SessionID] = true
+			_ = s.SetSessionTeam(ctx, *e.SessionID, teamName)
+		}
 	}
 }
 
@@ -623,6 +663,9 @@ func handleGetRosterEntry(ctx context.Context, s store.Store, args map[string]in
 		views = append(views, buildView(entry, session, nil))
 	}
 
+	if views == nil {
+		views = []agentView{}
+	}
 	return JSONResult(views), nil
 }
 
@@ -703,7 +746,7 @@ var ToolDefs = []map[string]interface{}{
 	},
 	{
 		"name":        "registerPeer",
-		"description": "Register a new agent and mint a bearer token. session_id is optional (omit for spawn-time unbound registration).",
+		"description": "Register a new agent and return its roster_id. No credential is issued: a bearer token returned to the model would be written into a transcript and never expire. session_id is optional (omit for spawn-time unbound registration).",
 		"inputSchema": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{

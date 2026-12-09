@@ -27,7 +27,7 @@ telemetry — no wire contract exists for per-tool-call Codex activity yet.
 Reliability contract (non-negotiable, shipped-to-remote code, matches
 codex-hook.py's posture): pure stdlib only, exit 0 in every case including
 an unexpected exception, HTTP timeouts capped at 2s, never block, every
-error logged to ~/teamster/var/codex-scraper-errors.log and swallowed.
+error logged to <basedir>/var/codex-scraper-errors.log and swallowed.
 """
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ import argparse
 import getpass
 import json
 import logging
+import logging.handlers
 import os
 import re
 import socket
@@ -53,17 +54,50 @@ _IDENTITY_WS_RUN = re.compile("[" + re.escape(_IDENTITY_WS) + "]+")
 
 
 def _subagent_name(nick, role, tid) -> str:
-    """"@" + trimmed nickname, else trimmed role, else thread id[:8]; each
+    """"@" + trimmed nickname, else trimmed role, else the LAST 8 characters of
+    the thread id (the random tail of a UUIDv7; the first 8 are a millisecond
+    timestamp, so threads started seconds apart shared a prefix); each
     candidate is trimmed before falling back, ASCII-whitespace runs -> "-"."""
     name = ((nick or "").strip(_IDENTITY_WS) or
-            (role or "").strip(_IDENTITY_WS) or tid[:8])
+            (role or "").strip(_IDENTITY_WS) or tid[-8:])
     return "@" + _IDENTITY_WS_RUN.sub("-", name)
 
 
+def _script_tree() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "..", ".."), os.path.join(here, "..")):
+        if os.path.isfile(os.path.join(cand, "lib", "hook", "teamster.py")):
+            return os.path.abspath(cand)
+    return ""
+
+
+def _basedir() -> str:
+    """The client tree: TEAMSTER_BASEDIR, else the tree this script is installed
+    in (lib/scripts/ or bin/), else ~/teamster."""
+    return (os.environ.get("TEAMSTER_BASEDIR") or _script_tree()
+            or os.path.join(os.path.expanduser("~"), "teamster"))
+
+
+def _remote_config() -> dict:
+    """<basedir>/etc/teamster-remote.json, written at remote install. Any problem
+    (absent, unreadable, bad JSON, not an object) yields {}."""
+    try:
+        with open(os.path.join(_basedir(), "etc", "teamster-remote.json"), "rb") as f:
+            cfg = json.loads(f.read(65536).decode("utf-8-sig"))
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _remote_str(cfg: dict, key: str) -> str:
+    v = cfg.get(key)
+    return v.strip() if isinstance(v, str) else ""
+
+
 def _read_version() -> str:
-    """Read ~/teamster/VERSION; fall back to 'dev'. Mirrors token-scraper.py."""
+    """Read <basedir>/VERSION; fall back to 'dev'. Mirrors token-scraper.py."""
     candidates = [
-        os.path.join(os.path.expanduser("~"), "teamster", "VERSION"),
+        os.path.join(_basedir(), "VERSION"),
         os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "..", "..", "..", "VERSION"),
     ]
@@ -106,6 +140,11 @@ _KNOWN: dict = {
     "gpt-6-astra":  (0.00001,    0.00005,   0.000001,    0.0000125),
     "gpt-6.1-sol":  (0.000002,   0.00001,   0.0000001,   0.0000025),
     "gpt-6-sol":    (0.000002,   0.00001,   0.0000002,   0.0000025),
+    # Standard short-context rates, official pricing page fetched 2026-12-05.
+    # gpt-6.2-terra is unpublished and deliberately absent.
+    "gpt-6.2-astra": (0.000008,  0.00004,   0.0000004,   0.00001),
+    "gpt-6.2-sol":   (0.000002,  0.00001,   0.0000001,   0.0000025),
+    "gpt-6.1-terra": (0.000001,  0.000005,  0.00000005,  0.00000125),
     # gpt-5.1-codex/gpt-5.2-codex/o3/o4-mini are real selectable Codex model
     # IDs with no current published rate (superseded / not a standalone
     # priced row) — deliberately NOT given a fabricated entry; they fall
@@ -116,6 +155,14 @@ _KNOWN: dict = {
 # Wire marker for "priced from the embedded table"; hookd swaps it for the
 # runtime's sentinel rate id.
 EMBEDDED_FALLBACK_RATE_ID = -1
+
+
+def _prefix_match(model: str, key: str) -> bool:
+    """True when key is a prefix of model ending at a name-segment boundary
+    (end of name, or '-', '@', ':', '['). Mirrors store.PrefixMatch in Go."""
+    if not model.startswith(key):
+        return False
+    return len(model) == len(key) or model[len(key)] in "-@:["
 
 
 def _price_for(model: str):
@@ -134,7 +181,7 @@ def _price_for(model: str):
     best_key = ""
     best_rates = None
     for key, rates in _KNOWN.items():
-        if model.startswith(key) and len(key) > len(best_key):
+        if _prefix_match(model, key) and len(key) > len(best_key):
             best_key = key
             best_rates = rates
     if best_rates is not None:
@@ -200,17 +247,20 @@ def _resolve_rate(rates, model: str, runtime: str = "codex", now=None):
     best = None
     best_rank = None
     for r in rates or []:
-        if (r.get("runtime") != runtime or r.get("variant") != "base"
-                or r.get("valid_to") is not None):
+        if r.get("runtime") != runtime or r.get("variant") != "base":
             continue
         start = _parse_ts(r.get("valid_from"))
         if start is None or start > now:
             continue
+        if r.get("valid_to") is not None:
+            end = _parse_ts(r["valid_to"])
+            if end is None or end <= now:
+                continue
         key = r.get("model_key") or ""
         kind = r.get("match_kind")
         if kind == "exact" and key == model:
             tier = (0, 0)
-        elif kind == "prefix" and key and model.startswith(key):
+        elif kind == "prefix" and key and _prefix_match(model, key):
             tier = (1, -len(key))
         else:
             continue
@@ -239,9 +289,9 @@ def _cost_from_rate(rate: dict, input_tokens: int, output_tokens: int,
 # ---------------------------------------------------------------------------
 
 def _log_error(msg: str, **extra) -> None:
-    """Append a JSON line to ~/teamster/var/codex-scraper-errors.log. Never raises."""
+    """Append a JSON line to <basedir>/var/codex-scraper-errors.log. Never raises."""
     try:
-        log_dir = os.path.join(os.path.expanduser("~"), "teamster", "var")
+        log_dir = os.path.join(_basedir(), "var")
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, "codex-scraper-errors.log")
         try:
@@ -258,6 +308,67 @@ def _log_error(msg: str, **extra) -> None:
             f.write(json.dumps(entry) + "\n")
     except Exception:
         pass  # logging must never crash the scraper
+
+
+def _lock_file(f):
+    """Try a non-blocking exclusive lock on open file f. True if acquired,
+    False if another process holds it, None if no lock primitive exists."""
+    if sys.platform == "win32":
+        try:
+            import msvcrt
+        except ImportError:
+            return None
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _acquire_single_instance(path: str):
+    """Hold an exclusive lock on `path` for the process lifetime (the OS drops it
+    on exit or crash). Returns the open file, None if another process holds it,
+    or an unlocked devnull handle when locking is impossible (fail open: run
+    unguarded rather than not at all)."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        f = open(path, "a+b")
+    except OSError:
+        return open(os.devnull)
+    got = _lock_file(f)
+    if got is False:
+        f.close()
+        return None
+    return f
+
+
+def _attach_file_log(path: str, rotate: bool) -> None:
+    """pythonw.exe has no stderr: send the root logger to a file instead.
+    Rotate only while holding the single-instance lock, so a second process can
+    never rename the file under a live peer; otherwise plain append."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if rotate:
+            handler = logging.handlers.RotatingFileHandler(
+                path, maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        else:
+            handler = logging.FileHandler(path, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        root = logging.getLogger()
+        root.addHandler(handler)
+        root.setLevel(logging.INFO)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +438,7 @@ def _new_cursor() -> dict:
     agent_name / subagent (DESIGN.md D2): a file is a subagent iff
     session_meta.parent_thread_id is non-empty OR thread_source ==
     "subagent"; its agent_name is "@" + (agent_nickname or agent_role or
-    thread_id[:8]) with whitespace runs collapsed to "-". Root threads keep
+    thread_id[-8:]) with whitespace runs collapsed to "-". Root threads keep
     agent_name "" and subagent False. The subagent flag drives the session
     upsert's relationship/agent_id fields.
 
@@ -343,7 +454,7 @@ def _new_cursor() -> dict:
         "seq": 0,
         "session_id": "",
         "thread_id": "",
-        "agent_name": "",  # "@"+nickname|role|id[:8] for a subagent thread, else ""
+        "agent_name": "",  # "@"+nickname|role|id[-8:] for a subagent thread, else ""
         "subagent": False,  # parent_thread_id set or thread_source == "subagent"
         "cwd": "",
         "originator": "",
@@ -351,12 +462,22 @@ def _new_cursor() -> dict:
         "model": "",  # last-known model, updated per turn_context
         "usage_record_seen": False,
         "pending_registration": False,  # set on identity change, cleared once hookd accepts the /session upsert
+        "guardian": False,  # thread_source == "guardian_review": no session row, rows booked under the parent
+        "parent_thread_id": "",
+        "identity_v2": False,  # guardian/name rules applied to this cursor (see _migrate_identity)
     }
 
 
 class _PostFailed(Exception):
     """Raised when a telemetry POST fails, so the read loop stops here and
     does not advance the cursor past the unsent row (retried next poll)."""
+
+
+class _GuardianWait(_PostFailed):
+    """Raised when a guardian_review row cannot be booked yet because its parent
+    thread's file has not been scanned (or has no model yet): the read loop
+    stops at this row, exactly as for a failed POST, and retries next poll.
+    Never booked under a guessed name."""
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +496,8 @@ class Scraper:
         self.cursor_path = cursor_path
         self.dry_run = dry_run
         self.cursors: dict = {}  # path -> cursor dict (see _new_cursor)
+        self._guardian_warned: set = set()  # per run: guardian threads already warned as waiting
+        self.compressed: list = []  # *.jsonl.zst seen by the last discover_files
         self.rates = rates  # list of /rates dicts, or None -> embedded _KNOWN
 
     # ------------------------------------------------------------------
@@ -415,13 +538,30 @@ class Scraper:
         exception, matching Go's WalkDir-error-swallowing discoverFiles).
         Sorted for deterministic processing order across runs."""
         files = []
+        self.compressed = []
         for root in self.roots:
             for dirpath, _dirnames, filenames in os.walk(root):
                 for name in filenames:
                     if name.endswith(".jsonl"):
                         files.append(os.path.join(dirpath, name))
+                    elif name.endswith(".jsonl.zst"):
+                        self.compressed.append(os.path.join(dirpath, name))
         files.sort()
+        self.compressed.sort()
         return files
+
+    def _note_compressed(self) -> None:
+        """Codex recompresses rollouts older than 7 days to .jsonl.zst, which the
+        stdlib cannot read (before 3.14). Skip them, and say so once per file:
+        the cursor entry is the flag. rollout-compress-*.tmp (a compression in
+        flight) never matches discovery and is not flagged: it is transient."""
+        for path in self.compressed:
+            if path in self.cursors:
+                continue
+            logging.warning("skipping compressed rollout %s: .zst is not read, "
+                            "any usage not yet ledgered from it is not recorded", path)
+            _log_error("compressed rollout skipped", path=path)
+            self.cursors[path] = {"skipped": "zst"}
 
     # ------------------------------------------------------------------
     # Poll
@@ -431,12 +571,30 @@ class Scraper:
         """Process new bytes in every discovered rollout file once, then
         persist cursor state. Oneshot — called exactly once per invocation
         (cron/launchd timer), matching the Go binary's systemd-timer design."""
-        for path in self.discover_files():
+        files = self.discover_files()
+        # Migrate every old cursor before any file is processed, so a guardian
+        # scanned before its parent never reads the parent's un-migrated name.
+        for path in files:
+            cur = self.cursors.get(path)
+            if isinstance(cur, dict) and cur.get("offset", 0) > 0 and not cur.get("identity_v2"):
+                self._migrate_identity(path, cur)
+        for path in files:
             try:
                 self.process_file(path)
             except Exception as exc:
                 logging.error("process file error path=%s: %s", path, exc)
                 _log_error("process file error", path=path, error=str(exc))
+        # A guardian file sorted before its parent's waited above; the parent's
+        # cursor exists now, so give those files one more pass in the same poll.
+        for path in self.discover_files():
+            cur = self.cursors.get(path)
+            if isinstance(cur, dict) and cur.get("guardian"):
+                try:
+                    self.process_file(path)
+                except Exception as exc:
+                    logging.error("process file error path=%s: %s", path, exc)
+                    _log_error("process file error", path=path, error=str(exc))
+        self._note_compressed()
 
         if not self.dry_run:
             self.save_cursors()
@@ -452,6 +610,8 @@ class Scraper:
             return  # file disappeared between discovery and stat
 
         cursor = self.cursors.setdefault(path, _new_cursor())
+        if cursor.get("offset", 0) > 0 and not cursor.get("identity_v2"):
+            self._migrate_identity(path, cursor)
 
         # Reset if the file was truncated/rotated (defensive; rollout files
         # are normally append-only, but history.max_bytes retention is a
@@ -552,6 +712,19 @@ class Scraper:
                 is_sub = bool(payload.get("parent_thread_id")) or \
                     payload.get("thread_source") == "subagent"
                 cursor["subagent"] = is_sub
+                cursor["identity_v2"] = True
+                cursor["parent_thread_id"] = payload.get("parent_thread_id") or ""
+                if payload.get("thread_source") == "guardian_review":
+                    # A Codex 0.174.0 auto-review thread: its own rollout file, no
+                    # session of its own. Rows are booked under the parent thread
+                    # (agent_name and model resolved per row, _guardian_booking).
+                    cursor["guardian"] = True
+                    cursor["agent_name"] = ""
+                    cursor["cwd"] = payload.get("cwd", "")
+                    cursor["originator"] = payload.get("originator", "")
+                    cursor["cli_version"] = payload.get("cli_version", "")
+                    return False
+                cursor["guardian"] = False
                 if is_sub:
                     cursor["agent_name"] = _subagent_name(
                         payload.get("agent_nickname"),
@@ -573,7 +746,7 @@ class Scraper:
             # last seen.
             if model and model != "codex-auto-review" and model != cursor["model"]:
                 cursor["model"] = model
-                return True
+                return not cursor.get("guardian")
             return False
 
         if typ == "token_usage_record":
@@ -636,6 +809,13 @@ class Scraper:
         input_tokens already excludes cache reads — do not copy that
         assumption here.
         """
+        agent_name, model = cursor["agent_name"], cursor["model"]
+        if cursor.get("guardian"):
+            booked = self._guardian_booking(cursor)
+            if booked is None:
+                raise _GuardianWait()
+            agent_name, model = booked
+
         seq = cursor["seq"]
         cursor["seq"] = seq + 1
 
@@ -669,7 +849,7 @@ class Scraper:
             uncached_input = 0
 
         rate_id = 0
-        rate = _resolve_rate(self.rates, cursor["model"]) if self.rates else None
+        rate = _resolve_rate(self.rates, model) if self.rates else None
         if rate is not None:
             try:
                 cost_usd, rate_id = _cost_from_rate(
@@ -677,11 +857,11 @@ class Scraper:
                     cached_input_tokens, cache_write_input_tokens)
             except (KeyError, TypeError, ValueError) as exc:
                 logging.warning("malformed rate row, using embedded table "
-                                "model=%s: %s", cursor["model"], exc)
+                                "model=%s: %s", model, exc)
                 rate_id = 0
                 rate = None
         if rate is None:
-            cost_usd = compute_cost(cursor["model"], uncached_input, output_tokens,
+            cost_usd = compute_cost(model, uncached_input, output_tokens,
                                      cached_input_tokens, cache_write_input_tokens)
             if cost_usd > 0:  # $0 means unknown model or no tokens, not a fallback price
                 rate_id = EMBEDDED_FALLBACK_RATE_ID
@@ -690,14 +870,17 @@ class Scraper:
         row = {
             "message_id": message_id,
             "session_id": cursor["session_id"],
-            "agent_name": cursor["agent_name"],  # "" for direct/parent spend, "@"+nickname for a subagent thread
+            "agent_name": agent_name,  # "" for direct/parent spend, "@"+nickname for a subagent thread; a guardian's rows carry its parent's
             "host": self.host,
             "username": self.username,
-            "model": cursor["model"],
+            "model": model,  # a guardian's rows are priced at its parent thread's model
             "input_tokens": uncached_input,
             "output_tokens": output_tokens,
             "cache_read_tokens": cached_input_tokens,
             "cache_write_tokens": cache_write_input_tokens,
+            # OpenAI has no TTL split: cache writes are priced, and recomputed by
+            # drift/repoint, in the 5m bucket.
+            "cache_write_5m": cache_write_input_tokens,
             "cost_usd": cost_usd,
             "timestamp": ts,
             "runtime": "codex",
@@ -719,6 +902,60 @@ class Scraper:
                           row["session_id"], row["message_id"])
             cursor["seq"] = seq  # do not consume the sequence number for an unsent row
             raise _PostFailed()
+
+    def _find_thread_cursor(self, thread_id: str):
+        best = None
+        for cur in self.cursors.values():
+            if isinstance(cur, dict) and thread_id and cur.get("thread_id") == thread_id and not cur.get("guardian"):
+                # a thread seen under two paths (sessions -> archived_sessions): the further-read cursor wins
+                if best is None or cur.get("offset", 0) > best.get("offset", 0):
+                    best = cur
+        return best
+
+    def _guardian_booking(self, cursor: dict):
+        """(agent_name, model) a guardian_review thread's rows are booked under:
+        its parent thread's, read from the parent's cursor (the parent's file is
+        usually scanned earlier in the same poll). None until the parent is
+        known AND has a model: the caller waits instead of booking under a
+        guessed name. The model is the parent's latest, an estimate of what the
+        guardian ran (its own rollout only ever names the sentinel)."""
+        parent = self._find_thread_cursor(cursor.get("parent_thread_id", ""))
+        if parent is None or not parent.get("model"):
+            if cursor.get("thread_id") not in self._guardian_warned:
+                self._guardian_warned.add(cursor.get("thread_id"))
+                logging.warning(
+                    "guardian_review thread %s waits for its parent %s (not scanned yet, "
+                    "or no model yet); its usage is not booked until then",
+                    cursor.get("thread_id"), cursor.get("parent_thread_id"))
+            return None
+        return parent.get("agent_name", ""), parent["model"]
+
+    def _migrate_identity(self, path: str, cursor: dict) -> None:
+        """A cursor saved before the guardian/name rules never re-reads its
+        session_meta (the offset is past it): re-derive the flags once from the
+        file's first line so a thread already being tailed folds correctly from
+        now on. Rows already booked are left to the backfill plan."""
+        cursor["identity_v2"] = True
+        try:
+            with open(path, "rb") as f:
+                first = f.readline()
+            env = json.loads(first)
+        except (OSError, ValueError):
+            return
+        payload = env.get("payload") if isinstance(env, dict) else None
+        if not isinstance(payload, dict) or env.get("type") != "session_meta":
+            return
+        cursor["parent_thread_id"] = payload.get("parent_thread_id") or ""
+        if payload.get("thread_source") == "guardian_review":
+            cursor["guardian"] = True
+            cursor["agent_name"] = ""
+            cursor["pending_registration"] = False
+        elif cursor.get("subagent") and payload.get("id"):
+            name = _subagent_name(
+                payload.get("agent_nickname"), payload.get("agent_role"), payload["id"])
+            if name != cursor.get("agent_name"):
+                cursor["agent_name"] = name
+                cursor["pending_registration"] = True  # post /session for the new name
 
     def _post_telemetry(self, row: dict) -> bool:
         """POST one row to hookd's /telemetry. Returns True on 202 Accepted."""
@@ -835,7 +1072,7 @@ def _format_event_timestamp(raw: str) -> str:
 def _data_dir() -> str:
     """Resolve ~/teamster/var, matching token-scraper.py's _data_dir()."""
     home = os.path.expanduser("~")
-    basedir = os.environ.get("TEAMSTER_BASEDIR", "")
+    basedir = os.environ.get("TEAMSTER_BASEDIR", "") or _script_tree()
     if basedir:
         d = os.path.join(basedir, "var")
         os.makedirs(d, exist_ok=True)
@@ -857,7 +1094,9 @@ def _hub_base_url() -> str:
     from TEAMSTER_HOOK_SERVER_URL, matching token-scraper.py's convention.
     The hub URL must be the hub's HOSTNAME, never localhost — a healed
     localhost breaks remotes (LESSONS.md §7)."""
-    hook_url = os.environ.get("TEAMSTER_HOOK_SERVER_URL", "http://localhost:9125/event")
+    hook_url = (os.environ.get("TEAMSTER_HOOK_SERVER_URL")
+                or _remote_str(_remote_config(), "hub_url")
+                or "http://localhost:9125/event")
     base = hook_url
     if base.endswith("/event"):
         base = base[:-len("/event")]
@@ -904,11 +1143,6 @@ def main() -> int:
         print(f"codex-scraper {__version__}")
         return 0
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        stream=sys.stderr)
-
     codex_home = _codex_home()
     roots = [
         os.path.join(codex_home, "sessions"),
@@ -924,7 +1158,7 @@ def main() -> int:
     data_dir = _data_dir()
     cursor_path = os.path.join(data_dir, "codex-scraper-cursors.json")
 
-    host = os.environ.get("TEAMSTER_HOST", "")
+    host = os.environ.get("TEAMSTER_HOST", "") or _remote_str(_remote_config(), "host")
     if not host:
         try:
             host = socket.gethostname().split(".")[0]
@@ -937,6 +1171,25 @@ def main() -> int:
             username = getpass.getuser()
         except Exception:
             username = ""
+
+    lock = None
+    if not dry_run:
+        lock = _acquire_single_instance(os.path.join(data_dir, "codex-scraper.lock"))
+        if lock is None:
+            if sys.stderr is not None:
+                logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                                    format="%(asctime)s %(levelname)s %(message)s")
+                logging.info("another codex-scraper holds the lock, exiting")
+            return 0
+
+    if sys.stderr is None:
+        _attach_file_log(os.path.join(_basedir(), "var", "codex-scraper.log"),
+                         rotate=lock is not None)
+    else:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(message)s",
+            stream=sys.stderr)
 
     logging.info("codex-scraper %s starting roots=%s telemetry_url=%s "
                 "session_url=%s dry_run=%s", __version__, roots, telemetry_url,
@@ -959,6 +1212,9 @@ def main() -> int:
     except Exception as exc:
         _log_error("poll error", error=str(exc))
         logging.error("poll error: %s", exc)
+    finally:
+        if lock is not None:
+            lock.close()
 
     return 0
 

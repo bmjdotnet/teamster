@@ -23,6 +23,15 @@ column list). This is the one identity fact every other section below
 assumes: Codex data is never merged into or confused with Claude Code data,
 it's a parallel, identically-shaped stream distinguished by this enum.
 
+Two writers set a session's `runtime`: `POST /session` (always `codex`) and
+hookd's hook path. The hook path takes it from the event's `_runtime` marker,
+which the Codex hook client sets to `"codex"` on every event (v0.4.0+); an event
+without the marker is `claude_code`. Codex remotes installed from v0.2.4-v0.3.1
+send no marker, so the store also treats `codex` as sticky: `UpsertSession` and
+`UpsertRosterEntry` (both backends) never overwrite a stored `codex` runtime
+with another value. Upgrading the remote is still needed for the marker's other
+consumers (wake/nudge routing).
+
 ## Installer integration
 
 ### `--codex-mode` flag
@@ -159,6 +168,19 @@ directory name under `~/.codex/skills/`. It ships ambient (like
 read and follow the sibling `teamster-solo` skill inline rather than
 duplicating that flow.
 
+`teamster-solo` also gives the session a team name, mirroring Claude Code's
+solo flow (session-protocol Steps 4a/4b): it generates a name from the focus
+slug, calls the roster server's `registerPeer(agent_name="", runtime="codex",
+relationship="lead", team_name=...)` once as the lead, verifies it with
+`getRosterEntry`, and stamps `team:<name>` on the strategic Outcome. No
+`session_id` is passed: Codex sends its session in `x-codex-turn-metadata` on
+every MCP call, and hookd uses that to update the lead's existing roster row
+and `sessions.team_name`. The step is skipped, with a note to the operator, when
+the roster server is unreachable. Codex subagents never call it. Because
+skills are fully re-copied on every install, existing hosts pick this up on the
+next install or `install-remote` with no restart; sessions already running keep
+the old text until their next `$teamster-solo`.
+
 ### Hooks channel
 
 Codex reads hook registrations **only** from inline `[[hooks.<Event>]]`
@@ -187,41 +209,86 @@ Teamster's v1 installer registers three: `SessionStart`, `PreToolUse`,
 `PostToolUse` (`codexconfig.TeamsterHookSpecs`), each pointed at
 `python3 <basedir>/lib/hook/codex-hook.py` with matcher `.*` (every event,
 every tool — the live feed wants everything) and a 10-second timeout. The
-command is written as an explicit `python3 <path>` invocation, not a bare
+command is written (hub: `codexconfig.TeamsterHookSpecs`; the remote Python
+installer writes `<--python3 interpreter or sys.executable> <path>`,
+shell-quoted) as an explicit interpreter-plus-path invocation, not a bare
 path relying on the shebang/executable bit, since Codex's hook execution
 was confirmed live to handle a multi-word command string correctly — this
 removes any dependency on the installer preserving the executable bit.
+The command carries no `/usr/bin/env K=V` prefix: Codex hooks have no `env`
+field, so the hook finds the hub itself (see "Where the hook finds the hub"
+below). On a Windows remote, Codex runs hooks through PowerShell (`pwsh`
+preferred), where a quoted program token fails; the installer can
+also write a `commandWindows` key pointing at an unquoted, space-free
+`<teamster_dir>\bin\codex-hook.cmd` launcher, which works under cmd, pwsh and
+powershell alike. On Windows Codex substitutes `commandWindows` for `command`
+at discovery, before the trust hash is computed, so the hash covers the
+effective command only; `command` stays the POSIX form. The remote installer
+emits `commandWindows` only when it runs on Windows or is given
+`--hook-launcher-windows`; POSIX remotes get none. Generating and staging
+`bin\codex-hook.cmd` itself is not in the Phase 0 code and is Phase 2 work.
 `codex-hook.py` is pure-stdlib Python (client-side components avoid
 requiring a Go toolchain on hosts that only run Codex, the same reasoning
 that keeps `teamster.py` in Python) and imports `teamster.py`'s redaction
 and error-logging helpers directly, so the two files must ship together in
 `lib/hook/`.
 
-#### Hook output: warnings are not delivered to Codex agents
+#### Where the hook finds the hub
 
-`codex-hook.py` is fire-and-forget: it POSTs the event to hookd and ignores
-the response body (2-second timeout, always exit 0). hookd's response
-carries `additionalContext` on `PreToolUse` and `UserPromptSubmit` events:
-the focus-absent nudge, pressure nudges, and queued WMS warnings, including
-the follow-up that tells an agent to call `wms_setFocus` when
-`wms_claimWorkUnit`'s focus-interval request was declined. Claude Code's hook
-client forwards that text to the agent. Codex's does not, and the Codex
-installer registers no `UserPromptSubmit` hook at all, so on Codex none of
-those warnings is delivered by any path.
+`codex-hook.py` resolves the host label and hookd URL itself, in this order,
+first hit wins: the environment (`TEAMSTER_HOST`, `TEAMSTER_HOOK_SERVER_URL`),
+then `<basedir>/etc/teamster-remote.json` (`host`, `hub_url`; written by
+`remote-setup.sh` before the Codex step), then `<basedir>/etc/teamster.yaml`
+(`hookd.port` only), then the hub-local default (this host's name, port 9125).
+This replaces the old inline `env` prefix on the hook command. The scraper and
+context subscriber are not covered by this chain; they read the environment.
 
-Consequence for agents: after `wms_claimWorkUnit`, a Codex agent must call
-`wms_setFocus` itself (the solo skill says so) rather than wait for a
-nudge. Forwarding was left unimplemented because Codex's handling of a JSON
-stdout payload from a `PreToolUse` hook was only checked at 0.137.0 and an
-unexpected shape risks interfering with `codex exec`. Closing the gap needs
-a live check of that protocol on the supported builds first; the client's
-bounded timeout and fail-open behavior must be kept either way.
+#### Hook output
+
+`codex-hook.py` POSTs each event to hookd (2-second timeout, always exit 0,
+fail-open) and reads hookd's JSON response (capped at 4 KiB). It prints to
+stdout on exactly two events; both shapes were verified live on Codex 0.159.3
+and 0.167.0:
+
+- **PostToolUse**: a non-empty `additionalContext` is printed as
+  `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"..."}}`.
+  Codex places it in the model's context at the next tool boundary. This is
+  how the mailbox line ("mailbox: N item(s) waiting — call
+  `mailbox_checkin`") reaches a busy Codex agent.
+- **Stop**: `decision == "block"` is printed as
+  `{"decision":"block","reason":"..."}`. Codex continues the turn with the
+  reason as a new prompt, so mail that arrived during a tool-less stretch is
+  handled before the turn ends.
+
+Every other event prints nothing. In particular `PreToolUse` and
+`UserPromptSubmit` output is only schema-documented for Codex, so it is not
+echoed: the focus-absent nudge, pressure nudges and queued WMS warnings that
+hookd attaches to those events are still not delivered to Codex agents. After
+`wms_claimWorkUnit` a Codex agent must call `wms_setFocus` itself.
+
+The installer registers five hooks: `SessionStart`, `PreToolUse` and
+`PostToolUse` (matcher `.*`), plus `UserPromptSubmit` and `Stop` (no matcher).
+Remotes get all five; the idle wake over the app-server socket is hub-only.
+Codex reads its config at daemon start, so **the Codex daemon must be
+restarted** after an install or upgrade for the two new hooks to load and
+fire. The trust hashes of the three original hooks are unchanged.
 
 Hooks require a one-time trust step Codex normally does interactively via
 its TUI. Teamster's installer writes the trust block directly — no TUI, no
 `--dangerously-bypass-hook-trust` flag needed — as
 `[hooks.state."<absolute-config-path>:<event_snake_case>:0:0"] trusted_hash
-= "sha256:..."`. The hash is computed purely from the hook's own definition
+= "sha256:..."`. The key and hash are taken from Codex itself where
+possible: the Python installer (`remote-codex-setup.py`) starts
+`codex app-server` over stdio, sends `initialize`, `initialized` and
+`hooks/list`, and uses each listed hook's `key` and `currentHash` verbatim,
+matched on event plus effective command. That also gives the real group
+index, which is not always `0` when the operator already has hooks of their
+own on the same event. It first writes the registrations with a locally
+computed state block (so the doctor gate has something to check), then
+re-lists, rewrites the state block if codex disagrees, and warns when a hook
+is untrusted or missing from the listing. If `codex app-server` cannot be
+started or does not answer, the local port described next is the fallback
+(verified equal to codex 0.174.0). The local hash is computed purely from the hook's own definition
 (event name, matcher, command string, timeout — canonicalized to sorted
 JSON, then sha256'd) and is **not** sensitive to the config file's path;
 only the *lookup key* (the state table's name) embeds the absolute config
@@ -355,10 +422,10 @@ that surface unevenly:
   `wms_snapshotEntityTags`, and `wms_rollbackTags` (all write/read a
   tag-steward JSONL snapshot carrying entity/tag/old-value data with no
   session, agent, or host field at all).
-- **9 tools leave no durable trace of the caller at all**:
+- **10 tools leave no durable trace of the caller at all**:
   `wms_addDependency`, `wms_removeDependency`, `wms_assignWorkUnit`,
-  `wms_setFocus`, `wms_defineTag`, `wms_retireTag`, `wms_describeTag`,
-  `wms_renameOutcome`, `wms_renameWorkUnit`. None of their store calls are
+  `wms_setFocus`, `wms_defineTag`, `wms_retireTag`, `wms_unretireTag`,
+  `wms_describeTag`, `wms_renameOutcome`, `wms_renameWorkUnit`. None of their store calls are
   passed session, host, or agent identity, and no other record captures it.
   The two rename tools are a plain `UPDATE ... SET title = ?` with no
   observer/journal wiring — same persistence shape as `wms_setFocus`, whose
@@ -380,7 +447,7 @@ Net effect: default-approve's human-gate removal is well backstopped for
 status transitions and entity creation (5 of ~18 tools, all
 session-attributed), partially backstopped for tag operations (4 tools,
 provenance without identity), essentially unbackstopped for
-dependency/focus/assignment/tag-vocabulary operations (7 tools), and
+dependency/focus/assignment/tag-vocabulary operations (8 tools), and
 actively misleading for one (`setPhase`). This is a pre-existing shape in
 `internal/wms`/`internal/mcp/wms`, not something Codex support introduced —
 it applies identically to Claude Code — and closing the gap is tracked
@@ -414,7 +481,7 @@ and exits.
 
 | Env var | Required | Purpose |
 |---|---|---|
-| `TEAMSTER_HOOK_SERVER_URL` | No (defaults to `http://localhost:9125/event`) | Base hookd address; `/telemetry` and `/session` are derived sibling endpoints on the same host/port. |
+| `TEAMSTER_HOOK_SERVER_URL` | No (defaults to `http://localhost:9125/event`) | Base hookd address; `/telemetry` and `/session` are derived sibling endpoints on the same host/port. The scraper reads this env var only; it does not read `teamster-remote.json`. |
 | `CODEX_HOME` | No (defaults to `~/.codex`) | Root of the Codex CLI's session data. |
 | `TEAMSTER_TELEMETRY_URL` | No (derived) | Override for the ledger-row POST endpoint; derived from the hook server URL exactly like `token-scraper`. |
 | `TEAMSTER_SESSION_URL` | No (derived) | Override for the sessions-row upsert endpoint (`POST /session`); derived from the hook server URL the same way. |
@@ -530,6 +597,13 @@ than stranding it as an orphan:
   `agent_id` when a later post omits them. The scraper alone registers a
   subagent up to 10 minutes after it started; the hub's
   `codex-context-subscriber` posts it immediately (see its section).
+- **Guardian (auto-review) threads.** A `thread_source == "guardian_review"`
+  rollout (Codex 0.174.0+) registers nothing; its ledger rows are booked under
+  the parent thread's `agent_name` and priced at the parent's model (its own
+  rollout only names the `codex-auto-review` sentinel). If the parent file has
+  not been scanned yet the row waits (logged once) and is retried; see
+  semantic-conventions §10.3. A nameless subagent is `@` + the last 8
+  characters of its thread id.
 - **Limitations.** `agent_path` is not used (not on the app-server `Thread`,
   so the subscriber could not derive it); depth-2 subagents' `parent_ref`
   points at the root thread, not the intermediate subagent; remote hosts are
@@ -741,12 +815,15 @@ exception to the earlier "scraper is the sole writer of the Codex sessions
 row": both writers use the same `/session` upsert, and the scraper remains the
 sole cost writer. The dual-writer focus-interval hazard does not apply, since
 `UpsertSession` is a pure last-seen/identity upsert. `--dry-run` prints the
-session bodies as well as the context bodies. Remotes have no subscriber.
+session bodies as well as the context bodies. Remotes run it too, when Codex is wired (see Limitations below and `REMOTE-INSTALL.md`).
 
 hookd's `handleContextReport` (`src/internal/server/context_report.go`)
 accepts the optional `runtime` (`claude_code|codex`, default `claude_code`)
 and `context_source` (`statusline|codex_appserver`, default `statusline`)
-fields; an unknown value is a 400. The two must be set together: `runtime=codex`
+fields (Claude Code's mod adds `source=mod`, `agent_id` and `context_breakdown`,
+and a remote `token-scraper.py` posts `source=transcript`; `source=mod` or
+`source=transcript` with `runtime=codex` is a 400, as is a non-empty `source`
+together with a non-empty `context_source`); an unknown value is a 400. The two must be set together: `runtime=codex`
 requires `context_source=codex_appserver` and vice versa, otherwise 400. A
 codex post must have a window > 0 (else 400); `used_percentage` is clamped to
 [0, 100] server-side as well (not rejected), and `LongContextActive` is always
@@ -777,7 +854,7 @@ includes the unit in its systemd stop list, and `teamster status` shows a
 |---|---|
 | `CODEX_HOME` | Codex data root (default `~/.codex`); the control socket lives under it. |
 | `CODEX_APP_SERVER_SOCK` | Override the control-socket path. |
-| `TEAMSTER_HOOK_SERVER_URL` | Base hookd address (default `http://localhost:9125/event`); `/context` is the derived sibling endpoint. |
+| `TEAMSTER_HOOK_SERVER_URL` | Base hookd address (default `http://localhost:9125/event`); `/context` is the derived sibling endpoint. Env only; the subscriber does not read `teamster-remote.json`. |
 | `TEAMSTER_CONTEXT_URL` | Override the full `/context` POST URL. |
 | `TEAMSTER_HOST` | Host label (default: short hostname; see the FQDN note above). |
 | `CODEX_CTX_DEBUG` | `1` or `true` logs every WebSocket frame sent/received. |
@@ -794,11 +871,12 @@ Logs go to stderr (the journal under systemd).
   app-server daemon, so the subscriber never sees them and they still show 0
   context. Tailing the rollout file as a fallback is a possible follow-up; it
   is not built.
-- **No remote wiring yet.** This change wires the subscriber on the hub only.
-  Remotes (the `REMOTE-INSTALL.md` path) do not yet get it. The script is
-  stdlib Python and remote-compatible; the missing follow-up is the unit/
-  launcher wiring (staging the script and a systemd/launchd launcher in
-  `install-remote`), so Codex sessions on a remote still show 0 context.
+- **Remotes run it unmanaged.** On a remote, `remote-setup.sh` Step 9 installs
+  it (a KeepAlive LaunchAgent on macOS, an `@reboot` cron entry plus an
+  immediate background start on Linux) when Codex is wired. There is no
+  `teamster stop`/`status` on a remote (`bin/teamster` there is the Python hook
+  client), so nothing restarts or reports on it beyond launchd's KeepAlive; the
+  only log is `~/teamster/var/codex-context-subscriber.log`.
 
 ### Verify
 
@@ -847,9 +925,37 @@ support it.
   `.bak` every run, gated on `checks["config.load"].status`, never
   `overallStatus`), same byte-verified hook trust-hash algorithm
   (`test_remote_codex_setup.py` checks it against the Go implementation, not
-  just structurally). `mcp_servers` registrations are the `url =` form above
+  just structurally). When `codex app-server` answers, the installer
+  prefers codex's own `hooks/list` key and hash over the port (see the trust
+  paragraph above). `mcp_servers` registrations are the `url =` form above
   instead of the hub's `command`/`args` stdio form; hooks, skills, and the
   AGENTS.md merge follow the same shape as hub-local.
+- **Native Windows (no WSL) codex.exe.** The doctor gate and `codex --version`
+  run the codex that `resolve_codex()` finds. On Windows it tries the
+  standalone install's real directories first, `packages\standalone\current\bin`
+  and then `releases\*\bin` newest-first by numeric sort, under `$CODEX_HOME`
+  (default `%USERPROFILE%\.codex`), and only then `codex` on PATH, because the
+  PATH entry is a junction an sshd session cannot traverse. Elsewhere it is PATH
+  only. A `.cmd`/`.bat` shim (npm install) is run through
+  `%COMSPEC% /c`. `config.toml` and `AGENTS.md` are read and written as UTF-8
+  with LF endings on every platform. Windows execution of this path is covered
+  by stubbed tests only; the live Windows probes are tracked in the Windows
+  remote kit.
+- **Windows remotes.** Native Windows installs are driven by
+  `remote-setup.py`, described in the "Windows remotes" section of
+  `REMOTE-INSTALL.md` (prerequisites, the three scheduled tasks, and the
+  `codex-rollout-context` tailer that feeds the context gauge in place of
+  `codex-context-subscriber`, since Windows CPython has no AF_UNIX). On Windows
+  the installer refuses codex older than 0.174.0 (`CODEX_STATUS=refused`, exit
+  3), and `--check-only` and `--uninstall` are available; the AGENTS.md block is
+  written between `<!-- teamster:begin agents-protocol -->` and
+  `<!-- teamster:end agents-protocol -->` on every OS.
+- **Compressed rollouts.** Codex can compress rollouts idle for 7 days or more
+  to `rollout-*.jsonl.zst`, but only when its `local_thread_store_compression`
+  feature is on (off by default). `codex-scraper.py` matches names ending in
+  `.jsonl` only, so `.zst` files and `rollout-compress-*.tmp` are passed over
+  silently; it does not log them once per file. That logging, and any decision
+  on reading `.zst`, is Phase 2 work.
 - **AGENTS.md merge text is single-sourced.** Both the hub's Go installer
   (`loadCodexAgentsProtocol`, `src/cmd/teamster-install/main.go`) and the
   remote's Python installer read the identical
@@ -874,11 +980,13 @@ support it.
   Claude Code already works; Codex just adds a second cron/launchd entry and
   a second `config.toml` section family.
 
-**OTEL** is in scope for `teamster install-remote`, gated on the **hub's
-own** otelcol actually running (`--otelcol-mode=install`): it reads the
-hub's local `teamster.yaml` for `otelcol.mode`/`otelcol.codex_http_port` and
-only passes `--otel-codex-port`/`--otel-environment` through to
-`remote-codex-setup.py` when both are set.
+**OTEL** is in scope for `teamster install-remote`, gated on the hub's
+`otelcol.mode` read from its local `teamster.yaml`: `install` and `managed`
+forward `otelcol.codex_http_port` (with `--otel-environment`) to
+`remote-codex-setup.py`; `external` and `none` do not. Under `managed` the
+operator's collector must expose the dedicated `otlp/codex` receiver on that
+port, and the installer warns when nothing answers there. The full table and
+the reasoning are in REMOTE-INSTALL.md, "OTEL".
 
 **`--hookd-mode=external` client-mode installs never wire Codex OTEL — a
 by-design limitation of that topology, not a pending TODO.** Client-mode
@@ -946,7 +1054,7 @@ sudo systemctl daemon-reload
 
 rm -f ~/teamster/var/codex-scraper-cursors.json   # tailer's byte-offset cursor
 
-# codex-context-subscriber daemon (hub only; remotes don't get it yet):
+# codex-context-subscriber daemon (hub; for a remote see "Remote uninstall"):
 sudo systemctl disable --now teamster-codex-context-subscriber 2>/dev/null || true
 sudo rm -f /etc/systemd/system/teamster-codex-context-subscriber.service
 sudo systemctl daemon-reload
@@ -1017,7 +1125,8 @@ ssh user@remotehost '
          ~/.codex/skills/teamster-status ~/.codex/skills/teamster-tags \
          ~/.codex/skills/teamster-review
 
-  crontab -l 2>/dev/null | grep -vF "codex-scraper" | crontab -
+  crontab -l 2>/dev/null | grep -vF -e "codex-scraper" -e "codex-context-subscriber" | crontab -
+  pkill -f codex-context-subscriber 2>/dev/null || true
 
   rm -f ~/teamster/var/codex-scraper-cursors.json
 '
@@ -1025,13 +1134,15 @@ ssh user@remotehost '
 # macOS remote — same config.toml/skills cleanup, but unload the LaunchAgent
 # instead of touching crontab:
 ssh user@remotemac '
-  launchctl bootout "gui/$(id -u)/net.bmj.teamster.codex-scraper" 2>/dev/null || true
-  rm -f ~/Library/LaunchAgents/net.bmj.teamster.codex-scraper.plist
+  for label in codex-scraper codex-context-subscriber; do
+    launchctl bootout "gui/$(id -u)/net.bmj.teamster.$label" 2>/dev/null || true
+    rm -f ~/Library/LaunchAgents/net.bmj.teamster.$label.plist
+  done
 '
 ```
 
 `rm -rf ~/teamster` (`REMOTE-INSTALL.md`'s base Uninstall recipe) removes
-`bin/codex-scraper`, `lib/scripts/remote-codex-setup.py`, and
+`bin/codex-scraper`, `bin/codex-context-subscriber`, `lib/scripts/remote-codex-setup.py`, and
 `lib/hook/codex-hook.py` along with the rest of the remote's Teamster
 install; it does **not** touch `~/.codex/config.toml`, `~/.codex/skills/`,
 `~/.codex/AGENTS.md`, or the crontab/LaunchAgent entry above — those need

@@ -23,7 +23,10 @@
 #       (default 4, overridable by the env var or by passing your own -p in
 #       [go test args...]) — see the rationale by MYSQL_TEST_PARALLELISM
 #       below; tuning the container stopped high parallelism being fatal, not
-#       wasteful.
+#       wasteful. Each package's timeout defaults to MYSQL_TEST_TIMEOUT
+#       (default 30m) unless you pass your own -timeout: against MySQL,
+#       internal/store alone takes about 10 minutes on the hub, which is
+#       exactly `go test`'s own 10m default, so without this it times out.
 #
 #   scripts/test-with-mysql.sh --persistent
 #       (Re)create a long-lived tuned container (no --rm, survives after this
@@ -95,6 +98,7 @@ MYSQL_TEST_PORT="${MYSQL_TEST_PORT:-13306}"
 # 2+ cores nearby — a *parallelism* cap is exactly the kind of measurement
 # CPU noise can quietly bias, so it was re-run rather than left uncertain.
 MYSQL_TEST_PARALLELISM="${MYSQL_TEST_PARALLELISM:-4}"
+MYSQL_TEST_TIMEOUT="${MYSQL_TEST_TIMEOUT:-30m}"
 
 PERSISTENT=0
 if [[ "${1:-}" == "--persistent" ]]; then
@@ -254,6 +258,6 @@ fi
 cd "$REPO_ROOT/src"
 export GOFLAGS="${GOFLAGS:-} -buildvcs=false"
 export TEAMSTER_TEST_MYSQL_DSN="$DSN"
-# -p first so an explicit -p in "$@" (Go's flag parsing: last occurrence
-# wins) still overrides MYSQL_TEST_PARALLELISM for a one-off run.
-go test -p "$MYSQL_TEST_PARALLELISM" ./... "$@"
+# -p and -timeout first so an explicit -p or -timeout in "$@" (Go's flag
+# parsing: last occurrence wins) still overrides them for a one-off run.
+go test -p "$MYSQL_TEST_PARALLELISM" -timeout "$MYSQL_TEST_TIMEOUT" ./... "$@"

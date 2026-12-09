@@ -1,0 +1,369 @@
+{
+ "_comment": "Shared by src/internal/hook/agentspawn_parity_test.go and skel/lib/scripts/test_teamster_agentspawn.py: agentSpawnOutcome (Go) and _agent_spawn_outcome (teamster.py) must agree on every case. The events section runs a whole hook payload through each client (Go ProcessEvent, teamster.py main) and compares the forwarded _agent_spawn_* fields.",
+ "cases": [
+  {
+   "name": "structured async",
+   "resp": {
+    "status": "async_launched",
+    "agentId": "a91051db4fbb04b8e"
+   },
+   "status": "async_launched",
+   "agent_id": "a91051db4fbb04b8e"
+  },
+  {
+   "name": "structured teammate",
+   "resp": {
+    "status": "teammate_spawned",
+    "agentId": "store@session-177c506e",
+    "name": "store"
+   },
+   "status": "teammate_spawned",
+   "agent_id": ""
+  },
+  {
+   "name": "json string",
+   "resp": "{\"status\":\"async_launched\",\"agentId\":\"aX1\"}",
+   "status": "async_launched",
+   "agent_id": "aX1"
+  },
+  {
+   "name": "text async",
+   "resp": "Async agent launched successfully. (internal)\nagentId: a92e71539a578909c (internal ID)",
+   "status": "async_launched",
+   "agent_id": "a92e71539a578909c"
+  },
+  {
+   "name": "text teammate",
+   "resp": "Spawned successfully. (internal)\nagent_id: store@session-177c506e\nname: store",
+   "status": "teammate_spawned",
+   "agent_id": ""
+  },
+  {
+   "name": "content blocks",
+   "resp": [
+    {
+     "type": "text",
+     "text": "Async agent launched successfully.\nagentId: aB2"
+    }
+   ],
+   "status": "async_launched",
+   "agent_id": "aB2"
+  },
+  {
+   "name": "sync result",
+   "resp": {
+    "status": "completed",
+    "content": "done"
+   },
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "unknown",
+   "resp": 42,
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "async with snake agent_id",
+   "resp": {
+    "status": "async_launched",
+    "agent_id": "aS1"
+   },
+   "status": "async_launched",
+   "agent_id": "aS1"
+  },
+  {
+   "name": "async without id",
+   "resp": {
+    "status": "async_launched"
+   },
+   "status": "async_launched",
+   "agent_id": ""
+  },
+  {
+   "name": "teammate ignores agentId",
+   "resp": {
+    "status": "teammate_spawned",
+    "agentId": "x"
+   },
+   "status": "teammate_spawned",
+   "agent_id": ""
+  },
+  {
+   "name": "status not a string",
+   "resp": {
+    "status": 7,
+    "agentId": "a1"
+   },
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "agentId not a string",
+   "resp": {
+    "status": "async_launched",
+    "agentId": 5
+   },
+   "status": "async_launched",
+   "agent_id": ""
+  },
+  {
+   "name": "agentId with slash dropped",
+   "resp": {
+    "status": "async_launched",
+    "agentId": "a/b"
+   },
+   "status": "async_launched",
+   "agent_id": ""
+  },
+  {
+   "name": "agentId with space dropped",
+   "resp": {
+    "status": "async_launched",
+    "agentId": "a b"
+   },
+   "status": "async_launched",
+   "agent_id": ""
+  },
+  {
+   "name": "agentId 64 bytes kept",
+   "resp": {
+    "status": "async_launched",
+    "agentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "status": "async_launched",
+   "agent_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+   "name": "agentId 65 bytes dropped",
+   "resp": {
+    "status": "async_launched",
+    "agentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "status": "async_launched",
+   "agent_id": ""
+  },
+  {
+   "name": "agentId multibyte over 64 bytes dropped",
+   "resp": {
+    "status": "async_launched",
+    "agentId": "ééééééééééééééééééééééééééééééééé"
+   },
+   "status": "async_launched",
+   "agent_id": ""
+  },
+  {
+   "name": "text agentId on next line after colon",
+   "resp": "Async agent launched successfully.\nagentId:\n  aN1",
+   "status": "async_launched",
+   "agent_id": "aN1"
+  },
+  {
+   "name": "text agentId vertical tab is not RE2 space",
+   "resp": "Async agent launched successfully.\nagentId:\u000baV1",
+   "status": "async_launched",
+   "agent_id": ""
+  },
+  {
+   "name": "text agentId not at line start",
+   "resp": "Async agent launched successfully. agentId: aZ1",
+   "status": "async_launched",
+   "agent_id": ""
+  },
+  {
+   "name": "text agentId 65 chars truncated to 64 by regex",
+   "resp": "Async agent launched successfully.\nagentId: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "status": "async_launched",
+   "agent_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  {
+   "name": "text prefix must be at start",
+   "resp": " Spawned successfully.",
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "json null string",
+   "resp": "null",
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "json array string",
+   "resp": "[{\"text\":\"Spawned successfully.\"}]",
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "json string of status completed",
+   "resp": "{\"status\":\"completed\"}",
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "content blocks skip non-text then match",
+   "resp": [
+    {
+     "type": "image"
+    },
+    {
+     "type": "text",
+     "text": ""
+    },
+    {
+     "type": "text",
+     "text": "Spawned successfully."
+    }
+   ],
+   "status": "teammate_spawned",
+   "agent_id": ""
+  },
+  {
+   "name": "content blocks no match",
+   "resp": [
+    {
+     "type": "text",
+     "text": "done"
+    }
+   ],
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "content block text is JSON object",
+   "resp": [
+    {
+     "type": "text",
+     "text": "{\"status\":\"async_launched\",\"agentId\":\"aJ1\"}"
+    }
+   ],
+   "status": "async_launched",
+   "agent_id": "aJ1"
+  },
+  {
+   "name": "null",
+   "resp": null,
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "empty string",
+   "resp": "",
+   "status": "",
+   "agent_id": ""
+  },
+  {
+   "name": "bool",
+   "resp": true,
+   "status": "",
+   "agent_id": ""
+  }
+ ],
+ "events": [
+  {
+   "name": "post Agent async structured",
+   "payload": {
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Agent",
+    "session_id": "9dd30586-0000-4000-8000-0000000000aa",
+    "tool_response": {
+     "status": "async_launched",
+     "agentId": "a91051db4fbb04b8e"
+    }
+   },
+   "want": {
+    "_agent_spawn_status": "async_launched",
+    "_agent_spawn_id": "a91051db4fbb04b8e"
+   }
+  },
+  {
+   "name": "post Agent teammate text",
+   "payload": {
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Agent",
+    "session_id": "9dd30586-0000-4000-8000-0000000000aa",
+    "tool_response": "Spawned successfully. (internal)\nagent_id: store@session-177c506e\nname: store"
+   },
+   "want": {
+    "_agent_spawn_status": "teammate_spawned"
+   }
+  },
+  {
+   "name": "post Agent async without id",
+   "payload": {
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Agent",
+    "session_id": "9dd30586-0000-4000-8000-0000000000aa",
+    "tool_response": {
+     "status": "async_launched"
+    }
+   },
+   "want": {
+    "_agent_spawn_status": "async_launched"
+   }
+  },
+  {
+   "name": "post Agent agentId past the 1024-char cap",
+   "payload": {
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Agent",
+    "session_id": "9dd30586-0000-4000-8000-0000000000aa",
+    "tool_response": "Async agent launched successfully.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                \nagentId: aLate1"
+   },
+   "want": {
+    "_agent_spawn_status": "async_launched",
+    "_agent_spawn_id": "aLate1"
+   }
+  },
+  {
+   "name": "post Agent sync result",
+   "payload": {
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Agent",
+    "session_id": "9dd30586-0000-4000-8000-0000000000aa",
+    "tool_response": {
+     "status": "completed",
+     "content": "done"
+    }
+   },
+   "want": {}
+  },
+  {
+   "name": "pre Agent never",
+   "payload": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Agent",
+    "session_id": "9dd30586-0000-4000-8000-0000000000aa",
+    "tool_response": {
+     "status": "async_launched",
+     "agentId": "a1"
+    }
+   },
+   "want": {}
+  },
+  {
+   "name": "failure Agent never",
+   "payload": {
+    "hook_event_name": "PostToolUseFailure",
+    "tool_name": "Agent",
+    "session_id": "9dd30586-0000-4000-8000-0000000000aa",
+    "tool_response": {
+     "status": "async_launched",
+     "agentId": "a1"
+    }
+   },
+   "want": {}
+  },
+  {
+   "name": "post Bash never",
+   "payload": {
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Bash",
+    "session_id": "9dd30586-0000-4000-8000-0000000000aa",
+    "tool_response": "Async agent launched successfully.\nagentId: a1"
+   },
+   "want": {}
+  }
+ ]
+}

@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"math"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -323,12 +321,19 @@ func TestCollectTick_TeammateWithTranscript_StillPrefersTranscript(t *testing.T)
 	t.Setenv("HOME", home)
 
 	writeSidecarTranscript(t, home, "sess-transcript-priority", "acollector1",
-		agentSidecar{Name: "collector", TaskKind: taskKindTeammate, Model: "claude-sonnet-5"},
+		agentSidecar{Model: "claude-sonnet-5"},
 		[]string{assistantLine(2, 117_000, 1_500, 300)})
 
 	st, gs := newCollectTickHarness(t)
 	const sessionID = "sess-transcript-priority"
 	insertSession(t, st, sessionID, "@collector")
+	sid := sessionID
+	if err := st.UpsertRosterEntry(context.Background(), store.RosterEntry{
+		RosterID: "roster-collector", SessionID: &sid, AgentName: "@collector", Host: "test-host",
+		Runtime: store.RateRuntimeClaudeCode, AgentID: "acollector1", Backend: store.BackendInProcess, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("upsert roster: %v", err)
+	}
 
 	base := time.Now().UTC().Add(-time.Hour)
 	insertLedgerRowWithTotalInput(t, st, sessionID, "@collector", "tp1", "claude-opus-4-6", 1000, 200, 45_000, base)
@@ -537,15 +542,15 @@ func TestCollectTick_ClaudeStatuslineStillDecays(t *testing.T) {
 }
 
 // TestCollectTick_NumberedTeammate_TranscriptViaRosterAgentID: hookd numbers a
-// respawned teammate @redteam-2 while its sidecar name stays "redteam", so the
-// name match misses; the roster's agent_id must find the transcript.
+// respawned teammate @redteam-2; the roster's agent_id finds its transcript
+// whatever the name.
 func TestCollectTick_NumberedTeammate_TranscriptViaRosterAgentID(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	const sessionID = "sess-numbered"
 
 	writeSidecarTranscript(t, home, sessionID, "anum2",
-		agentSidecar{Name: "redteam", TaskKind: taskKindTeammate, Model: "claude-sonnet-5"},
+		agentSidecar{Model: "claude-sonnet-5"},
 		[]string{assistantLine(2, 117_000, 1_500, 300)})
 
 	st, gs := newCollectTickHarness(t)
@@ -553,7 +558,7 @@ func TestCollectTick_NumberedTeammate_TranscriptViaRosterAgentID(t *testing.T) {
 	sid := sessionID
 	if err := st.UpsertRosterEntry(context.Background(), store.RosterEntry{
 		RosterID: "roster-num2", SessionID: &sid, AgentName: "@redteam-2", Host: "test-host",
-		Runtime: store.RateRuntimeClaudeCode, AgentID: "anum2", CreatedAt: time.Now().UTC(),
+		Runtime: store.RateRuntimeClaudeCode, AgentID: "anum2", Backend: store.BackendInProcess, CreatedAt: time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("upsert roster: %v", err)
 	}
@@ -578,33 +583,25 @@ func TestCollectTick_NumberedTeammate_TranscriptViaRosterAgentID(t *testing.T) {
 }
 
 // TestCollectTick_AgentIDStampedLater_ReResolvesToIDFile: tick 1 has no
-// agent_id on the roster row (name fallback resolves a dead same-name
-// instance); once the row is stamped, tick 2 caches the id and the tracker
-// re-resolves to the live agent_id transcript.
+// agent_id on the roster row, so no transcript is guessed (a dead same-name
+// instance's file is right there) and the token_ledger fallback answers; once
+// the row is stamped, tick 2 reads the live agent_id transcript.
 func TestCollectTick_AgentIDStampedLater_ReResolvesToIDFile(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	const sessionID = "sess-stamp"
 
-	writeSidecarTranscript(t, home, sessionID, "adead1",
-		agentSidecar{Name: "redteam", TaskKind: taskKindTeammate, Model: "claude-sonnet-5"},
+	writeSidecarTranscript(t, home, sessionID, "adead1", agentSidecar{Model: "claude-sonnet-5"},
 		[]string{assistantLine(2, 10_000, 0, 1)})
-	writeSidecarTranscript(t, home, sessionID, "alive1",
-		agentSidecar{Name: "redteam", TaskKind: taskKindTeammate, Model: "claude-sonnet-5"},
+	writeSidecarTranscript(t, home, sessionID, "alive1", agentSidecar{Model: "claude-sonnet-5"},
 		[]string{assistantLine(2, 70_000, 0, 1)})
-	// Make the dead file the newest so the name fallback picks it.
-	later := time.Now().Add(time.Minute)
-	deadPath := filepath.Join(home, ".claude", "projects", "proj", sessionID, "subagents", "agent-adead1.jsonl")
-	if err := os.Chtimes(deadPath, later, later); err != nil {
-		t.Fatalf("chtimes: %v", err)
-	}
 
 	st, gs := newCollectTickHarness(t)
 	insertSession(t, st, sessionID, "@redteam")
 	sid := sessionID
 	roster := store.RosterEntry{
 		RosterID: "roster-stamp", SessionID: &sid, AgentName: "@redteam", Host: "test-host",
-		Runtime: store.RateRuntimeClaudeCode, CreatedAt: time.Now().UTC(),
+		Runtime: store.RateRuntimeClaudeCode, Backend: store.BackendInProcess, CreatedAt: time.Now().UTC(),
 	}
 	if err := st.UpsertRosterEntry(context.Background(), roster); err != nil {
 		t.Fatalf("upsert roster: %v", err)
@@ -616,8 +613,8 @@ func TestCollectTick_AgentIDStampedLater_ReResolvesToIDFile(t *testing.T) {
 
 	ts.run(st, gs)
 	row, _, _ := gs.Get(context.Background(), key)
-	if want := int64(10_002); row.ContextTokensUsed != want {
-		t.Fatalf("tick 1 ContextTokensUsed = %d, want %d (name fallback)", row.ContextTokensUsed, want)
+	if row.ContextSource == gauge.ContextSourceTranscript {
+		t.Fatalf("tick 1 ContextSource = transcript (%d used), want no transcript without an agent_id", row.ContextTokensUsed)
 	}
 
 	roster.AgentID = "alive1"
@@ -627,7 +624,109 @@ func TestCollectTick_AgentIDStampedLater_ReResolvesToIDFile(t *testing.T) {
 	insertLedgerRowWithTotalInput(t, st, sessionID, "@redteam", "s2", "claude-opus-4-6", 1000, 200, 46_000, time.Now().UTC().Add(-time.Minute))
 	ts.run(st, gs)
 	row, _, _ = gs.Get(context.Background(), key)
-	if want := int64(70_002); row.ContextTokensUsed != want {
-		t.Fatalf("tick 2 ContextTokensUsed = %d, want %d (agent_id path)", row.ContextTokensUsed, want)
+	if want := int64(70_002); row.ContextTokensUsed != want || row.ContextSource != gauge.ContextSourceTranscript {
+		t.Fatalf("tick 2 ContextTokensUsed = %d source = %q, want %d transcript (agent_id path)", row.ContextTokensUsed, row.ContextSource, want)
+	}
+}
+
+func runOneTick(t *testing.T, st store.Store, gs gauge.GaugeStore) {
+	t.Helper()
+	engine, compTracker, teammateTracker, promWarned := newTickCollaborators()
+	collectTick(context.Background(), st, pricing.NewResolver(st), gs, engine, compTracker, teammateTracker, nil, promWarned, "test-host",
+		map[string]time.Time{}, map[string]int64{}, map[string]float64{}, map[string]int64{}, map[string]int64{},
+		map[string]string{}, map[string]string{}, map[string]string{})
+}
+
+// TestCollectTick_FreshModReportWinsForNonLead: a mod report younger than the
+// stale window beats the ledger fallback for window, used, fill, source and model.
+func TestCollectTick_FreshModReportWinsForNonLead(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st, gs := newCollectTickHarness(t)
+	const sessionID = "sess-mod-fresh"
+	insertSession(t, st, sessionID, "@worker")
+	insertLedgerRowWithTotalInput(t, st, sessionID, "@worker", "m1", "claude-opus-4-6", 1000, 200, 45_000, time.Now().UTC().Add(-time.Hour))
+
+	key := gauge.GaugeKey{Host: "test-host", SessionID: sessionID, AgentName: "@worker"}
+	reported := time.Now().UTC().Add(-5 * time.Second)
+	if err := gs.Upsert(context.Background(), gauge.GaugeRow{
+		Host: key.Host, SessionID: sessionID, AgentName: "@worker", Runtime: "claude_code",
+		Model: "claude-haiku-5-5", ContextWindowTokens: 200_000, ContextTokensUsed: 50_000,
+		ContextFillPct: 0.25, ContextSource: gauge.ContextSourceMod, ContextReportedAt: &reported,
+		ContextBreakdownJSON: `{"source":"engine","categories":[{"name":"messages","tokens":1}]}`,
+		CollectorStatus:      "fresh", UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	runOneTick(t, st, gs)
+
+	row, found, err := gs.Get(context.Background(), key)
+	if err != nil || !found {
+		t.Fatalf("row: found=%v err=%v", found, err)
+	}
+	if row.ContextSource != gauge.ContextSourceMod || row.ContextWindowTokens != 200_000 || row.ContextTokensUsed != 50_000 || row.ContextFillPct != 0.25 {
+		t.Fatalf("mod report overwritten: source=%q window=%d used=%d fill=%v", row.ContextSource, row.ContextWindowTokens, row.ContextTokensUsed, row.ContextFillPct)
+	}
+	if row.Model != "claude-haiku-5-5" {
+		t.Fatalf("model = %q, want the reported claude-haiku-5-5", row.Model)
+	}
+	if row.ContextBreakdownJSON == "" {
+		t.Fatal("context_breakdown_json must be carried forward on a row rebuild")
+	}
+}
+
+// TestCollectTick_StaleModReportFallsBackToLedger: past statuslineStaleAfter
+// the non-lead row reverts to the ledger value; the breakdown is still carried.
+func TestCollectTick_StaleModReportFallsBackToLedger(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st, gs := newCollectTickHarness(t)
+	const sessionID = "sess-mod-stale"
+	insertSession(t, st, sessionID, "@worker")
+	insertLedgerRowWithTotalInput(t, st, sessionID, "@worker", "s1", "claude-opus-4-6", 1000, 200, 45_000, time.Now().UTC().Add(-time.Hour))
+
+	key := gauge.GaugeKey{Host: "test-host", SessionID: sessionID, AgentName: "@worker"}
+	reported := time.Now().UTC().Add(-statuslineStaleAfter - 30*time.Second)
+	if err := gs.Upsert(context.Background(), gauge.GaugeRow{
+		Host: key.Host, SessionID: sessionID, AgentName: "@worker", Runtime: "claude_code",
+		ContextWindowTokens: 200_000, ContextTokensUsed: 50_000, ContextFillPct: 0.25,
+		ContextSource: gauge.ContextSourceMod, ContextReportedAt: &reported,
+		ContextBreakdownJSON: `{"categories":[]}`,
+		CollectorStatus:      "fresh", UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	runOneTick(t, st, gs)
+
+	row, _, _ := gs.Get(context.Background(), key)
+	if row.ContextSource != gauge.ContextSourceTokenLedger {
+		t.Fatalf("source = %q, want token_ledger once the mod report is stale", row.ContextSource)
+	}
+	if row.ContextBreakdownJSON != `{"categories":[]}` {
+		t.Fatalf("breakdown = %q, want carried forward", row.ContextBreakdownJSON)
+	}
+}
+
+// TestCollectTick_LeadTreatsModLikeStatusline: a fresh mod report on the lead
+// row is kept (source mod), not replaced by the heuristic.
+func TestCollectTick_LeadTreatsModLikeStatusline(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st, gs := newCollectTickHarness(t)
+	const sessionID = "sess-mod-lead"
+	insertSession(t, st, sessionID, "")
+	insertLedgerRowWithTotalInput(t, st, sessionID, "", "l1", "claude-opus-4-6", 1000, 200, 45_000, time.Now().UTC().Add(-time.Hour))
+
+	key := gauge.GaugeKey{Host: "test-host", SessionID: sessionID}
+	reported := time.Now().UTC().Add(-5 * time.Second)
+	if err := gs.Upsert(context.Background(), gauge.GaugeRow{
+		Host: key.Host, SessionID: sessionID, Runtime: "claude_code",
+		ContextWindowTokens: 200_000, ContextTokensUsed: 60_000, ContextFillPct: 0.3,
+		ContextSource: gauge.ContextSourceMod, ContextReportedAt: &reported,
+		CollectorStatus: "fresh", UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	runOneTick(t, st, gs)
+	row, _, _ := gs.Get(context.Background(), key)
+	if row.ContextSource != gauge.ContextSourceMod || row.ContextWindowTokens != 200_000 || row.ContextTokensUsed != 60_000 {
+		t.Fatalf("lead mod report lost: source=%q window=%d used=%d", row.ContextSource, row.ContextWindowTokens, row.ContextTokensUsed)
 	}
 }

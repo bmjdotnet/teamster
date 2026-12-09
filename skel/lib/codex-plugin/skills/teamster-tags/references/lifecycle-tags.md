@@ -63,7 +63,7 @@ recategorize them, and the tools enforce this:
   (`work-type`/`phase`/`resolution`/`lifecycle`). You cannot add a new
   `work-type` value or flip a lifecycle key's category through it. That refusal
   is expected, not a bug.
-- `wms_retireTag` likewise does not demote migration-seeded lifecycle values.
+- `wms_retireTag` and `wms_unretireTag` likewise refuse the lifecycle keys.
 
 What you **can** do with lifecycle tags, and the only two things you should:
 

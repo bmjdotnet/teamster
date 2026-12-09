@@ -1,0 +1,44 @@
+ agent     @lead                  model     fable-5-2              liveness  ● live                 
+ relation  lead                   runtime   claude_code            pressure  ok                     
+ roster    6357d80b-e636-4f2a-9…  host      chunk                  collector fresh                  
+ session   70ed6005-306b-4c11-9…  parent    06a8f6be-8a46-4b3d-8…  cost      $0.06 · $12 session    
+ tokens    6 in · 973 out         tools     166 calls              team      #transcriber           
+ focus     Phase 2 transcript breakdown                                                             
+ last req  6 in · 60.4k cache read · 86 cache write · 302 out                                       
+ context   █▊▒░░░░░░░░░░░░░░░░░░░░░░░░░    6.1%   60.5k / 1.0M   906k free   via mod · 4s ago   [1m]
+ output    ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓   text 13% · tool_use 24% · thinking 54% · reading 9%       
+                                                                                                    
+ CONTEXT BREAKDOWN  [exact] via mod · 4s ago                                             60,530 used
+ category                    tokens    used  share of used                                    window
+ messages                    27,391   45.3%  █████████████████████▎░░░░░░░░░░░░░░░░░░░░░░░░░    2.7%
+   ~ split est. via transcript                                                                      
+   ~ tool_results           ~18,445   30.5%  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▖                                        
+   ~ memory_reminders        ~3,224    5.3%  ▄▄▖                                                    
+   ~ user_input              ~2,427    4.0%  ▄▄                                                     
+   ~ tool_calls              ~1,010    1.7%  ▄                                                      
+   ~ thinking                  ~816    1.3%  ▖                                                      
+   ~ assistant_text            ~781    1.3%  ▖                                                      
+   ~ tool_additions            ~688    1.1%  ▖                                                      
+ system_tools                20,431   33.8%  ███████████████▉░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    2.0%
+ skills                       6,097   10.1%  ████▊░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.6%
+ system_prompt                3,068    5.1%  ██▍░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.3%
+ memory_files                 2,626    4.3%  ██░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.3%
+ mcp_server_instructions        658    1.1%  ▌░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.1%
+ mcp_tools                      214    0.4%  ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.0%
+ custom_agents                   45    0.1%  ▏░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.0%
+ ───────────────────────────────────────────────────────────────────────────────────────────────────
+ autocompact_buffer          33,000          ▒▒                                                 3.3%
+ free                       906,470          ██████████████████████████████████████████▋░░░░   90.6%
+ system_tools_deferred       29,796          not loaded                                             
+ mcp_tools_deferred          28,749          not loaded                                             
+                                                                                                    
+ TOOL CALLS  this session          calls                share                                       
+ activity·reportActivity              41  ███░░░░░░░░░    25%                                       
+ Read                                 33  ██▍░░░░░░░░░    20%                                       
+ Bash                                 27  ██░░░░░░░░░░    16%                                       
+ Edit                                 12  ▉░░░░░░░░░░░     7%                                       
+ Grep                                  9  ▋░░░░░░░░░░░     5%                                       
+ mailbox·checkin                       8  ▋░░░░░░░░░░░     5%                                       
+ mailbox·queue                         8  ▋░░░░░░░░░░░     5%                                       
+ Write                                 7  ▌░░░░░░░░░░░     4%                                       
+ +6 more                              21                  13%                                       

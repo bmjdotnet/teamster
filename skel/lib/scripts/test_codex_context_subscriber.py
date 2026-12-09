@@ -12,15 +12,20 @@ import base64
 import hashlib
 import importlib.util
 import json
+import logging
+import logging.handlers
 import os
 import select
 import shutil
 import socket
 import struct
 import tempfile
+import sys
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -321,7 +326,7 @@ class SubscriberTest(unittest.TestCase):
         thread2 = dict(thread, id="abcdef123456", agentNickname=None)
         s._learn_thread(thread2)
         self.assertEqual(s.build_payload(_usage(10, 100, thread="abcdef123456"))["agent_name"],
-                         "@abcdef12")
+                         "@ef123456")
 
     def test_percentage_clamped(self):
         s = self._sub()
@@ -357,6 +362,28 @@ class SubscriberTest(unittest.TestCase):
         self._sub().run(once=True)
         self.assertEqual(fake.methods("t2"), ["thread/resume", "thread/unsubscribe"])
         self.assertEqual([b["session_id"] for _, b in self.cap.rows], ["t2"])
+
+    def test_guardian_thread_posts_nothing_and_parent_gauge_is_untouched(self):
+        parent = {"id": "tp", "sessionId": "tp", "model": "gpt-test"}
+        guard = {"id": "tg", "sessionId": "tp", "parentThreadId": "tp",
+                 "threadSource": "guardian_review", "model": "gpt-test"}
+        fake = self._fake([[_usage(50, 100)]],
+                          list_ids=["tp", "tg"], threads={"tp": parent, "tg": guard})
+        self._sub().run(once=True)
+        ctx = [b for p, b in self.cap.rows if p == "/context"]
+        self.assertEqual([("tp", 50.0)], [(b["session_id"], b["used_percentage"]) for b in ctx])
+        self.assertEqual({"tp"}, {b["session_id"] for _, b in self.cap.rows})
+        self.assertEqual({""}, {b["agent_name"] for _, b in self.cap.rows})
+        self.assertIn("thread/unsubscribe", fake.methods("tg"))
+
+    def test_guardian_resumed_by_list_is_dropped_and_unsubscribed(self):
+        guard = {"id": "tg", "sessionId": "tp", "parentThreadId": "tp",
+                 "threadSource": "guardian_review", "model": "gpt-test"}
+        fake = self._fake([[_usage(50, 100, thread="tg")]], list_ids=["tg"],
+                          threads={"tg": guard})
+        self._sub().run(once=True)
+        self.assertEqual([], self.cap.rows)
+        self.assertIn("thread/unsubscribe", fake.methods("tg"))
 
     def test_ephemeral_thread_skipped(self):
         eph = {"id": "t1", "sessionId": "t1", "ephemeral": True, "model": "m"}
@@ -518,7 +545,7 @@ class IdentityTest(unittest.TestCase):
 
     def test_whitespace_naming_parity(self):
         cases = [
-            (" ", None, "@" + _AVICENNA["id"][:8]),
+            (" ", None, "@" + _AVICENNA["id"][-8:]),
             (" ", "rev", "@rev"),
             ("\x1cA\x1cB", None, "@\x1cA\x1cB"),
             ("A B", None, "@A-B"),
@@ -589,7 +616,36 @@ class IdentityTest(unittest.TestCase):
             s = self._s()
             s._learn_thread(dict(_AVICENNA, agentNickname=nick, agentRole=role))
             self.assertEqual(s.threads[_AVICENNA["id"]]["agent_name"],
-                             "@" + _AVICENNA["id"][:8])
+                             "@" + _AVICENNA["id"][-8:])
+
+    def test_guardian_predicate_is_exact_and_bodies_are_none(self):
+        base = dict(_AVICENNA, parentThreadId="tp")
+        for src, guardian in (("guardian_review", True), ("Guardian_Review", False),
+                              (" guardian_review", False), ("subagent", False), (None, False)):
+            s = self._s()
+            s._learn_thread(dict(base, threadSource=src))
+            tid = _AVICENNA["id"]
+            self.assertEqual(guardian, s.threads[tid]["guardian"], src)
+            self.assertEqual(guardian, s.build_session(tid) is None, src)
+            params = _usage(10, 100, thread=tid)
+            self.assertEqual(guardian, s.build_payload(params) is None, src)
+
+    def test_guardian_without_parent_is_still_guardian(self):
+        s = self._s()
+        s._learn_thread(dict(_AVICENNA, parentThreadId=None, threadSource="guardian_review"))
+        self.assertTrue(s.threads[_AVICENNA["id"]]["guardian"])
+
+    def test_nameless_subagent_uses_the_random_id_tail(self):
+        for tid, want in (("01a2455c-4d37-7e8f-9a1b-2c3d4e5f6a7b", "@4e5f6a7b"), ("abc", "@abc")):
+            s = self._s()
+            s._learn_thread({"id": tid, "sessionId": "root", "parentThreadId": "root"})
+            self.assertEqual(want, s.threads[tid]["agent_name"])
+        a = self._s()
+        a._learn_thread({"id": "01a2454d-1359-7920-8630-28619e0c5a18", "parentThreadId": "r"})
+        b = self._s()
+        b._learn_thread({"id": "01a2454d-3b9d-7461-9758-107a3a06b9e6", "parentThreadId": "r"})
+        self.assertNotEqual(a.threads["01a2454d-1359-7920-8630-28619e0c5a18"]["agent_name"],
+                            b.threads["01a2454d-3b9d-7461-9758-107a3a06b9e6"]["agent_name"])
 
     def test_nickname_beats_role(self):
         s = self._s()
@@ -697,6 +753,236 @@ class IdentityTest(unittest.TestCase):
         self.assertEqual(body["relationship"], "subagent")
         self.assertEqual(body["agent_id"], _AVICENNA["id"])
         self.assertEqual([b["agent_name"] for _, b in cap.rows], ["@Avicenna"])
+
+
+class TestSingleInstanceAndLogging(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "var", "x.lock")
+
+    def test_second_holder_is_refused_until_first_closes(self):
+        a = sub._acquire_single_instance(self.path)
+        self.assertIsNotNone(a)
+        self.assertIsNone(sub._acquire_single_instance(self.path))
+        a.close()
+        b = sub._acquire_single_instance(self.path)
+        self.assertIsNotNone(b)
+        b.close()
+
+    def test_windows_branch_uses_msvcrt_and_reports_held(self):
+        calls = []
+
+        def locking(fd, mode, n):
+            calls.append((mode, n))
+            raise OSError(13, "locked")
+        fake = types.SimpleNamespace(LK_NBLCK=2, locking=locking)
+        with mock.patch.object(sub.sys, "platform", "win32"), \
+                mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            self.assertIsNone(sub._acquire_single_instance(self.path))
+        self.assertEqual([(2, 1)], calls)
+
+    def test_windows_branch_acquires(self):
+        fake = types.SimpleNamespace(LK_NBLCK=2, locking=lambda fd, mode, n: None)
+        with mock.patch.object(sub.sys, "platform", "win32"), \
+                mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            f = sub._acquire_single_instance(self.path)
+        self.assertIsNotNone(f)
+        f.close()
+
+    def test_no_lock_primitive_fails_open(self):
+        with mock.patch.object(sub, "_lock_file", return_value=None):
+            f = sub._acquire_single_instance(self.path)
+        self.assertIsNotNone(f)
+        f.close()
+
+    def test_unwritable_lock_path_fails_open(self):
+        blocker = os.path.join(self.tmp, "file")
+        open(blocker, "w").close()
+        f = sub._acquire_single_instance(os.path.join(blocker, "sub", "x.lock"))
+        self.assertIsNotNone(f)
+        f.close()
+
+    def test_file_log_plain_append_when_not_rotating(self):
+        log = os.path.join(self.tmp, "var", "x.log")
+        root = logging.getLogger()
+        before = list(root.handlers)
+        level = root.level
+        try:
+            sub._attach_file_log(log, rotate=False)
+            added = [h for h in root.handlers if h not in before]
+            self.assertEqual(1, len(added))
+            self.assertIs(logging.FileHandler, type(added[0]))
+            logging.getLogger().info("hello-file-log")
+            added[0].flush()
+            with open(log, encoding="utf-8") as fh:
+                self.assertIn("hello-file-log", fh.read())
+        finally:
+            for h in [h for h in root.handlers if h not in before]:
+                root.removeHandler(h)
+                h.close()
+            root.setLevel(level)
+
+    def test_file_log_rotates_when_rotating(self):
+        log = os.path.join(self.tmp, "var", "x.log")
+        root = logging.getLogger()
+        before = list(root.handlers)
+        level = root.level
+        try:
+            sub._attach_file_log(log, rotate=True)
+            added = [h for h in root.handlers if h not in before]
+            self.assertEqual(1, len(added))
+            h = added[0]
+            self.assertIsInstance(h, logging.handlers.RotatingFileHandler)
+            self.assertEqual(5 * 1024 * 1024, h.maxBytes)
+            self.assertEqual(2, h.backupCount)
+        finally:
+            for h in [h for h in root.handlers if h not in before]:
+                root.removeHandler(h)
+                h.close()
+            root.setLevel(level)
+
+
+class MissingSocketTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _sub(self, path):
+        return sub.Subscriber(sock_path=path, context_url="http://h:1/context",
+                              host="h", username="u")
+
+    def test_once_returns_zero_for_missing_socket_without_exists_gate(self):
+        with mock.patch.object(sub.os.path, "exists", side_effect=AssertionError("gated")):
+            self.assertEqual(0, self._sub(os.path.join(self.tmp, "nope.sock")).run(once=True))
+
+    def test_daemon_idles_on_missing_socket_then_stops(self):
+        s = self._sub(os.path.join(self.tmp, "nope.sock"))
+        s._backoff = 0.01
+        threading.Timer(0.3, s.stop.set).start()
+        self.assertEqual(0, s.run())
+        self.assertLessEqual(s._backoff, sub._BACKOFF_MAX)
+
+    def test_main_exits_cleanly_when_python_has_no_af_unix(self):
+        fake_socket = types.SimpleNamespace(gethostname=lambda: "h")
+        with mock.patch.dict(os.environ, {"TEAMSTER_BASEDIR": self.tmp}), \
+                mock.patch.object(sub, "socket", fake_socket), \
+                mock.patch.object(sub.Subscriber, "run", side_effect=AssertionError("ran")):
+            self.assertEqual(0, sub.main([]))
+
+    def test_second_daemon_waits_for_lock_then_runs(self):
+        env = {"TEAMSTER_BASEDIR": self.tmp,
+               "CODEX_APP_SERVER_SOCK": os.path.join(self.tmp, "n.sock")}
+        lock_path = os.path.join(self.tmp, "var", "codex-context-subscriber.lock")
+        held = sub._acquire_single_instance(lock_path)
+        self.addCleanup(held.close)
+        ran = []
+        threading.Timer(0.2, held.close).start()
+        acquire = sub._acquire_single_instance
+
+        def acquire_and_track(path):
+            # main() holds its lock for the process lifetime and never closes it;
+            # close the one it took here so the test leaves no open file behind.
+            lock = acquire(path)
+            if lock is not None:
+                self.addCleanup(lock.close)
+            return lock
+
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(sub, "_LOCK_RETRY_S", 0.05), \
+                mock.patch.object(sub, "_acquire_single_instance", acquire_and_track), \
+                mock.patch.object(sub.Subscriber, "run",
+                                  lambda self, once=False: ran.append(once) or 0):
+            self.assertEqual(0, sub.main([]))
+        self.assertEqual([False], ran)
+
+    def test_once_ignores_held_lock(self):
+        env = {"TEAMSTER_BASEDIR": self.tmp,
+               "CODEX_APP_SERVER_SOCK": os.path.join(self.tmp, "n.sock")}
+        held = sub._acquire_single_instance(
+            os.path.join(self.tmp, "var", "codex-context-subscriber.lock"))
+        self.addCleanup(held.close)
+        ran = []
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(sub.Subscriber, "run",
+                                  lambda self, once=False: ran.append(once) or 0):
+            self.assertEqual(0, sub.main(["--once"]))
+        self.assertEqual([True], ran)
+
+    def test_pythonw_rotation_only_for_lock_holding_daemon(self):
+        env = {"TEAMSTER_BASEDIR": self.tmp,
+               "CODEX_APP_SERVER_SOCK": os.path.join(self.tmp, "n.sock")}
+        seen = []
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(sys, "stderr", None), \
+                mock.patch.object(sub, "_attach_file_log",
+                                  lambda path, rotate: seen.append(rotate)), \
+                mock.patch.object(sub.Subscriber, "run", lambda self, once=False: 0):
+            sub.main([])
+            sub.main(["--once"])
+            sub.main(["--dry-run"])
+        self.assertEqual([True, False, False], seen)
+
+
+class TestRemoteConfigAndBasedir(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.makedirs(os.path.join(self.tmp, "etc"))
+
+    def _cfg(self, content):
+        with open(os.path.join(self.tmp, "etc", "teamster-remote.json"), "w") as f:
+            f.write(content if isinstance(content, str) else json.dumps(content))
+
+    def _env(self, **kw):
+        patcher = mock.patch.dict(os.environ, dict({"TEAMSTER_BASEDIR": self.tmp}, **kw))
+        return patcher
+
+    def _unset(self, *names):
+        for n in names:
+            os.environ.pop(n, None)
+
+    def test_env_beats_json_beats_default(self):
+        self._cfg({"hub_url": "http://hub-json:9125/event", "host": "json-host"})
+        with self._env():
+            self._unset("TEAMSTER_HOOK_SERVER_URL", "TEAMSTER_HOST")
+            self.assertEqual("http://hub-json:9125", sub._hub_base_url())
+            self.assertEqual("http://hub-json:9125/context", sub._context_url())
+        with self._env(TEAMSTER_HOOK_SERVER_URL="http://hub-env:1/event"):
+            self.assertEqual("http://hub-env:1", sub._hub_base_url())
+
+    def test_host_chain(self):
+        self._cfg({"host": "json-host"})
+        with self._env():
+            self._unset("TEAMSTER_HOST")
+            self.assertEqual("json-host", sub._remote_str(sub._remote_config(), "host"))
+        with self._env(TEAMSTER_HOST="env-host"):
+            self.assertEqual("env-host", sub._host())
+
+    def test_absent_or_bad_json_falls_to_default(self):
+        for content in (None, "{nope", "[1]", json.dumps({"hub_url": 7})):
+            if content is not None:
+                self._cfg(content)
+            with self._env():
+                self._unset("TEAMSTER_HOOK_SERVER_URL")
+                self.assertEqual("http://localhost:9125", sub._hub_base_url())
+
+    def test_script_tree_step_needs_teamster_py(self):
+        tree = os.path.join(self.tmp, "tree")
+        os.makedirs(os.path.join(tree, "lib", "scripts"))
+        os.makedirs(os.path.join(tree, "lib", "hook"))
+        shutil.copy(os.path.join(_HERE, "codex-context-subscriber.py"), os.path.join(tree, "lib", "scripts", "x.py"))
+        spec = importlib.util.spec_from_file_location(
+            "in_tree", os.path.join(tree, "lib", "scripts", "x.py"))
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("TEAMSTER_BASEDIR", None)
+            self.assertEqual("", probe._script_tree())
+            open(os.path.join(tree, "lib", "hook", "teamster.py"), "w").close()
+            self.assertEqual(os.path.realpath(tree), os.path.realpath(probe._basedir()))
+            os.environ["TEAMSTER_BASEDIR"] = "/explicit"
+            self.assertEqual("/explicit", probe._basedir())
 
 
 if __name__ == "__main__":

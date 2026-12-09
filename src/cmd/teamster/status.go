@@ -14,6 +14,7 @@ import (
 	"github.com/bmjdotnet/teamster/internal/config"
 	"github.com/bmjdotnet/teamster/internal/statusui"
 	"github.com/bmjdotnet/teamster/internal/store"
+	"github.com/bmjdotnet/teamster/internal/teammatemode"
 )
 
 // ANSI color codes — used only by buildStatusRows / checkStatus return values.
@@ -334,7 +335,39 @@ func buildStatusRows(cfg config.Config) []statusRow {
 		endpoint: "—",
 	})
 
+	rows = append(rows, teammateModeRow())
+
 	return rows
+}
+
+// teammateModeRow reports the Claude Code teammate backend this host will use
+// (RECOMMENDATION.md §3.1-C): read from ~/.claude/settings.json, never
+// written. The status cell is capped at 16 columns and the endpoint cell is
+// narrow in the two-column layout, so the status carries the compact reading
+// and the endpoint the full one for wide terminals and --json consumers.
+func teammateModeRow() statusRow {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = ""
+	}
+	r, desc := teammatemode.Report(home, os.Getenv)
+	status := teammatemode.Short(r)
+	if !r.Known {
+		status = colorize(status, ansiYellow)
+	}
+	return statusRow{
+		label:    "Teammate Mode (Claude Code)",
+		status:   status,
+		mode:     strOrDefault(r.Configured, "default"),
+		endpoint: desc + " · " + teammatemode.SettingsPath("~"),
+	}
+}
+
+func strOrDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
 }
 
 // checkParams bundles inputs to checkStatus.

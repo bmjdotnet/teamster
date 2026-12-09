@@ -130,6 +130,9 @@ tags:
   GDRV:
     color: [60, 160, 100]
     description: "Google Drive"
+  MAIL:
+    color: [130, 120, 255]    # periwinkle-violet: COMM family (lavender), more saturated
+    description: "Agent mailbox"
 
 interceptors:
   # --- WMS ---
@@ -225,6 +228,10 @@ interceptors:
       - match: { method: "retireTag" }
         tag: TASK
         display: 'Retired tag __{{f "tagKey"}}__'
+
+      - match: { method: "unretireTag" }
+        tag: TASK
+        display: 'Restored tag __{{f "tagKey"}}__'
 
       - match: { method: "listTags" }
         tag: TASK
@@ -494,6 +501,26 @@ interceptors:
         suppress: true
       - match: { method: "getRosterEntry" }
         display: 'Getting roster entry'
+
+  # --- Mailbox ---
+  # checkin/depth/inspect PreToolUse lines are suppressed: the useful display
+  # (delivered count, current depth) comes from the result-side MailboxEvent.
+  # queue is shown because its input params tell the story.
+  # Fields verified against src/internal/mcp/mailbox/mailbox.go ToolDefs:
+  # mailbox_queue has `to`; mailbox_history has `agent`.
+  - match: { prefix: "mcp__mailbox__mailbox_" }
+    tag: MAIL
+    rules:
+      - match: { method: "queue" }
+        display: 'queue → __@{{f "to"}}__'
+      - match: { method: "checkin" }
+        suppress: true
+      - match: { method: "depth" }
+        suppress: true
+      - match: { method: "inspect" }
+        suppress: true
+      - match: { method: "history" }
+        display: 'history __@{{f "agent"}}__'
 
   # --- Health → suppress (internal telemetry, not user-facing) ---
   - match: { prefix: "mcp__health__" }

@@ -221,7 +221,8 @@ func archiveClean(ctx context.Context, run CommandRunner, repoDir, fullHash, tar
 func archiveDirty(ctx context.Context, repoDir string, files []string, tarballPath string) error {
 	var present []string
 	for _, f := range files {
-		if _, err := os.Stat(filepath.Join(repoDir, f)); err == nil {
+		info, err := os.Stat(filepath.Join(repoDir, f))
+		if err == nil && !info.IsDir() {
 			present = append(present, f)
 		}
 	}

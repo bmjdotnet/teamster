@@ -32,7 +32,6 @@ const (
 	keyPageUp   = "pgup"
 	keyPageDown = "pgdown"
 	keyEnd      = "end"
-	keyFilter   = "f"
 	keyPause    = "p"
 )
 

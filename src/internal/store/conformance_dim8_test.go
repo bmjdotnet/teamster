@@ -43,7 +43,7 @@ func TestPricingSeedRoundTrips(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListRates: %v", err)
 		}
-		seed := store.ModelPricingSeedV1()
+		seed := append(store.ModelPricingSeedV1(), store.ModelPricingSeedV2()...)
 		sentinels := store.EmbeddedFallbackSentinelsV1()
 		if len(got) != len(seed)+len(sentinels) {
 			t.Fatalf("seeded %d rows, want %d", len(got), len(seed)+len(sentinels))
@@ -59,16 +59,28 @@ func TestPricingSeedRoundTrips(t *testing.T) {
 		}
 		byKey := map[string]store.ModelRate{}
 		for _, r := range got {
-			byKey[r.Runtime+"/"+r.MatchKind+"/"+r.ModelKey+"/"+r.Variant] = r
+			byKey[r.Runtime+"/"+r.MatchKind+"/"+r.ModelKey+"/"+r.Variant+"/"+r.ValidFrom.UTC().String()] = r
 		}
 		for _, want := range seed {
-			r, ok := byKey[want.Runtime+"/"+want.MatchKind+"/"+want.ModelKey+"/"+want.Variant]
+			r, ok := byKey[want.Runtime+"/"+want.MatchKind+"/"+want.ModelKey+"/"+want.Variant+"/"+want.ValidFrom.UTC().String()]
 			if !ok {
 				t.Errorf("seed row %s/%s missing", want.Runtime, want.ModelKey)
 				continue
 			}
 			r.ID = 0
-			if !r.ValidFrom.Equal(want.ValidFrom) || !r.FetchedAt.Equal(want.FetchedAt) || r.ValidTo != nil {
+			if want.ModelKey == "claude-sonnet-5-5" && want.ValidFrom.Equal(store.SeedRateValidFrom) {
+				// The v2 delta closes this v73 row at the correction instant.
+				if r.ValidTo == nil || !r.ValidTo.Equal(store.ModelPricingV2CorrectionAt) {
+					t.Errorf("v73 sonnet-5-5 row valid_to = %v, want %v", r.ValidTo, store.ModelPricingV2CorrectionAt)
+				}
+				r.ValidTo = nil
+			}
+			if (r.ValidTo == nil) != (want.ValidTo == nil) || (want.ValidTo != nil && !r.ValidTo.Equal(*want.ValidTo)) {
+				t.Errorf("%s: valid_to = %v, want %v", want.ModelKey, r.ValidTo, want.ValidTo)
+				continue
+			}
+			r.ValidTo, want.ValidTo = nil, nil
+			if !r.ValidFrom.Equal(want.ValidFrom) || !r.FetchedAt.Equal(want.FetchedAt) {
 				t.Errorf("%s: times = (%v, %v, %v), want (%v, %v, nil)", want.ModelKey, r.ValidFrom, r.FetchedAt, r.ValidTo, want.ValidFrom, want.FetchedAt)
 			}
 			r.ValidFrom, r.FetchedAt = want.ValidFrom, want.FetchedAt
@@ -427,6 +439,64 @@ func TestPricingClosedRowFallsThroughToShorterPrefix(t *testing.T) {
 		got := mustResolve(t, s, "codex", "gpt-5.4-nano", ratesNext)
 		if got.ModelKey != "gpt-5.4" || got.ID == nano.ID {
 			t.Errorf("after closing gpt-5.4-nano resolved %q (row %d), want the shorter gpt-5.4 prefix row", got.ModelKey, got.ID)
+		}
+	})
+}
+
+func TestRepointRoundTrip(t *testing.T) {
+	run(t, func(t *testing.T, s store.Store) {
+		ctx := context.Background()
+		rs, ok := s.(store.RepricerStore)
+		if !ok {
+			t.Skip("backend has no RepricerStore")
+		}
+		at := store.ModelPricingV2CorrectionAt.Add(time.Hour)
+		oldR, err := s.ResolveRate(ctx, "claude_code", "claude-sonnet-5-5", at.Add(-48*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		newR, err := s.ResolveRate(ctx, "claude_code", "claude-sonnet-5-5", at)
+		if err != nil || newR.ID == oldR.ID {
+			t.Fatalf("seed must split sonnet-5-5: %v %d %d", err, oldR.ID, newR.ID)
+		}
+		row := store.TelemetryRow{SessionID: "rp", MessageID: "rp1", Model: "claude-sonnet-5-5",
+			CacheReadTokens: 1_000_000, CostUSD: 0.2, Timestamp: at, RateID: oldR.ID}
+		if _, err := s.UpsertTelemetryBatch(ctx, []store.TelemetryRow{row}); err != nil {
+			t.Fatal(err)
+		}
+		cands, err := rs.RepointCandidates(ctx, store.RepriceFilter{SessionID: "rp"})
+		if err != nil || len(cands) != 1 || cands[0].RateID != oldR.ID || cands[0].CacheRead != 1_000_000 || cands[0].Timestamp.IsZero() {
+			t.Fatalf("candidates = %+v err=%v", cands, err)
+		}
+		mv := store.RepointMove{SessionID: "rp", MessageID: "rp1", OldRateID: oldR.ID, NewRateID: newR.ID, OldCostUSD: 0.2, NewCostUSD: 0.1}
+		if n, err := rs.ApplyRepoint(ctx, []store.RepointMove{mv}, "rt", "tester"); err != nil || n != 1 {
+			t.Fatalf("ApplyRepoint n=%d err=%v", n, err)
+		}
+		moved, err := rs.RepointCandidates(ctx, store.RepriceFilter{SessionID: "rp"})
+		if err != nil || len(moved) != 1 || moved[0].RateID != newR.ID || moved[0].CostUSD != 0.1 {
+			t.Fatalf("after apply the row must be on rate %d at 0.1: %+v err=%v", newR.ID, moved, err)
+		}
+		stale := mv
+		stale.OldCostUSD = 9 // a concurrent re-cost: same rate id, different cost
+		if n, _ := rs.ApplyRepoint(ctx, []store.RepointMove{stale}, "rt", "tester"); n != 0 {
+			t.Fatalf("a row whose cost changed since the plan must be skipped, got %d", n)
+		}
+		if n, _ := rs.ApplyRepoint(ctx, []store.RepointMove{mv}, "rt", "tester"); n != 0 {
+			t.Fatalf("a row no longer at OldRateID must not move again, got %d", n)
+		}
+		back, err := rs.RepointRevertMoves(ctx, "rt")
+		if err != nil || len(back) != 1 || back[0].NewRateID != oldR.ID || back[0].OldRateID != newR.ID || back[0].NewCostUSD != 0.2 {
+			t.Fatalf("revert moves = %+v err=%v", back, err)
+		}
+		if n, err := rs.ApplyRepoint(ctx, back, "revert: rt", "tester"); err != nil || n != 1 {
+			t.Fatalf("revert n=%d err=%v", n, err)
+		}
+		after, err := rs.RepointCandidates(ctx, store.RepriceFilter{SessionID: "rp"})
+		if err != nil || len(after) != 1 || after[0].RateID != oldR.ID || after[0].CostUSD != 0.2 {
+			t.Fatalf("after revert the row must be back on rate %d at 0.2: %+v err=%v", oldR.ID, after, err)
+		}
+		if again, _ := rs.RepointRevertMoves(ctx, "rt"); len(again) != 0 {
+			t.Fatalf("reverted row must not be offered again: %+v", again)
 		}
 	})
 }

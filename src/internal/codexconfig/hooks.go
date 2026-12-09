@@ -11,8 +11,8 @@ import (
 )
 
 // HookSpec describes one Codex hook Teamster registers: a single matcher
-// group with a single command handler for one event. WP8's v1 scope only
-// ever registers SessionStart/PreToolUse/PostToolUse (see
+// group with a single command handler for one event. Teamster registers
+// SessionStart/PreToolUse/PostToolUse/UserPromptSubmit/Stop (see
 // TeamsterHookSpecs), one handler each — group_index=0, handler_index=0 in
 // every trust-state key this package writes.
 type HookSpec struct {
@@ -23,7 +23,7 @@ type HookSpec struct {
 	Event string
 	// Matcher is written as the group's `matcher = "..."` key. Empty omits
 	// the key entirely — see HookDefinition.Matcher for why that's a
-	// legitimate choice for these three events, not a workaround.
+	// legitimate choice for these events, not a workaround.
 	Matcher string
 	// Command is the absolute path to the hook executable, written verbatim
 	// — Teamster never uses Codex's ${VAR} substitution, so this is exactly
@@ -55,8 +55,9 @@ func (s HookSpec) render() string {
 // used throughout the kit's live verification evidence.
 const DefaultHookTimeoutSec = 10
 
-// TeamsterHookSpecs builds the three hooks WP8 registers — SessionStart,
-// PreToolUse, PostToolUse — all pointed at codex-hook.py via an explicit
+// TeamsterHookSpecs builds the five hooks Teamster registers — SessionStart,
+// PreToolUse, PostToolUse (matcher ".*") plus UserPromptSubmit and Stop (no
+// matcher) — all pointed at codex-hook.py via an explicit
 // `python3` invocation, with the same matcher (".*", matching every event
 // and every tool — the live feed wants everything) and timeoutSec. basedir
 // is BASEDIR (lib/hook/codex-hook.py lives under it, alongside teamster.py —
@@ -80,9 +81,13 @@ const DefaultHookTimeoutSec = 10
 func TeamsterHookSpecs(basedir string, timeoutSec int) []HookSpec {
 	command := "python3 " + filepath.Join(basedir, "lib", "hook", "codex-hook.py")
 	events := []string{"SessionStart", "PreToolUse", "PostToolUse"}
-	specs := make([]HookSpec, 0, len(events))
+	specs := make([]HookSpec, 0, len(events)+2)
 	for _, event := range events {
 		specs = append(specs, HookSpec{Event: event, Matcher: ".*", Command: command, TimeoutSec: timeoutSec})
+	}
+	// UserPromptSubmit and Stop take no matcher: they are not tool events.
+	for _, event := range []string{"UserPromptSubmit", "Stop"} {
+		specs = append(specs, HookSpec{Event: event, Command: command, TimeoutSec: timeoutSec})
 	}
 	return specs
 }

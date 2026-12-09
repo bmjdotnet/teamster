@@ -14,6 +14,7 @@ TABLE agent_health_gauge
   COLUMN agent_name type=varchar(64) null=NO default= extra=
   COLUMN collector_status type=varchar(16) null=NO default=fresh extra=
   COLUMN composition_json type=longtext null=YES default=<NULL> extra=
+  COLUMN context_breakdown_json type=longtext null=YES default=<NULL> extra=
   COLUMN context_fill_pct type=double null=NO default=0 extra=
   COLUMN context_reported_at type=datetime(6) null=YES default=<NULL> extra=
   COLUMN context_reset_suspected type=tinyint(1) null=NO default=0 extra=
@@ -40,6 +41,7 @@ TABLE agent_health_gauge
   COLUMN tokens_out_total type=bigint null=NO default=0 extra=
   COLUMN tool_call_counts_json type=longtext null=YES default=<NULL> extra=
   COLUMN tool_calls_total type=bigint null=NO default=0 extra=
+  COLUMN tool_counts_scope type=varchar(8) null=NO default= extra=
   COLUMN updated_at type=datetime(6) null=NO default=CURRENT_TIMESTAMP(6) extra=DEFAULT_GENERATED on update CURRENT_TIMESTAMP(6)
   INDEX idx_gauge_roster nonunique (roster_id)
   INDEX idx_gauge_updated nonunique (updated_at)
@@ -47,6 +49,7 @@ TABLE agent_health_gauge
 TABLE agent_roster
   COLUMN agent_id type=varchar(64) null=NO default= extra=
   COLUMN agent_name type=varchar(64) null=NO default= extra=
+  COLUMN backend type=varchar(20) null=NO default= extra=
   COLUMN bound_at type=datetime(6) null=YES default=<NULL> extra=
   COLUMN bus_team type=varchar(64) null=NO default= extra=
   COLUMN created_at type=datetime(6) null=NO default=CURRENT_TIMESTAMP(6) extra=DEFAULT_GENERATED
@@ -192,6 +195,23 @@ TABLE archived_v2_focus_intervals
   INDEX idx_afi_lookup nonunique (session_id,agent_name,started_at)
   INDEX idx_afi_open nonunique (session_id,agent_name,ended_at)
   INDEX PRIMARY unique (id)
+TABLE archived_v3_outcome_true_cost_rollup
+  COLUMN agent_name type=varchar(128) null=NO default= extra=
+  COLUMN bucket_day type=date null=NO default=<NULL> extra=
+  COLUMN bucket_hour type=datetime null=NO default=<NULL> extra=
+  COLUMN cost_usd type=decimal(14,6) null=NO default=0.000000 extra=
+  COLUMN depth type=smallint null=NO default=0 extra=
+  COLUMN miss_class type=varchar(16) null=NO default= extra=
+  COLUMN model type=varchar(128) null=NO default= extra=
+  COLUMN outcome_id type=varchar(64) null=NO default=<NULL> extra=
+  COLUMN relation_kind type=varchar(32) null=NO default= extra=
+  COLUMN source_id type=varchar(128) null=NO default= extra=
+  COLUMN source_type type=varchar(32) null=NO default=<NULL> extra=
+  COLUMN tokens type=bigint unsigned null=NO default=0 extra=
+  INDEX idx_tcr_day nonunique (bucket_day)
+  INDEX idx_tcr_kind nonunique (relation_kind)
+  INDEX idx_tcr_outcome nonunique (outcome_id)
+  INDEX PRIMARY unique (bucket_hour,outcome_id,source_type,source_id,relation_kind,model,agent_name)
 TABLE cost_rollup
   COLUMN agent_name type=varchar(64) null=NO default= extra=
   COLUMN bucket_day type=date null=NO default=<NULL> extra=
@@ -289,6 +309,17 @@ TABLE model_pricing
   INDEX idx_model_pricing_runtime nonunique (runtime,model_key)
   INDEX PRIMARY unique (id)
   INDEX uq_model_pricing_key unique (runtime,match_kind,model_key,variant,valid_from)
+TABLE outcome_closure
+  COLUMN anchor type=varchar(64) null=NO default=<NULL> extra=
+  COLUMN any_rework type=tinyint(1) null=NO default=<NULL> extra=
+  COLUMN dag_depth type=smallint null=YES default=<NULL> extra=
+  COLUMN depth type=smallint null=NO default=<NULL> extra=
+  COLUMN node type=varchar(64) null=NO default=<NULL> extra=
+  COLUMN pure_dag type=tinyint(1) null=NO default=<NULL> extra=
+  COLUMN rework_hops type=smallint null=NO default=0 extra=
+  INDEX idx_oc_anchor_pure nonunique (anchor,pure_dag)
+  INDEX idx_oc_node nonunique (node)
+  INDEX PRIMARY unique (anchor,node)
 TABLE outcome_cost_rollup
   COLUMN agent_name type=varchar(128) null=NO default= extra=
   COLUMN bucket_day type=date null=NO default=<NULL> extra=
@@ -323,23 +354,6 @@ TABLE outcome_relations
   INDEX idx_rel_to nonunique (kind,to_type,to_id)
   INDEX PRIMARY unique (id)
   INDEX uq_rel unique (kind,from_type,from_id,to_type,to_id)
-TABLE outcome_true_cost_rollup
-  COLUMN agent_name type=varchar(128) null=NO default= extra=
-  COLUMN bucket_day type=date null=NO default=<NULL> extra=
-  COLUMN bucket_hour type=datetime null=NO default=<NULL> extra=
-  COLUMN cost_usd type=decimal(14,6) null=NO default=0.000000 extra=
-  COLUMN depth type=smallint null=NO default=0 extra=
-  COLUMN miss_class type=varchar(16) null=NO default= extra=
-  COLUMN model type=varchar(128) null=NO default= extra=
-  COLUMN outcome_id type=varchar(64) null=NO default=<NULL> extra=
-  COLUMN relation_kind type=varchar(32) null=NO default= extra=
-  COLUMN source_id type=varchar(128) null=NO default= extra=
-  COLUMN source_type type=varchar(32) null=NO default=<NULL> extra=
-  COLUMN tokens type=bigint unsigned null=NO default=0 extra=
-  INDEX idx_tcr_day nonunique (bucket_day)
-  INDEX idx_tcr_kind nonunique (relation_kind)
-  INDEX idx_tcr_outcome nonunique (outcome_id)
-  INDEX PRIMARY unique (bucket_hour,outcome_id,source_type,source_id,relation_kind,model,agent_name)
 TABLE outcomes
   COLUMN created_at type=datetime(6) null=NO default=<NULL> extra=
   COLUMN description type=text null=NO default=<NULL> extra=
@@ -446,6 +460,7 @@ TABLE tags
   COLUMN id type=bigint unsigned null=NO default=<NULL> extra=auto_increment
   COLUMN interview type=varchar(16) null=NO default=propose extra=
   COLUMN is_seed type=tinyint(1) null=NO default=0 extra=
+  COLUMN key_description type=varchar(1024) null=NO default= extra=
   COLUMN required type=tinyint(1) null=NO default=0 extra=
   COLUMN retired type=tinyint(1) null=NO default=0 extra=
   COLUMN scope type=varchar(16) null=NO default= extra=
@@ -454,6 +469,16 @@ TABLE tags
   INDEX idx_tag_key nonunique (tag_key)
   INDEX PRIMARY unique (id)
   INDEX uq_tag unique (tag_key,tag_value)
+TABLE team_name_cleanup_journal
+  COLUMN agent_name type=varchar(64) null=NO default= extra=
+  COLUMN cleaned_at type=datetime(6) null=NO default=<NULL> extra=
+  COLUMN id type=bigint null=NO default=<NULL> extra=auto_increment
+  COLUMN old_team_name type=varchar(64) null=NO default=<NULL> extra=
+  COLUMN roster_id type=varchar(36) null=YES default=<NULL> extra=
+  COLUMN session_id type=varchar(64) null=YES default=<NULL> extra=
+  COLUMN source_table type=varchar(32) null=NO default=<NULL> extra=
+  INDEX idx_tncj_old nonunique (old_team_name)
+  INDEX PRIMARY unique (id)
 TABLE token_ledger
   COLUMN agent_name type=varchar(64) null=NO default= extra=
   COLUMN cache_read_tokens type=bigint unsigned null=NO default=0 extra=

@@ -85,10 +85,44 @@ type MCPScraper struct {
 	Enabled bool `yaml:"enabled"`
 }
 
+// Mailbox is the agent mailbox's teamster.yaml section. Field names and yaml
+// tags MUST stay identical to config.MailboxFileConfig
+// (src/internal/config/yaml.go) or an installer upgrade drops the operator's
+// value: this struct is what the installer parses back off disk and
+// re-marshals.
+type Mailbox struct {
+	PurgeGraceSeconds int               `yaml:"purge_grace_seconds"`
+	Enforce           string            `yaml:"enforce"`
+	Wake              *MailboxWake      `yaml:"wake,omitempty"`
+	Subscribe         *MailboxSubscribe `yaml:"subscribe,omitempty"`
+}
+
+// MailboxWake models only the one key the installer owns, mailbox.wake.mod
+// (the other mailbox.wake keys are the operator's and are left where they are
+// by MergePreserving). A nil pointer means the file had no wake: block, and
+// none is written. The names and tags match config.MailboxWakeFileConfig.
+type MailboxWake struct {
+	Mod *bool `yaml:"mod,omitempty"`
+}
+
+// MailboxSubscribe models only mailbox.subscribe.enabled, for the same
+// reason. The names and tags match config.MailboxSubscribeFileConfig.
+type MailboxSubscribe struct {
+	Enabled *bool `yaml:"enabled,omitempty"`
+}
+
 // Clone is the `teamster clone`'s teamster.yaml section — I5's forbidden
 // basedir prefixes, operator-configured rather than hardcoded, since which
 // mounts are shared between a source and its clone targets is a deployment
 // fact, not a constant.
+// HealthCollector is the health-collector service's installer-chosen settings.
+// MetricsPort is the Prometheus /metrics port the unit serves (--metrics-addr)
+// and the scrape target prometheus.yaml points at; 0/absent means "not chosen
+// yet" (the installer then picks and records one).
+type HealthCollector struct {
+	MetricsPort int `yaml:"metrics_port,omitempty"`
+}
+
 type Clone struct {
 	ForbiddenBasedirs []string `yaml:"forbidden_basedirs,omitempty"`
 }
@@ -113,16 +147,18 @@ type TagConfig struct {
 // service-topology receipt clonetopology.Translate reads to produce a
 // target flag set.
 type Config struct {
-	Hookd        Hookd                `yaml:"hookd"`
-	Store        Store                `yaml:"store"`
-	Prometheus   Service              `yaml:"prometheus"`
-	Grafana      Service              `yaml:"grafana"`
-	Otelcol      Otelcol              `yaml:"otelcol"`
-	TokenScraper TokenScraper         `yaml:"token-scraper"`
-	Relay        Relay                `yaml:"relay,omitempty"`
-	Env          string               `yaml:"env"`
-	Tags         map[string]TagConfig `yaml:"tags,omitempty"`
-	Clone        Clone                `yaml:"clone,omitempty"`
-	ReviewSweep  ReviewSweep          `yaml:"review-sweep"`
-	MCPScraper   MCPScraper           `yaml:"mcp-scraper"`
+	Hookd           Hookd                `yaml:"hookd"`
+	Store           Store                `yaml:"store"`
+	Prometheus      Service              `yaml:"prometheus"`
+	Grafana         Service              `yaml:"grafana"`
+	Otelcol         Otelcol              `yaml:"otelcol"`
+	TokenScraper    TokenScraper         `yaml:"token-scraper"`
+	Relay           Relay                `yaml:"relay,omitempty"`
+	Env             string               `yaml:"env"`
+	Tags            map[string]TagConfig `yaml:"tags,omitempty"`
+	Clone           Clone                `yaml:"clone,omitempty"`
+	ReviewSweep     ReviewSweep          `yaml:"review-sweep"`
+	MCPScraper      MCPScraper           `yaml:"mcp-scraper"`
+	Mailbox         Mailbox              `yaml:"mailbox"`
+	HealthCollector HealthCollector      `yaml:"health-collector"`
 }

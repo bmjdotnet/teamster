@@ -325,3 +325,107 @@ func TestMCPScraperConfig_EnvOverride(t *testing.T) {
 		t.Error("MCPScraper.Enabled = false, want true (from TEAMSTER_MCP_SCRAPER_ENABLED=1)")
 	}
 }
+
+// TestMailboxEnforce_ReadFromYAMLFile: mailbox.enforce reaches Config; an
+// absent, retired ("deny") or unknown value leaves the default, warn.
+func TestMailboxEnforce_ReadFromYAMLFile(t *testing.T) {
+	for body, want := range map[string]string{
+		"mailbox:\n  enforce: \"off\"\n": config.MailboxEnforceOff,
+		"mailbox:\n  enforce: warn\n":    config.MailboxEnforceWarn,
+		"mailbox:\n  enforce: deny\n":    config.MailboxEnforceWarn,
+		"env: production\n":              config.MailboxEnforceWarn,
+	} {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("TEAMSTER_BASEDIR", t.TempDir())
+		etcDir := home + "/teamster/etc"
+		if err := os.MkdirAll(etcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(etcDir+"/teamster.yaml", []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Mailbox.Enforce != want {
+			t.Errorf("%q: Mailbox.Enforce = %q, want %q", body, cfg.Mailbox.Enforce, want)
+		}
+	}
+}
+
+func loadWithYAML(t *testing.T, body string) config.Config {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TEAMSTER_BASEDIR", t.TempDir())
+	etcDir := home + "/teamster/etc"
+	if err := os.MkdirAll(etcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(etcDir+"/teamster.yaml", []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestMailboxWake_Defaults(t *testing.T) {
+	w := loadWithYAML(t, "env: production\n").Mailbox.Wake
+	if !w.Enabled || !w.CCSocket || !w.Codex || w.MaxRewakes != 2 || w.MaxPerHour != 20 ||
+		w.InFlightTTL != 30*time.Second || w.StaleTurn != 300*time.Second || w.SweepInterval != 60*time.Second ||
+		w.SweepMinIdle != 15*time.Second || w.PokeTTL != 600*time.Second || w.CodexLive != 1800*time.Second {
+		t.Fatalf("defaults = %+v", w)
+	}
+}
+
+func TestMailboxWake_ReadFromYAMLAndEnv(t *testing.T) {
+	body := "mailbox:\n  wake:\n    enabled: false\n    cc_socket: false\n    codex: false\n" +
+		"    inflight_ttl_seconds: 10\n    stale_turn_seconds: 20\n    sweep_interval_seconds: 30\n" +
+		"    sweep_min_idle_seconds: 5\n    max_rewakes: 0\n    poke_ttl_seconds: 40\n" +
+		"    codex_live_seconds: 50\n    max_per_hour: 7\n    codex_home: /x/codex\n"
+	w := loadWithYAML(t, body).Mailbox.Wake
+	if w.Enabled || w.CCSocket || w.Codex || w.MaxRewakes != 0 || w.MaxPerHour != 7 || w.CodexHome != "/x/codex" ||
+		w.InFlightTTL != 10*time.Second || w.StaleTurn != 20*time.Second || w.SweepInterval != 30*time.Second ||
+		w.SweepMinIdle != 5*time.Second || w.PokeTTL != 40*time.Second || w.CodexLive != 50*time.Second {
+		t.Fatalf("yaml = %+v", w)
+	}
+	t.Setenv("TEAMSTER_MAILBOX_WAKE", "on")
+	if w := loadWithYAML(t, body).Mailbox.Wake; !w.Enabled {
+		t.Fatal("TEAMSTER_MAILBOX_WAKE=on must override yaml enabled:false")
+	}
+	t.Setenv("TEAMSTER_MAILBOX_WAKE", "off")
+	if w := loadWithYAML(t, "env: production\n").Mailbox.Wake; w.Enabled {
+		t.Fatal("TEAMSTER_MAILBOX_WAKE=off must disable")
+	}
+}
+
+func TestMailboxWake_MaxPerHourZeroDisablesLimit(t *testing.T) {
+	w := loadWithYAML(t, "mailbox:\n  wake:\n    max_per_hour: 0\n").Mailbox.Wake
+	if w.MaxPerHour != 0 {
+		t.Fatalf("MaxPerHour = %d, want 0 (limit disabled)", w.MaxPerHour)
+	}
+}
+
+func TestHealthMetricsPort_DefaultAndEnvOverride(t *testing.T) {
+	t.Setenv("TEAMSTER_HEALTH_METRICS_PORT", "")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HealthMetricsPort != 9126 {
+		t.Errorf("default = %d, want 9126", cfg.HealthMetricsPort)
+	}
+	t.Setenv("TEAMSTER_HEALTH_METRICS_PORT", "9127")
+	if cfg, err = config.Load(); err != nil || cfg.HealthMetricsPort != 9127 {
+		t.Errorf("override = %d err %v", cfg.HealthMetricsPort, err)
+	}
+	t.Setenv("TEAMSTER_HEALTH_METRICS_PORT", "nope")
+	if _, err = config.Load(); err == nil {
+		t.Errorf("non-numeric TEAMSTER_HEALTH_METRICS_PORT accepted")
+	}
+}

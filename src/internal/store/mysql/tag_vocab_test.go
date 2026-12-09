@@ -316,6 +316,17 @@ func TestRetireTag_NonDestructive(t *testing.T) {
 	if got := boundValues(t, s, wms.EntityOutcome, oid, "scope"); len(got) != 1 {
 		t.Errorf("binding after retire = %v, want preserved", got)
 	}
+	// RetireTag now also sets retired=1 (the key-level retire); bindings are what
+	// "non-destructive" protects, and they still hold.
+	if keys, err := s.TagKeys(ctx); err != nil {
+		t.Fatalf("TagKeys: %v", err)
+	} else {
+		for _, k := range keys {
+			if k.Key == "scope" && !k.Retired {
+				t.Errorf("scope key Retired=false after RetireTag, want true")
+			}
+		}
+	}
 }
 
 // N1: RetireTag refuses writer-coupled lifecycle keys (would re-create the v15

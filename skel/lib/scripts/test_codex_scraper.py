@@ -11,11 +11,16 @@ Run with: python3 test_codex_scraper.py
 from __future__ import annotations
 
 import json
+import logging
+import logging.handlers
 import os
 import shutil
 import tempfile
+import sys
 import threading
+import types
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import importlib.util
@@ -226,7 +231,7 @@ def token_count_line(input_, output, cached_input, reasoning_output):
 
 
 def token_usage_record_line(input_, output, cached_input, reasoning_output,
-                            timestamp="2026-10-01T19:47:36.748Z"):
+                            timestamp="2026-10-01T19:47:36.748Z", cache_write=0):
     """Codex 0.159.x top-level token_usage_record. payload.usage has the same
     shape as last_token_usage (plus cache_write_input_tokens); the
     turn/thread cumulative blocks are present but must always be ignored."""
@@ -234,7 +239,7 @@ def token_usage_record_line(input_, output, cached_input, reasoning_output,
         return {
             "input_tokens": input_ * mult,
             "cached_input_tokens": cached_input * mult,
-            "cache_write_input_tokens": 0,
+            "cache_write_input_tokens": cache_write * mult,
             "output_tokens": output * mult,
             "reasoning_output_tokens": reasoning_output * mult,
             "total_tokens": (input_ + output) * mult,
@@ -382,7 +387,7 @@ class TestSubagentIdentityD2(unittest.TestCase):
     def test_subagent_name_ascii_whitespace_rule(self):
         f = codex_scraper._subagent_name
         tid = self.THREAD
-        self.assertEqual("@" + tid[:8], f(" ", None, tid))
+        self.assertEqual("@" + tid[-8:], f(" ", None, tid))
         self.assertEqual("@rev", f(" ", "rev", tid))
         self.assertEqual("@\x1cA\x1cB", f("\x1cA\x1cB", None, tid))
         self.assertEqual("@A\u00a0B", f("A\u00a0B", None, tid))
@@ -396,7 +401,7 @@ class TestSubagentIdentityD2(unittest.TestCase):
 
     def test_id_prefix_when_neither(self):
         call = self._run(self._sub())
-        self.assertEqual("@" + self.THREAD[:8], call["agent_name"])
+        self.assertEqual("@" + self.THREAD[-8:], call["agent_name"])
         self.assertEqual("subagent", call["relationship"])
 
     def test_thread_source_alone_marks_subagent(self):
@@ -791,6 +796,21 @@ class TestTokenUsageRecordOnly(_ScraperTestCase):
     """A file with ONLY token_usage_record events (a future Codex that drops
     the legacy token_count) must ledger one row per record."""
 
+    def test_cache_write_is_sent_in_the_5m_bucket(self):
+        # drift and repoint recompute from cache_write_5m, so it must carry what was priced
+        thread_id = "019f0000-0000-7000-8000-0000000000ab"
+        path = os.path.join(self.tmpdir, "rollout-cache-write.jsonl")
+        write_lines(path, [
+            session_meta_line(thread_id, "/tmp", "codex_exec", "0.159.3"),
+            turn_context_line("gpt-6-luna"),
+            token_usage_record_line(20000, 100, 5000, 0, cache_write=3000),
+        ])
+        self.scraper.process_file(path)
+        row = self.server.telemetry_rows[0]
+        self.assertEqual(3000, row["cache_write_tokens"])
+        self.assertEqual(3000, row["cache_write_5m"])
+        self.assertEqual(20000 - 5000 - 3000, row["input_tokens"])
+
     def test_record_only_file(self):
         thread_id = "019f0000-0000-7000-8000-0000000000aa"
         path = os.path.join(self.tmpdir, "rollout-record-only.jsonl")
@@ -817,6 +837,7 @@ class TestTokenUsageRecordOnly(_ScraperTestCase):
         self.assertEqual(166, first["output_tokens"], "output as-is, NOT +reasoning")
         self.assertEqual(59, first["reasoning_output_tokens"])
         self.assertEqual(0, first["cache_write_tokens"])
+        self.assertEqual(0, first["cache_write_5m"])
         self.assertEqual("2026-10-01T19:47:36.748000000Z", first["timestamp"],
                          "timestamp must be the record's own event time")
         want_cost = (20389 - 11008) * 0.0000001 + 166 * 0.0000005 + 11008 * 0.00000001
@@ -1046,6 +1067,37 @@ class TestPricing(unittest.TestCase):
         cost = codex_scraper.compute_cost("gpt-6-luna", 1_000_000, 1_000_000, 1_000_000, 0)
         self.assertAlmostEqual(0.10 + 0.50 + 0.01, cost)
 
+    def test_gpt_62_family_priced(self):
+        # in / out / cache-read / cache-write per Mtok, official page 2026-12-05.
+        for model, want in (("gpt-6.2-astra", 8 + 40 + 0.4 + 10),
+                            ("gpt-6.2-sol", 2 + 10 + 0.1 + 2.5),
+                            ("gpt-6.1-terra", 1 + 5 + 0.05 + 1.25)):
+            cost = codex_scraper.compute_cost(model, 1_000_000, 1_000_000, 1_000_000, 1_000_000)
+            self.assertAlmostEqual(want, cost, msg=model)
+
+    def test_prefix_ends_at_name_boundary(self):
+        # gpt-5.50 is not a dated gpt-5.5; gpt-6.2-sol-2026-12-01 is a dated gpt-6.2-sol.
+        self.assertEqual(0.0, codex_scraper.compute_cost("gpt-5.50", 1_000_000, 0, 0, 0))
+        self.assertAlmostEqual(2.0, codex_scraper.compute_cost("gpt-6.2-sol-2026-12-01", 1_000_000, 0, 0, 0))
+
+    def test_resolve_rate_boundary_and_future_close(self):
+        card = [
+            {"id": 1, "runtime": "codex", "match_kind": "prefix", "model_key": "gpt-5.5",
+             "variant": "base", "valid_from": "1970-01-01T00:00:00Z", "valid_to": None},
+            {"id": 2, "runtime": "codex", "match_kind": "prefix", "model_key": "gpt-5.4",
+             "variant": "base", "valid_from": "1970-01-01T00:00:00Z", "valid_to": "2999-01-01T00:00:00Z"},
+            {"id": 3, "runtime": "codex", "match_kind": "prefix", "model_key": "gpt-5.3-codex",
+             "variant": "base", "valid_from": "1970-01-01T00:00:00Z", "valid_to": "2000-01-01T00:00:00Z"},
+        ]
+        rid = lambda m: (codex_scraper._resolve_rate(card, m) or {}).get("id")
+        self.assertIsNone(rid("gpt-5.50"))
+        self.assertEqual(1, rid("gpt-5.5-2026-12-01"))
+        self.assertEqual(2, rid("gpt-5.4"))      # closes in the future: still in effect
+        self.assertIsNone(rid("gpt-5.3-codex"))  # already closed
+
+    def test_gpt_62_terra_is_unpublished_and_stays_zero(self):
+        self.assertEqual(0.0, codex_scraper.compute_cost("gpt-6.2-terra", 100, 100, 0, 0))
+
     def test_gpt_6_luna_dated_variant_prefix_match(self):
         cost = codex_scraper.compute_cost("gpt-6-luna-2026-10-01", 1_000_000, 0, 0, 0)
         self.assertAlmostEqual(0.10, cost)
@@ -1126,7 +1178,9 @@ class TestHTTPRates(unittest.TestCase):
         ]
         self.assertEqual(3, codex_scraper._resolve_rate(rates, "gpt-5.5-x")["id"])
         self.assertEqual(2, codex_scraper._resolve_rate(rates, "gpt-5.5-y")["id"])
-        self.assertEqual(1, codex_scraper._resolve_rate(rates, "gpt-5.1")["id"])
+        self.assertEqual(1, codex_scraper._resolve_rate(rates, "gpt-5-2026-12-01")["id"])
+        # gpt-5.1 is a different model, not a dated gpt-5: no segment boundary after "gpt-5"
+        self.assertIsNone(codex_scraper._resolve_rate(rates, "gpt-5.1"))
 
     def test_resolver_skips_closed_variant_class_and_other_runtime(self):
         rates = [
@@ -1238,6 +1292,458 @@ class TestPendingRegistrationRetry(_ScraperTestCase):
             self.assertFalse(self.scraper.cursors[path]["pending_registration"])
         finally:
             failing.close()
+
+
+class TestSingleInstanceAndLogging(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "var", "x.lock")
+
+    def test_second_holder_is_refused_until_first_closes(self):
+        a = codex_scraper._acquire_single_instance(self.path)
+        self.assertIsNotNone(a)
+        self.assertIsNone(codex_scraper._acquire_single_instance(self.path))
+        a.close()
+        b = codex_scraper._acquire_single_instance(self.path)
+        self.assertIsNotNone(b)
+        b.close()
+
+    def test_windows_branch_uses_msvcrt_and_reports_held(self):
+        calls = []
+
+        def locking(fd, mode, n):
+            calls.append((mode, n))
+            raise OSError(13, "locked")
+        fake = types.SimpleNamespace(LK_NBLCK=2, locking=locking)
+        with mock.patch.object(codex_scraper.sys, "platform", "win32"), \
+                mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            self.assertIsNone(codex_scraper._acquire_single_instance(self.path))
+        self.assertEqual([(2, 1)], calls)
+
+    def test_windows_branch_acquires(self):
+        fake = types.SimpleNamespace(LK_NBLCK=2, locking=lambda fd, mode, n: None)
+        with mock.patch.object(codex_scraper.sys, "platform", "win32"), \
+                mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            f = codex_scraper._acquire_single_instance(self.path)
+        self.assertIsNotNone(f)
+        f.close()
+
+    def test_no_lock_primitive_fails_open(self):
+        with mock.patch.object(codex_scraper, "_lock_file", return_value=None):
+            f = codex_scraper._acquire_single_instance(self.path)
+        self.assertIsNotNone(f)
+        f.close()
+
+    def test_unwritable_lock_path_fails_open(self):
+        blocker = os.path.join(self.tmp, "file")
+        open(blocker, "w").close()
+        f = codex_scraper._acquire_single_instance(os.path.join(blocker, "sub", "x.lock"))
+        self.assertIsNotNone(f)
+        f.close()
+
+    def test_file_log_plain_append_when_not_rotating(self):
+        log = os.path.join(self.tmp, "var", "x.log")
+        root = logging.getLogger()
+        before = list(root.handlers)
+        level = root.level
+        try:
+            codex_scraper._attach_file_log(log, rotate=False)
+            added = [h for h in root.handlers if h not in before]
+            self.assertEqual(1, len(added))
+            self.assertIs(logging.FileHandler, type(added[0]))
+            logging.getLogger().info("hello-file-log")
+            added[0].flush()
+            with open(log, encoding="utf-8") as fh:
+                self.assertIn("hello-file-log", fh.read())
+        finally:
+            for h in [h for h in root.handlers if h not in before]:
+                root.removeHandler(h)
+                h.close()
+            root.setLevel(level)
+
+    def test_file_log_rotates_when_rotating(self):
+        log = os.path.join(self.tmp, "var", "x.log")
+        root = logging.getLogger()
+        before = list(root.handlers)
+        level = root.level
+        try:
+            codex_scraper._attach_file_log(log, rotate=True)
+            added = [h for h in root.handlers if h not in before]
+            self.assertEqual(1, len(added))
+            h = added[0]
+            self.assertIsInstance(h, logging.handlers.RotatingFileHandler)
+            self.assertEqual(5 * 1024 * 1024, h.maxBytes)
+            self.assertEqual(2, h.backupCount)
+        finally:
+            for h in [h for h in root.handlers if h not in before]:
+                root.removeHandler(h)
+                h.close()
+            root.setLevel(level)
+
+    def _main_env(self):
+        return {"TEAMSTER_BASEDIR": self.tmp,
+                "TEAMSTER_HOOK_SERVER_URL": "http://127.0.0.1:1/event",
+                "CODEX_HOME": os.path.join(self.tmp, "codex")}
+
+    def test_main_exits_zero_without_polling_when_lock_held(self):
+        held = codex_scraper._acquire_single_instance(
+            os.path.join(self.tmp, "var", "codex-scraper.lock"))
+        self.addCleanup(held.close)
+        polled = []
+        with mock.patch.dict(os.environ, self._main_env()), \
+                mock.patch.object(sys, "argv", ["codex-scraper"]), \
+                mock.patch.object(codex_scraper.Scraper, "poll", lambda self: polled.append(1)), \
+                mock.patch.object(codex_scraper, "_fetch_rates", return_value=None):
+            self.assertEqual(0, codex_scraper.main())
+        self.assertEqual([], polled)
+
+    def test_main_polls_when_lock_free_and_releases_it(self):
+        polled = []
+        with mock.patch.dict(os.environ, self._main_env()), \
+                mock.patch.object(sys, "argv", ["codex-scraper"]), \
+                mock.patch.object(codex_scraper.Scraper, "poll", lambda self: polled.append(1)), \
+                mock.patch.object(codex_scraper, "_fetch_rates", return_value=None):
+            self.assertEqual(0, codex_scraper.main())
+        self.assertEqual([1], polled)
+        again = codex_scraper._acquire_single_instance(
+            os.path.join(self.tmp, "var", "codex-scraper.lock"))
+        self.assertIsNotNone(again)
+        again.close()
+
+    def test_lock_refused_instance_attaches_no_rotating_log_under_pythonw(self):
+        held = codex_scraper._acquire_single_instance(
+            os.path.join(self.tmp, "var", "codex-scraper.lock"))
+        self.addCleanup(held.close)
+        root = logging.getLogger()
+        before = list(root.handlers)
+        with mock.patch.dict(os.environ, self._main_env()), \
+                mock.patch.object(sys, "argv", ["codex-scraper"]), \
+                mock.patch.object(sys, "stderr", None), \
+                mock.patch.object(codex_scraper, "_fetch_rates", return_value=None):
+            self.assertEqual(0, codex_scraper.main())
+        self.assertEqual(before, list(root.handlers))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "var", "codex-scraper.log")))
+
+    def test_pythonw_main_rotates_only_with_lock(self):
+        seen = []
+        env = self._main_env()
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(sys, "argv", ["codex-scraper"]), \
+                mock.patch.object(sys, "stderr", None), \
+                mock.patch.object(codex_scraper.Scraper, "poll", lambda self: None), \
+                mock.patch.object(codex_scraper, "_fetch_rates", return_value=None), \
+                mock.patch.object(codex_scraper, "_attach_file_log",
+                                  lambda path, rotate: seen.append(rotate)):
+            self.assertEqual(0, codex_scraper.main())
+            with mock.patch.dict(os.environ, {"SCRAPER_DRY_RUN": "1"}):
+                self.assertEqual(0, codex_scraper.main())
+        self.assertEqual([True, False], seen)
+
+
+class TestRemoteConfigAndBasedir(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.makedirs(os.path.join(self.tmp, "etc"))
+
+    def _cfg(self, content):
+        with open(os.path.join(self.tmp, "etc", "teamster-remote.json"), "w") as f:
+            f.write(content if isinstance(content, str) else json.dumps(content))
+
+    def _env(self, **kw):
+        patcher = mock.patch.dict(os.environ, dict({"TEAMSTER_BASEDIR": self.tmp}, **kw))
+        return patcher
+
+    def _unset(self, *names):
+        for n in names:
+            os.environ.pop(n, None)
+
+    def test_env_beats_json_beats_default(self):
+        self._cfg({"hub_url": "http://hub-json:9125/event", "host": "json-host"})
+        with self._env():
+            self._unset("TEAMSTER_HOOK_SERVER_URL", "TEAMSTER_HOST")
+            self.assertEqual("http://hub-json:9125", codex_scraper._hub_base_url())
+            self.assertEqual("http://hub-json:9125/telemetry", codex_scraper._telemetry_url())
+        with self._env(TEAMSTER_HOOK_SERVER_URL="http://hub-env:1/event"):
+            self.assertEqual("http://hub-env:1", codex_scraper._hub_base_url())
+
+    def test_host_chain(self):
+        self._cfg({"host": "json-host"})
+        with self._env():
+            self._unset("TEAMSTER_HOST")
+            self.assertEqual("json-host", codex_scraper._remote_str(codex_scraper._remote_config(), "host"))
+        with self._env(TEAMSTER_HOST="env-host"):
+            self.assertEqual("env-host", os.environ["TEAMSTER_HOST"])
+
+    def test_absent_or_bad_json_falls_to_default(self):
+        for content in (None, "{nope", "[1]", json.dumps({"hub_url": 7})):
+            if content is not None:
+                self._cfg(content)
+            with self._env():
+                self._unset("TEAMSTER_HOOK_SERVER_URL")
+                self.assertEqual("http://localhost:9125", codex_scraper._hub_base_url())
+
+    def test_script_tree_step_needs_teamster_py(self):
+        tree = os.path.join(self.tmp, "tree")
+        os.makedirs(os.path.join(tree, "lib", "scripts"))
+        os.makedirs(os.path.join(tree, "lib", "hook"))
+        shutil.copy(os.path.join(_HERE, "codex-scraper.py"), os.path.join(tree, "lib", "scripts", "x.py"))
+        spec = importlib.util.spec_from_file_location(
+            "in_tree", os.path.join(tree, "lib", "scripts", "x.py"))
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("TEAMSTER_BASEDIR", None)
+            self.assertEqual("", probe._script_tree())
+            open(os.path.join(tree, "lib", "hook", "teamster.py"), "w").close()
+            self.assertEqual(os.path.realpath(tree), os.path.realpath(probe._basedir()))
+            os.environ["TEAMSTER_BASEDIR"] = "/explicit"
+            self.assertEqual("/explicit", probe._basedir())
+
+    def test_data_dir_uses_script_tree_when_env_unset(self):
+        tree = os.path.join(self.tmp, "tree")
+        os.makedirs(os.path.join(tree, "lib", "hook"))
+        open(os.path.join(tree, "lib", "hook", "teamster.py"), "w").close()
+        with mock.patch.object(codex_scraper, "_script_tree", return_value=tree), \
+                mock.patch.dict(os.environ):
+            os.environ.pop("TEAMSTER_BASEDIR", None)
+            self.assertEqual(os.path.join(tree, "var"), codex_scraper._data_dir())
+
+
+class TestCompressedRolloutsSkipped(_ScraperTestCase):
+    def make_scraper(self, roots):
+        return codex_scraper.Scraper(
+            telemetry_url=self.server.telemetry_url, session_url=self.server.session_url,
+            host="h", username="u", roots=roots,
+            cursor_path=self.scraper.cursor_path, dry_run=False)
+
+    def _make(self):
+        day = os.path.join(self.tmpdir, "sessions", "2026", "12", "05")
+        os.makedirs(day)
+        z = os.path.join(day, "rollout-2026-11-01T00-00-00-abc.jsonl.zst")
+        tmp = os.path.join(day, "rollout-compress-abc.tmp")
+        live = os.path.join(day, "rollout-live.jsonl")
+        for pth in (z, tmp):
+            with open(pth, "wb") as f:
+                f.write(b"\x28\xb5\x2f\xfd junk")
+        with open(live, "w") as f:
+            f.write(session_meta_line("t-live", "/w", "codex-tui", "0.174.0") + "\n")
+        return z, tmp, live
+
+    def test_zst_and_tmp_are_not_discovered_as_jsonl(self):
+        z, tmp, live = self._make()
+        scraper = self.make_scraper(roots=[os.path.join(self.tmpdir, "sessions")])
+        self.assertEqual([live], scraper.discover_files())
+        self.assertEqual([z], scraper.compressed)
+
+    def test_zst_logged_once_per_file_across_runs(self):
+        z, tmp, live = self._make()
+        roots = [os.path.join(self.tmpdir, "sessions")]
+        first = self.make_scraper(roots=roots)
+        with self.assertLogs(level="WARNING") as cm:
+            first.poll()
+        self.assertEqual(1, sum("skipping compressed rollout" in m for m in cm.output))
+        self.assertEqual({"skipped": "zst"}, first.cursors[z])
+        second = self.make_scraper(roots=roots)
+        second.load_cursors()
+        with self.assertNoLogs(level="WARNING"):
+            second.poll()
+        self.assertEqual({"skipped": "zst"}, second.cursors[z])
+
+    def test_tmp_gets_no_cursor_entry(self):
+        z, tmp, live = self._make()
+        scraper = self.make_scraper(roots=[os.path.join(self.tmpdir, "sessions")])
+        scraper.poll()
+        self.assertNotIn(tmp, scraper.cursors)
+
+    def test_zst_never_posts_telemetry(self):
+        z, tmp, live = self._make()
+        scraper = self.make_scraper(roots=[os.path.join(self.tmpdir, "sessions")])
+        scraper.poll()
+        self.assertEqual([], self.server.telemetry_rows)
+
+
+def guardian_meta_line(id_, session_id, parent_thread_id):
+    return json.dumps({
+        "timestamp": "2026-12-05T08:06:02.726Z",
+        "type": "session_meta",
+        "payload": {"id": id_, "session_id": session_id, "parent_thread_id": parent_thread_id,
+                    "cwd": "/w", "originator": "codex-tui", "cli_version": "0.174.0",
+                    "thread_source": "guardian_review",
+                    "source": {"subagent": {"other": "guardian"}}},
+    })
+
+
+class TestNamelessSubagentNameCollisionFree(unittest.TestCase):
+    def test_last_eight_chars_of_id(self):
+        f = codex_scraper._subagent_name
+        self.assertEqual("@4e5f6a7b", f(None, None, "01a2455c-4d37-7e8f-9a1b-2c3d4e5f6a7b"))
+        self.assertEqual("@abc", f("", "", "abc"))
+        self.assertEqual("@Avi-cenna", f(" Avi  cenna ", None, "x"))
+
+    def test_threads_sharing_a_timestamp_prefix_get_distinct_names(self):
+        f = codex_scraper._subagent_name
+        a = f(None, None, "01a2455c-4d37-7e8f-9a1b-2c3d4e5f6a7b")
+        b = f(None, None, "01a2455c-9d11-7e8f-9a1b-ffffeeee0001")
+        self.assertNotEqual(a, b)
+
+
+class TestGuardianFolding(_ScraperTestCase):
+    ROOT = "01a24536-c272-76e2-9989-e213e93950b0"
+    SUB = "01a2453f-6544-7f50-87e3-d62e084e4ea8"
+    G1 = "01a2453d-1c57-7e01-b9d8-9616f9d4a7e6"
+    G2 = "01a2453f-65cf-7363-83a6-1809b062eb4c"
+
+    def setUp(self):
+        super().setUp()
+        self.sessions = os.path.join(self.tmpdir, "sessions")
+        self.day = os.path.join(self.sessions, "2026", "12", "05")
+        os.makedirs(self.day)
+
+    def scraper_(self, cursor_path=None):
+        return codex_scraper.Scraper(
+            telemetry_url=self.server.telemetry_url, session_url=self.server.session_url,
+            host="h", username="u", roots=[self.sessions],
+            cursor_path=cursor_path or self.scraper.cursor_path, dry_run=False)
+
+    def write(self, name, *lines, mode="w"):
+        path = os.path.join(self.day, name)
+        with open(path, mode) as f:
+            for line in lines:
+                f.write(line + "\n")
+        return path
+
+    def parent_files(self, model="gpt-6.2-astra"):
+        self.write("rollout-2026-12-05T00-00-00-%s.jsonl" % self.ROOT,
+                   session_meta_line(self.ROOT, "/w", "codex-tui", "0.174.0"),
+                   turn_context_line(model), token_count_line(1000, 100, 400, 10))
+        self.write("rollout-2026-12-05T00-01-00-%s.jsonl" % self.SUB,
+                   subagent_session_meta_line(self.SUB, self.ROOT, self.ROOT, "/w", "codex-tui",
+                                              "0.174.0", "worker", "Poincare"),
+                   turn_context_line("gpt-6.2-sol"), token_count_line(500, 50, 100, 5))
+
+    def guardian_file(self, gid, parent, name_ts="00-06-02"):
+        return self.write("rollout-2026-12-05T%s-%s.jsonl" % (name_ts, gid),
+                          guardian_meta_line(gid, self.ROOT, parent),
+                          turn_context_line("codex-auto-review"),
+                          token_usage_record_line(23213, 125, 6016, 63))
+
+    def rows_for(self, gid):
+        return [r for r in self.server.telemetry_rows if r["message_id"].startswith("codex:%s:" % gid)]
+
+    def test_rows_book_under_parent_name_and_model_with_cost(self):
+        self.parent_files()
+        self.guardian_file(self.G1, self.ROOT)
+        self.guardian_file(self.G2, self.SUB, "00-08-32")
+        self.scraper_().poll()
+        g1, g2 = self.rows_for(self.G1), self.rows_for(self.G2)
+        self.assertEqual(1, len(g1))
+        self.assertEqual(1, len(g2))
+        self.assertEqual(("", "gpt-6.2-astra", self.ROOT), (g1[0]["agent_name"], g1[0]["model"], g1[0]["session_id"]))
+        self.assertEqual(("@Poincare", "gpt-6.2-sol", self.ROOT), (g2[0]["agent_name"], g2[0]["model"], g2[0]["session_id"]))
+        self.assertGreater(g1[0]["cost_usd"], 0)
+        self.assertGreater(g2[0]["cost_usd"], 0)
+        self.assertEqual("codex:%s:000000" % self.G1, g1[0]["message_id"])
+
+    def test_guardian_registers_no_session(self):
+        self.parent_files()
+        self.guardian_file(self.G1, self.ROOT)
+        self.scraper_().poll()
+        sids = [c.get("agent_id") or c.get("session_id") for c in self.server.session_calls]
+        self.assertNotIn(self.G1, [c.get("agent_id") for c in self.server.session_calls])
+        self.assertTrue(all(c.get("agent_name") != "@" + self.G1[-8:] for c in self.server.session_calls), sids)
+
+    def test_guardian_scanned_before_parent_waits_then_books_once(self):
+        # the guardian file sorts BEFORE the parent files: scanned first
+        self.guardian_file(self.G1, self.ROOT, name_ts="00-00-00")
+        sc = self.scraper_()
+        with self.assertLogs(level="WARNING") as cm:
+            sc.poll()
+            sc.poll()
+        self.assertEqual([], self.rows_for(self.G1))
+        self.assertEqual(1, sum("waits for its parent" in m for m in cm.output))
+        gpath = [p for p in sc.cursors if self.G1 in p][0]
+        self.assertEqual(0, sc.cursors[gpath]["seq"])
+        self.parent_files()
+        sc.poll()
+        rows = self.rows_for(self.G1)
+        self.assertEqual(1, len(rows))
+        self.assertEqual(("", "gpt-6.2-astra"), (rows[0]["agent_name"], rows[0]["model"]))
+        sc.poll()
+        self.assertEqual(1, len(self.rows_for(self.G1)))
+
+    def test_guardian_sorted_before_parent_books_in_the_same_poll(self):
+        self.guardian_file(self.G1, self.ROOT, name_ts="00-00-00")
+        self.parent_files()
+        self.scraper_().poll()
+        self.assertEqual(1, len(self.rows_for(self.G1)))
+
+    def test_parent_without_model_waits(self):
+        self.write("rollout-2026-12-05T00-00-00-%s.jsonl" % self.ROOT,
+                   session_meta_line(self.ROOT, "/w", "codex-tui", "0.174.0"))
+        self.guardian_file(self.G1, self.ROOT)
+        sc = self.scraper_()
+        with self.assertLogs(level="WARNING"):
+            sc.poll()
+        self.assertEqual([], self.rows_for(self.G1))
+
+    def test_wait_survives_a_restart_and_resumes(self):
+        self.guardian_file(self.G1, self.ROOT, name_ts="00-00-00")
+        with self.assertLogs(level="WARNING"):
+            self.scraper_().poll()
+        self.parent_files()
+        again = self.scraper_()
+        again.load_cursors()
+        again.poll()
+        self.assertEqual(1, len(self.rows_for(self.G1)))
+
+    def test_legacy_cursor_for_a_guardian_file_is_migrated_once(self):
+        self.parent_files()
+        gpath = self.guardian_file(self.G1, self.ROOT)
+        sc = self.scraper_()
+        sc.poll()
+        self.assertEqual(1, len(self.rows_for(self.G1)))
+        # A cursor saved by the previous version: offset past session_meta, no
+        # guardian flag, thread-id agent name, empty model.
+        cur = sc.cursors[gpath]
+        for k in ("guardian", "parent_thread_id", "identity_v2"):
+            cur.pop(k, None)
+        cur.update({"agent_name": "@" + self.G1[:8], "model": ""})
+        self.write(os.path.basename(gpath), token_usage_record_line(1000, 10, 100, 1), mode="a")
+        sc.poll()
+        rows = sorted(self.rows_for(self.G1), key=lambda r: r["message_id"])
+        self.assertEqual(2, len(rows))
+        self.assertEqual(("", "gpt-6.2-astra"), (rows[1]["agent_name"], rows[1]["model"]))
+        self.assertTrue(cur["guardian"] and cur["identity_v2"])
+
+
+class TestMigrationReviewFixes(TestGuardianFolding):
+    NID = "01a2453f-0000-7000-8000-00000000abcd"
+
+    def test_nameless_subagent_migration_reregisters(self):
+        self.parent_files()
+        p = self.write("rollout-n-%s.jsonl" % self.NID,
+                       subagent_session_meta_line(self.NID, self.ROOT, self.ROOT, "/w", "codex-tui",
+                                                  "0.174.0", "", ""),
+                       turn_context_line("gpt-6.2-sol"), token_count_line(10, 1, 0, 0))
+        sc = self.scraper_()
+        sc.poll()
+        cur = sc.cursors[p]
+        cur.pop("identity_v2")
+        cur["agent_name"] = "@" + self.NID[:8]
+        n = len(self.server.session_calls)
+        sc.poll()
+        self.assertEqual("@" + self.NID[-8:], cur["agent_name"])
+        self.assertGreater(len(self.server.session_calls), n)
+        self.assertEqual("@" + self.NID[-8:], self.server.session_calls[-1]["agent_name"])
+
+    def test_parent_lookup_prefers_further_read_cursor(self):
+        sc = self.scraper_()
+        sc.cursors["a"] = {"thread_id": self.ROOT, "model": "old", "offset": 5}
+        sc.cursors["b"] = {"thread_id": self.ROOT, "model": "new", "offset": 50}
+        self.assertEqual("new", sc._guardian_booking(
+            {"thread_id": self.G1, "parent_thread_id": self.ROOT, "guardian": True})[1])
 
 
 if __name__ == "__main__":

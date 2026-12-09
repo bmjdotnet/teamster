@@ -214,3 +214,27 @@ func TestTranslate_FiveModeFlags(t *testing.T) {
 		t.Errorf("expected exactly 5 mode flags, got %d: %v", count, got)
 	}
 }
+
+func TestTranslate_MailboxChannel(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{{"on", "--mailbox-channel=on"}, {"off", "--mailbox-channel=off"}, {"", ""}} {
+		got, err := Translate(SourceConfig{}, TargetSpec{MailboxChannel: tc.in})
+		if err != nil {
+			t.Fatalf("%q: %v", tc.in, err)
+		}
+		found := ""
+		for _, f := range got {
+			if strings.HasPrefix(f, "--mailbox-channel") {
+				found = f
+			}
+		}
+		if found != tc.want {
+			t.Errorf("MailboxChannel=%q: flag = %q, want %q (argv %v)", tc.in, found, tc.want, got)
+		}
+	}
+	if _, err := Translate(SourceConfig{}, TargetSpec{MailboxChannel: "yes"}); err == nil {
+		t.Error("an invalid channel value must be refused")
+	}
+}

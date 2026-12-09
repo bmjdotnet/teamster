@@ -297,6 +297,9 @@ func scanDependencies(rows *sql.Rows) ([]*wms.Dependency, error) {
 // --- Outcome Writer ---
 
 func (s *Store) CreateOutcome(ctx context.Context, o *wms.Outcome) error {
+	if strings.TrimSpace(o.ID) == "" {
+		return store.Precondition("CreateOutcome", "outcome", o.ID)
+	}
 	now := nowUTC()
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO outcomes (id, title, description, status, prior_status,
@@ -375,6 +378,9 @@ func (s *Store) UpdateOutcomeTitle(ctx context.Context, id, title string) error 
 // --- WorkUnit Writer ---
 
 func (s *Store) CreateWorkUnit(ctx context.Context, wu *wms.WorkUnit) error {
+	if strings.TrimSpace(wu.ID) == "" {
+		return store.Precondition("CreateWorkUnit", "workunit", wu.ID)
+	}
 	now := nowUTC()
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO workunits (id, outcome_id, title, description, status, prior_status,
@@ -511,8 +517,8 @@ func (s *Store) ClaimWorkUnit(ctx context.Context, id, agentID string) (string, 
 		    updated_at = ?,
 		    agent_id   = ?
 		WHERE id = ?
-		  AND (status = 'pending' OR (status = 'active' AND (agent_id = '' OR agent_id = ?)))`,
-		now, now, agentID, id, agentID)
+		  AND (status = 'pending' OR (status = 'active' AND (agent_id = '' OR lower(ltrim(agent_id, '@')) = lower(?))))`,
+		now, now, agentID, id, strings.TrimPrefix(agentID, "@"))
 	if err != nil {
 		return "", err
 	}

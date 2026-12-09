@@ -691,3 +691,87 @@ func TestCreateWorkUnit_UnknownOutcomeCleanError(t *testing.T) {
 		t.Error("rejected work unit was created anyway")
 	}
 }
+
+// --- Inline resolution on wms_updateOutcomeStatus ---
+
+func hasResolutionTag(t *testing.T, store wms.Store, oid, value string) bool {
+	t.Helper()
+	tags, err := store.GetEntityTags(context.Background(), wms.EntityOutcome, oid)
+	if err != nil {
+		t.Fatalf("GetEntityTags: %v", err)
+	}
+	for _, tg := range tags {
+		if tg.TagKey == "resolution" && tg.TagValue == value {
+			return true
+		}
+	}
+	return false
+}
+
+func TestUpdateOutcomeStatus_InlineResolutionSuppressesWarning(t *testing.T) {
+	store, oid := newStewardStore(t)
+	if _, ce := call(t, store, ToolUpdateOutcomeStatus, map[string]interface{}{"id": oid, "status": wms.StatusActive}); ce != nil {
+		t.Fatalf("outcome pending->active: %v", ce)
+	}
+	r, ce := call(t, store, ToolUpdateOutcomeStatus, map[string]interface{}{
+		"id": oid, "status": wms.StatusDone, "resolution": "achieved",
+	})
+	if ce != nil {
+		t.Fatalf("outcome active->done with resolution: %v", ce)
+	}
+	if got := resultText(t, r); strings.Contains(got, "without a resolution tag") {
+		t.Errorf("missing-resolution warning fired despite inline resolution: %q", got)
+	}
+	if !hasResolutionTag(t, store, oid, "achieved") {
+		t.Error("resolution:achieved tag row not written")
+	}
+}
+
+func TestUpdateOutcomeStatus_NoResolutionKeepsWarning(t *testing.T) {
+	store, oid := newStewardStore(t)
+	if _, ce := call(t, store, ToolUpdateOutcomeStatus, map[string]interface{}{"id": oid, "status": wms.StatusActive}); ce != nil {
+		t.Fatalf("outcome pending->active: %v", ce)
+	}
+	r, ce := call(t, store, ToolUpdateOutcomeStatus, map[string]interface{}{"id": oid, "status": wms.StatusDone})
+	if ce != nil {
+		t.Fatalf("outcome active->done: %v", ce)
+	}
+	if got := resultText(t, r); !strings.Contains(got, "without a resolution tag") {
+		t.Errorf("missing-resolution warning did not fire: %q", got)
+	}
+}
+
+func TestUpdateOutcomeStatus_InvalidResolutionRejected(t *testing.T) {
+	store, oid := newStewardStore(t)
+	if _, ce := call(t, store, ToolUpdateOutcomeStatus, map[string]interface{}{"id": oid, "status": wms.StatusActive}); ce != nil {
+		t.Fatalf("outcome pending->active: %v", ce)
+	}
+	_, ce := call(t, store, ToolUpdateOutcomeStatus, map[string]interface{}{
+		"id": oid, "status": wms.StatusDone, "resolution": "sorta-done",
+	})
+	if ce == nil || ce.Code != -32602 || !strings.Contains(ce.Message, "achieved") {
+		t.Fatalf("got %v, want -32602 listing valid values", ce)
+	}
+	o, err := store.GetOutcome(context.Background(), oid)
+	if err != nil {
+		t.Fatalf("GetOutcome: %v", err)
+	}
+	if o.Status != wms.StatusActive {
+		t.Errorf("outcome status = %q, want %q (rejected call must not transition)", o.Status, wms.StatusActive)
+	}
+	if hasResolutionTag(t, store, oid, "sorta-done") {
+		t.Error("invalid resolution value was bound")
+	}
+}
+
+func TestUpdateOutcomeStatus_ResolutionRequiresDone(t *testing.T) {
+	_, ce, reached := callNoStore(t, ToolUpdateOutcomeStatus, map[string]interface{}{
+		"id": "o-x", "status": wms.StatusAbandoned, "resolution": "achieved",
+	})
+	if reached {
+		t.Fatal("resolution with non-done status reached the store")
+	}
+	if ce == nil || ce.Code != -32602 {
+		t.Fatalf("got %v, want -32602", ce)
+	}
+}

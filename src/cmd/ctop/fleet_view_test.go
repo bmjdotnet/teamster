@@ -59,10 +59,19 @@ func TestFleetModelAbbrev(t *testing.T) {
 		"claude-opus-4-6":     "opus-4-6",
 		"claude-opus-4-6[1m]": "opus-4-6",
 		"claude-sonnet-5":     "sonnet-5",
-		"claude-haiku-4-5":    "haiku-4-5", // fits in full at fleetModelW (9) — was cutting to "haiku-4-" at the old width 8
+		"claude-haiku-4-5":    "haiku-4-5", // fits in full at fleetModelW (16) — was cutting to "haiku-4-" at the old width 8
 		"claude-fable-5":      "fable-5",
 		"":                    "--",
-		"gpt-5.1-codex":       "gpt-5.1-c", // no "claude-" prefix to strip; hard-truncated at 9, no version field split
+		"gpt-6.2-astra":       "astra-6.2",
+		"gpt-6.1-terra":       "terra-6.1",
+		"gpt-6.2-sol":         "sol-6.2",
+		"gpt-5.1-codex":       "codex-5.1",
+		"gpt-6.2-astra[1m]":   "astra-6.2",
+		"gpt-5.1":             "gpt-5.1",          // no name field: passes through
+		"codex-auto-review":   "codex-auto-revie", // sentinel: passes through, hard-truncated
+		"gpt-5.1-codex-max":   "codex-max-5.1",    // fits whole at fleetModelW (16)
+		"gpt-5.1-codex-mini":  "codex-mini-5.1",
+		"gpt-5-mini":          "mini-5",
 	}
 	for in, want := range cases {
 		if got := fleetModelAbbrev(in); got != want {
@@ -78,11 +87,14 @@ func TestFleetModelAbbrev(t *testing.T) {
 // bare trailing "-" or split a multi-digit number in half backs off to
 // the last "-" boundary instead of showing a half-finished version field.
 func TestFleetModelAbbrevNeverSplitsVersionNumber(t *testing.T) {
-	if got := fleetModelAbbrev("xxx-123-456"); got != "xxx-123" {
-		t.Errorf("fleetModelAbbrev(%q) = %q, want %q (digit-split backoff)", "xxx-123-456", got, "xxx-123")
+	if got := fleetModelAbbrev("xxxxxxxxxxxxxxx-123-456"); got != "xxxxxxxxxxxxxxx" {
+		t.Errorf("fleetModelAbbrev(%q) = %q, want %q (digit-split backoff)", "xxxxxxxxxxxxxxx-123-456", got, "xxxxxxxxxxxxxxx")
 	}
-	if got := fleetModelAbbrev("xxxxx-12-34"); got != "xxxxx-12" {
-		t.Errorf("fleetModelAbbrev(%q) = %q, want %q (trailing-dash backoff)", "xxxxx-12-34", got, "xxxxx-12")
+	if got := fleetModelAbbrev("gpt-6.12-longname"); got != "longname-6.12" {
+		t.Errorf("fleetModelAbbrev(gpt-6.12-longname) = %q", got)
+	}
+	if got := fleetModelAbbrev("xxxxxxxxx-12-34-5"); got != "xxxxxxxxx-12-34" {
+		t.Errorf("fleetModelAbbrev(%q) = %q, want %q (trailing-dash backoff)", "xxxxxxxxx-12-34-5", got, "xxxxxxxxx-12-34")
 	}
 }
 
@@ -213,7 +225,7 @@ func TestFleetViewColumnOrderAndEconomicsAlignment(t *testing.T) {
 // activityW == width — for every column to land at a real, predictable
 // screen position rather than an anchored-from-the-right approximation.
 func TestFleetLayoutForBudgetIsExact(t *testing.T) {
-	for _, w := range []int{220, 160, 100, 90, 85, 81, 80, 79, 70, 60} {
+	for _, w := range []int{220, 160, 100, 90, 85, 81, 80, 79, 70, 65} {
 		cs := fleetColumnsForWidth(w)
 		_, layout := fleetLayoutFor(w, 8, cs)
 		if got := layout.totalFixed + layout.activityW; got != w {
@@ -224,18 +236,18 @@ func TestFleetLayoutForBudgetIsExact(t *testing.T) {
 
 // TestFleetLayoutForSqueezesBarBeforeActivityGoesTooNarrow covers the
 // squeeze priority: fleetColumnsForWidth alone would keep the CTX bar at
-// width 80 (its own w>=80 threshold), but that leaves only 15 cells for
+// width 85 (its own w>=80 threshold), but that leaves only 10 cells for
 // ACTIVITY — below fleetMinActivityW — so fleetLayoutFor must drop the bar
 // itself to free up room, rather than rendering an almost-unreadable
 // activity column just because the bar's own threshold was technically met.
 func TestFleetLayoutForSqueezesBarBeforeActivityGoesTooNarrow(t *testing.T) {
-	cs := fleetColumnsForWidth(80)
+	cs := fleetColumnsForWidth(85)
 	if !cs.bar {
-		t.Fatal("fleetColumnsForWidth(80).bar = false, want true (precondition: bar's own threshold is met here)")
+		t.Fatal("fleetColumnsForWidth(85).bar = false, want true (precondition: bar's own threshold is met here)")
 	}
-	got, layout := fleetLayoutFor(80, 8, cs)
+	got, layout := fleetLayoutFor(85, 8, cs)
 	if got.bar {
-		t.Error("fleetLayoutFor(80) kept the bar, want it dropped (activityW would be below fleetMinActivityW otherwise)")
+		t.Error("fleetLayoutFor(85) kept the bar, want it dropped (activityW would be below fleetMinActivityW otherwise)")
 	}
 	if layout.activityW < fleetMinActivityW {
 		t.Errorf("activityW = %d, want >= %d after the bar-drop squeeze", layout.activityW, fleetMinActivityW)
@@ -284,89 +296,51 @@ func runeIndex(s, sub string) int {
 	return len([]rune(s[:byteIdx]))
 }
 
-// TestFleetHealthDotIsAlwaysFilled covers fleetHealthDot's glyph shape: it
-// always renders "◉" — coloring (critical/warning/ok) is delegated to
-// format.go's already-tested healthDotStyle (TestHealthDotStyleKeyedOnlyOnPressureLevel),
-// so this only needs to confirm the shape, not re-verify the color mapping.
-func TestFleetHealthDotIsAlwaysFilled(t *testing.T) {
-	for _, level := range []string{"critical", "warning", "ok", ""} {
-		got := display.StripANSI(fleetHealthDot(level))
-		if got != "◉" {
-			t.Errorf("fleetHealthDot(%q) = %q, want the filled glyph ◉", level, got)
+// fleetDotStripper removes the activity dot (and its trailing space) so
+// assertions can pin the tree connector abutting the @name.
+var fleetDotStripper = strings.NewReplacer("◉ ", "", "○ ", "")
+
+func TestFleetRenderAgentRowActivityDotBeforeName(t *testing.T) {
+	m := model{width: 160, colorize: true}
+	v := fleetView{m: &m}
+	cs := fleetColumnsForWidth(160)
+	cs, layout := fleetLayoutFor(160, 8, cs)
+	row := Agent{SessionID: "s1", AgentName: "a", Liveness: "live", Runtime: "claude_code", PressureLevel: "ok", Model: "gpt-6.2-astra"}
+	out := display.StripANSI(v.renderAgentRow(fleetRow{agent: row, prefix: "├─"}, false, cs, layout, 160))
+	r := []rune(out)
+	if string(r[1]) != "a" {
+		t.Errorf("column 1 = %q, want the model's first rune (no runtime glyph column): %q", string(r[1]), out)
+	}
+	if !strings.Contains(out, "├─◉ @a") && !strings.Contains(out, "├─○ @a") {
+		t.Errorf("activity dot not between connector and @name: %q", out)
+	}
+	if strings.Index(out, "astra-6.2") > strings.Index(out, "@a") {
+		t.Errorf("model should precede the agent cell: %q", out)
+	}
+}
+
+// TestFleetRenderAgentRowHasNoRuntimeColumn: the runtime glyph column is
+// gone from agent rows (it lives on the session header row only), so the
+// model leads right after the cursor marker for every runtime.
+func TestFleetRenderAgentRowHasNoRuntimeColumn(t *testing.T) {
+	m := model{width: 160, colorize: true}
+	v := fleetView{m: &m}
+	cs := fleetColumnsForWidth(160)
+	cs, layout := fleetLayoutFor(160, 8, cs)
+	for _, runtime := range []string{"claude_code", "codex", "", "gemini"} {
+		row := Agent{SessionID: "s1", AgentName: "a", Liveness: "live", Runtime: runtime, PressureLevel: "ok", Model: "gpt-6.2-astra"}
+		out := display.StripANSI(v.renderAgentRow(fleetRow{agent: row}, false, cs, layout, 160))
+		if !strings.HasPrefix(out, " astra-6.2") {
+			t.Errorf("runtime %q: row should start with the model: %q", runtime, out)
 		}
-	}
-}
-
-// fleetHealthDotGlyph extracts JUST the health-dot character from a
-// rendered (and StripANSI'd) Fleet-view row — column 4 (0-indexed: marker,
-// activity glyph, activity glyph's own baked-in trailing space, health
-// dot) — since the preceding ACTIVITY dot can independently render "◉" or
-// "○" too (its own liveness/state-keyed logic), a whole-line
-// strings.Contains check can't isolate the health dot specifically.
-func fleetHealthDotGlyph(strippedRow string) string {
-	// marker(1) + activityDot(fleetActivityDotW) + sep(1) + MODEL(fleetModelW) +
-	// sep(1) — see fleetAssemble's column order (MODEL precedes the
-	// health dot, operator-requested reorder).
-	idx := 1 + fleetActivityDotW + 1 + fleetModelW + 1
-	r := []rune(strippedRow)
-	if len(r) <= idx {
-		return ""
-	}
-	return string(r[idx])
-}
-
-// TestFleetRenderAgentRowHealthDotHollowOnlyWithNoGaugeData is the
-// regression for the operator-reported liveness data bug: the Fleet
-// view's health dot must key on pressure_level/collector_status, not
-// liveness — an agent with a genuine gauge row (pressure_level or
-// collector_status set) always gets the filled "◉", even with
-// liveness=="live" would (irrelevantly) trigger the ACTIVITY dot's own
-// "◉", which is exactly why this test isolates the health-dot character
-// specifically (see fleetHealthDotGlyph) rather than searching the whole
-// line. Only a row with BOTH pressure_level and collector_status empty (no
-// gauge row ever collected) gets the dim hollow "○" health dot.
-func TestFleetRenderAgentRowHealthDotHollowOnlyWithNoGaugeData(t *testing.T) {
-	m := model{width: 160, colorize: true}
-	v := fleetView{m: &m}
-	cs := fleetColumnsForWidth(160)
-	cs, layout := fleetLayoutFor(160, 8, cs)
-
-	noData := Agent{SessionID: "s1", AgentName: "a", Liveness: "live"}
-	out := display.StripANSI(v.renderAgentRow(fleetRow{agent: noData}, false, cs, layout, 160))
-	if got := fleetHealthDotGlyph(out); got != "○" {
-		t.Errorf("health dot for no-gauge-data row = %q, want hollow ○: row=%q", got, out)
-	}
-
-	// liveness=="closed" (the buggy signal per the operator's report) but
-	// pressure_level IS set — must still render filled, not hollow.
-	buggyLivenessButHasData := Agent{SessionID: "s1", AgentName: "b", Liveness: "closed", PressureLevel: "ok"}
-	out2 := display.StripANSI(v.renderAgentRow(fleetRow{agent: buggyLivenessButHasData}, false, cs, layout, 160))
-	if got := fleetHealthDotGlyph(out2); got != "◉" {
-		t.Errorf("health dot for closed-liveness-but-has-data row = %q, want filled ◉ (pressure_level, not liveness, decides): row=%q", got, out2)
-	}
-
-	// collector_status alone (no explicit pressure_level) also counts as
-	// "has data".
-	collectorOnlyData := Agent{SessionID: "s1", AgentName: "c", Liveness: "live", CollectorStatus: "fresh"}
-	out3 := display.StripANSI(v.renderAgentRow(fleetRow{agent: collectorOnlyData}, false, cs, layout, 160))
-	if got := fleetHealthDotGlyph(out3); got != "◉" {
-		t.Errorf("health dot for collector_status-only row = %q, want filled ◉: row=%q", got, out3)
-	}
-}
-
-// TestFleetRenderAgentRowHasNoRuntimeDot is the regression for dropping the
-// third (runtime) dot from the Fleet view — only two dots now: activity
-// state + health. codex's distinct "◆" runtime glyph (still used elsewhere,
-// e.g. the AGENT view's ST column) must never appear in a Fleet-view row.
-func TestFleetRenderAgentRowHasNoRuntimeDot(t *testing.T) {
-	m := model{width: 160, colorize: true}
-	v := fleetView{m: &m}
-	cs := fleetColumnsForWidth(160)
-	cs, layout := fleetLayoutFor(160, 8, cs)
-	row := Agent{SessionID: "s1", AgentName: "a", Liveness: "live", Runtime: "codex", PressureLevel: "ok"}
-	out := display.StripANSI(v.renderAgentRow(fleetRow{agent: row}, false, cs, layout, 160))
-	if strings.Contains(out, "◆") {
-		t.Errorf("renderAgentRow(codex) = %q, want no runtime dot (◆) — Fleet view drops the third dot entirely", out)
+		for _, g := range []string{claudeGlyph, codexGlyph, unknownGlyph} {
+			if strings.Contains(out, g) {
+				t.Errorf("runtime %q: row still carries runtime glyph %q: %q", runtime, g, out)
+			}
+		}
+		if lipgloss.Width(out) > 160 {
+			t.Errorf("runtime %q: row width %d > 160", runtime, lipgloss.Width(out))
+		}
 	}
 }
 
@@ -706,7 +680,7 @@ func TestFleetViewRendersTree(t *testing.T) {
 	out := display.StripANSI(v.View(140, 18))
 
 	for _, want := range []string{"├─@Explore", "└─@doc-scan", "@collector", "4 agents"} {
-		if !strings.Contains(out, want) {
+		if !strings.Contains(fleetDotStripper.Replace(out), want) {
 			t.Errorf("tree view output missing %q\n%s", want, out)
 		}
 	}
@@ -738,7 +712,7 @@ func forestNames(rows []fleetRow) []string {
 func medicGroup() agentGroup {
 	lead := treeAgent("", "L", "", "lead")
 	lead.TeamName = "medic"
-	lead.CurrentFocus = "ship fleet view multi-team hierarchy"
+	lead.SessionGoal = "ship fleet view multi-team hierarchy"
 	return agentGroup{sessionID: "sess-medic", rows: []Agent{
 		lead,
 		treeAgent("collector", "C", "L", "teammate"),
@@ -761,11 +735,11 @@ func TestFleetForestRowsNestsTeammatesUnderLead(t *testing.T) {
 	want := []string{
 		"H:#medic",
 		"└@lead",
-		" ├@collector",
-		" │ ├─@Explore",
-		" │ │ └─@grep-bot",
-		" │ └─@doc-scan",
-		" └@ux-design",
+		"  ├@collector",
+		"  │ ├─@Explore",
+		"  │ │ └─@grep-bot",
+		"  │ └─@doc-scan",
+		"  └@ux-design",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("rows = %v, want %v", got, want)
@@ -793,7 +767,7 @@ func TestFleetTeamMemberRowsGuidesOrphanedSubtree(t *testing.T) {
 		treeAgent("orphan", "O", "GONE", "subagent"),
 	}
 	got := forestNames(fleetTeamMemberRows(rows))
-	want := []string{"├@lead", " │ └@collector", " │   └─@Explore", "└↳@orphan"}
+	want := []string{"├@lead", "│ └@collector", "│   └─@Explore", "└↳@orphan"}
 	if len(got) != len(want) {
 		t.Fatalf("rows = %v, want %v", got, want)
 	}
@@ -816,7 +790,7 @@ func TestFleetTeamMemberRowsGuidesStrayTeammateSubtree(t *testing.T) {
 		treeAgent("stray", "S", "MISSING", "teammate"),
 	}
 	got := forestNames(fleetTeamMemberRows(rows))
-	want := []string{"├@lead", " │ └@collector", "└@stray"}
+	want := []string{"├@lead", "│ └@collector", "└@stray"}
 	if len(got) != len(want) {
 		t.Fatalf("rows = %v, want %v", got, want)
 	}
@@ -1001,8 +975,8 @@ func TestFleetTeamHeaderTotalsBoldAndAligned(t *testing.T) {
 	if !strings.Contains(sLead, "$12") {
 		t.Fatalf("lead row = %q, want its own SessionCostUSD $12 unchanged", sLead)
 	}
-	if !strings.Contains(sHeader, "#medic") || !strings.Contains(sHeader, "[ship fleet view multi-team hierarchy]") {
-		t.Errorf("header = %q, want #medic label + [objective]", sHeader)
+	if !strings.Contains(sHeader, "#medic") || !strings.Contains(sHeader, "ship fleet view multi-team hierarchy") {
+		t.Errorf("header = %q, want #medic label + goal text", sHeader)
 	}
 	ci, cj := runeIndex(sHeader, "$31"), runeIndex(sLead, "$12")
 	if ci == -1 || cj == -1 || ci != cj {
@@ -1016,28 +990,6 @@ func TestFleetTeamHeaderTotalsBoldAndAligned(t *testing.T) {
 	}
 }
 
-// TestFleetTeamHealthDotShape: filled when the team is live with gauge
-// data, dim hollow when nothing live or no data. Color mapping is
-// healthDotStyle's (already covered); under go test lipgloss strips
-// styling, so only the glyph shape is assertable here.
-func TestFleetTeamHealthDotShape(t *testing.T) {
-	liveWithData := []Agent{
-		{AgentName: "a", Liveness: "live", PressureLevel: "warning"},
-		{AgentName: "b", Liveness: "idle", PressureLevel: "critical"},
-	}
-	if got := display.StripANSI(fleetTeamHealthDot(liveWithData)); got != "◉" {
-		t.Errorf("live team dot = %q, want ◉", got)
-	}
-	noneLive := []Agent{{AgentName: "a", Liveness: "closed", PressureLevel: "ok"}}
-	if got := display.StripANSI(fleetTeamHealthDot(noneLive)); got != "○" {
-		t.Errorf("dead team dot = %q, want ○", got)
-	}
-	liveNoData := []Agent{{AgentName: "a", Liveness: "live"}}
-	if got := display.StripANSI(fleetTeamHealthDot(liveNoData)); got != "○" {
-		t.Errorf("no-gauge team dot = %q, want ○", got)
-	}
-}
-
 // TestFleetLeadRendersAtLead: operator decision 5 — the lead is a member
 // row named "@lead", and (2026-07-14) the tree's sole root, so its own
 // connector is always "└" rather than a peer "├".
@@ -1045,7 +997,7 @@ func TestFleetLeadRendersAtLead(t *testing.T) {
 	m := model{width: 140, height: 20, colorize: true}
 	m.agents.setRows(medicGroup().rows)
 	v := fleetView{m: &m}
-	out := display.StripANSI(v.View(140, 18))
+	out := fleetDotStripper.Replace(display.StripANSI(v.View(140, 18)))
 	if !strings.Contains(out, "└@lead") {
 		t.Errorf("view output missing └@lead:\n%s", out)
 	}
@@ -1070,9 +1022,9 @@ func TestFleetForestRowsGrandchildSpawnNestsUnderTeammate(t *testing.T) {
 	want := []string{
 		"H:#aka-crew",
 		"└@lead",
-		" ├@wms-engine",
-		" │ └─@wms-child",
-		" └@docs",
+		"  ├@wms-engine",
+		"  │ └─@wms-child",
+		"  └@docs",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("rows = %v, want %v", got, want)
@@ -1088,9 +1040,8 @@ func TestFleetForestRowsGrandchildSpawnNestsUnderTeammate(t *testing.T) {
 // spawn chain rooted under a TEAMMATE (not just one rooted directly under
 // the lead, which TestFleetTreeRowsDepthCapped already covers) — teammate
 // nesting spends one level of the same budget, so this exercises the cap
-// through the team-header path (fleetTeamMemberRows no longer touches
-// descendant prefixes at all, so this proves fleetTreeRows' own capping is
-// sufficient on its own).
+// through the team-header path (fleetTreeBuild's team-root mode, where the
+// header connector is level one of the continuation chain).
 func TestFleetForestRowsDepthCapUnderTeammate(t *testing.T) {
 	lead := treeAgent("", "L", "", "lead")
 	lead.TeamName = "deep-crew"
@@ -1153,5 +1104,178 @@ func TestFleetRenderAgentRowSubagentDescription(t *testing.T) {
 	withEmpty := render(empty)
 	if withEmpty != render(base) {
 		t.Errorf("empty-description subagent row differs from plain row:\n%q\n%q", withEmpty, render(base))
+	}
+}
+
+func TestGPTLabelsKeepVersionAndStayDistinct(t *testing.T) {
+	ids := []string{
+		"gpt-5.1-codex", "gpt-5.2-codex", "gpt-5.1-codex-max", "gpt-5.1-codex-mini",
+		"gpt-5-mini", "gpt-5.1-mini", "gpt-5-codex-mini", "gpt-6.1-astra", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.2-terra", "gpt-6.1-sol", "gpt-6.2-sol",
+	}
+	for name, abbrev := range map[string]func(string) string{"fleet": fleetModelAbbrev, "grid": modelAbbrev} {
+		seen := map[string]string{}
+		for _, id := range ids {
+			got := abbrev(id)
+			_, ver, _ := gptParts(id)
+			if name == "fleet" && got != func() string { n, v, _ := gptParts(id); return n + "-" + v }() {
+				t.Errorf("fleet: %q -> %q, want the full name-first label", id, got)
+			}
+			if !strings.Contains(got, ver) {
+				t.Errorf("%s: %q -> %q lost version %s", name, id, got, ver)
+			}
+			if prev, dup := seen[got]; dup {
+				t.Errorf("%s: %q and %q both render %q", name, prev, id, got)
+			}
+			seen[got] = id
+		}
+	}
+}
+
+func TestRuntimeStatePrecedence(t *testing.T) {
+	cases := []struct {
+		name            string
+		liveness, press string
+		inactive        bool
+		want            runtimeState
+	}{
+		{"live ok", "live", "ok", false, rtNormal},
+		{"no liveness (old hub)", "", "", false, rtNormal},
+		{"idle liveness", "idle", "ok", false, rtIdle},
+		{"stale liveness", "stale", "", false, rtIdle},
+		{"inactive", "live", "ok", true, rtIdle},
+		{"warning", "live", "warning", false, rtWarn},
+		{"critical", "live", "critical", false, rtProblem},
+		{"critical beats idle", "idle", "critical", true, rtProblem},
+		{"warning beats idle", "idle", "warning", true, rtWarn},
+		{"closed is never a problem", "closed", "critical", false, rtIdle},
+	}
+	for _, c := range cases {
+		if got := runtimeStateFor(c.liveness, c.press, c.inactive); got != c.want {
+			t.Errorf("%s: runtimeStateFor = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+func TestRenderRuntimeGlyphBlinksOnlyForProblem(t *testing.T) {
+	even := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	odd := even.Add(time.Second)
+	for _, st := range []runtimeState{rtIdle, rtNormal, rtWarn} {
+		for _, now := range []time.Time{even, odd} {
+			if got := display.StripANSI(renderRuntimeGlyph("codex", st, now)); got != codexGlyph {
+				t.Errorf("state %d at %v = %q, want steady %q", st, now.Second(), got, codexGlyph)
+			}
+		}
+	}
+	if got := display.StripANSI(renderRuntimeGlyph("codex", rtProblem, even)); got != codexGlyph {
+		t.Errorf("problem on even second = %q, want glyph", got)
+	}
+	if got := display.StripANSI(renderRuntimeGlyph("codex", rtProblem, odd)); got != " " {
+		t.Errorf("problem on odd second = %q, want blank (blink)", got)
+	}
+}
+
+func TestTeamHeaderShowsTeamAgeAndWorstMemberState(t *testing.T) {
+	m := model{width: 160, colorize: true}
+	v := fleetView{m: &m}
+	cs := fleetColumnsForWidth(160)
+	old := time.Now().Add(-3 * time.Hour).UTC().Format(time.RFC3339)
+	young := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	lead := Agent{SessionID: "abcdef123456", AgentName: "", TeamName: "t", Runtime: "claude_code", Liveness: "live", SessionFirstSeen: &young}
+	member := Agent{SessionID: "abcdef123456", AgentName: "m", TeamName: "t", Runtime: "claude_code", Liveness: "live", PressureLevel: "warning", SessionFirstSeen: &old}
+	fr := fleetRow{isHeader: true, agent: lead, label: "#t", sessionID: "abcdef123456", members: []Agent{lead, member}}
+	out := display.StripANSI(v.renderTeamHeaderRow(fr, false, cs, fleetHeaderCols([]fleetRow{fr}), 160))
+	if !strings.Contains(out, "3h") {
+		t.Errorf("header lacks team age 3h (earliest member): %q", out)
+	}
+	fr.members = []Agent{lead}
+	fr.agent.SessionFirstSeen = nil
+	fr.members[0].SessionFirstSeen = nil
+	out = display.StripANSI(v.renderTeamHeaderRow(fr, false, cs, fleetHeaderCols([]fleetRow{fr}), 160))
+	if strings.Contains(out, "3h") || strings.Contains(out, "—") {
+		t.Errorf("header without first_seen should omit age: %q", out)
+	}
+}
+
+func TestTeamRuntimeStateWorstMemberWins(t *testing.T) {
+	m := model{width: 160, colorize: true}
+	v := fleetView{m: &m}
+	live := Agent{AgentName: "lead", Liveness: "live", PressureLevel: "ok"}
+	cases := []struct {
+		name    string
+		lead    Agent
+		members []Agent
+		want    runtimeState
+	}{
+		{"live lead, warning member", live, []Agent{live, {AgentName: "m", Liveness: "live", PressureLevel: "warning"}}, rtWarn},
+		{"critical member", live, []Agent{live, {AgentName: "m", Liveness: "live", PressureLevel: "critical"}}, rtProblem},
+		{"closed member with critical is not red", live, []Agent{live, {AgentName: "m", Liveness: "closed", PressureLevel: "critical"}}, rtNormal},
+		{"all idle", Agent{Liveness: "idle"}, []Agent{{Liveness: "idle"}, {Liveness: "closed", PressureLevel: "critical"}}, rtIdle},
+		{"all healthy", live, []Agent{live}, rtNormal},
+	}
+	for _, c := range cases {
+		if got := v.teamRuntimeState(fleetRow{isHeader: true, agent: c.lead, members: c.members}); got != c.want {
+			t.Errorf("%s: state = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+func TestFleetMailCell(t *testing.T) {
+	cases := []struct {
+		depth int
+		stop  bool
+		want  string
+	}{
+		{0, false, "    "}, {0, true, "    "}, {3, false, "   3"}, {12, false, "  12"},
+		{3, true, "  3!"}, {100, false, " 99+"}, {150, true, "99+!"},
+	}
+	for _, c := range cases {
+		got := display.StripANSI(fleetMailCell(c.depth, c.stop, dimNone))
+		if got != c.want {
+			t.Errorf("fleetMailCell(%d,%v) = %q, want %q", c.depth, c.stop, got, c.want)
+		}
+		if w := len([]rune(got)); w != fleetMailW {
+			t.Errorf("fleetMailCell(%d,%v) width %d, want %d", c.depth, c.stop, w, fleetMailW)
+		}
+	}
+}
+
+func TestFleetMailColumnRowsAlignWithHeaderAndTotal(t *testing.T) {
+	m := model{width: 160, height: 20, colorize: true}
+	a := treeAgent("", "L", "", "lead")
+	a.MailboxDepth, a.MailboxHasStop = 2, true
+	b := treeAgent("collector", "C", "L", "teammate")
+	b.MailboxDepth = 5
+	m.agents.setRows([]Agent{a, b})
+	v := fleetView{m: &m}
+	lines := strings.Split(display.StripANSI(v.View(160, 18)), "\n")
+	col := -1
+	var sawLead, sawColl, sawTotal bool
+	for _, l := range lines {
+		if i := strings.Index(l, "MAIL"); i >= 0 {
+			col = len([]rune(l[:i]))
+		}
+	}
+	if col < 0 {
+		t.Fatalf("no MAIL header in view:\n%s", strings.Join(lines, "\n"))
+	}
+	cellAt := func(l string) string {
+		r := []rune(l)
+		if len(r) < col+fleetMailW {
+			return ""
+		}
+		return strings.TrimSpace(string(r[col : col+fleetMailW]))
+	}
+	for _, l := range lines {
+		switch {
+		case strings.Contains(l, "@lead"):
+			sawLead = cellAt(l) == "2!"
+		case strings.Contains(l, "@collector"):
+			sawColl = cellAt(l) == "5"
+		case strings.Contains(l, "TOTAL"):
+			sawTotal = cellAt(l) == "7!"
+		}
+	}
+	if !sawLead || !sawColl || !sawTotal {
+		t.Errorf("MAIL cells misaligned/wrong (lead=%v collector=%v total=%v):\n%s", sawLead, sawColl, sawTotal, strings.Join(lines, "\n"))
 	}
 }

@@ -11,18 +11,26 @@ import (
 
 // Record is the JSONL event log entry structure.
 type Record struct {
-	TS        string                 `json:"ts"`
-	Session   string                 `json:"session"`
-	Tag       string                 `json:"tag"`
-	Display   string                 `json:"display"`
-	Focus     string                 `json:"focus"`
-	BashCmd   string                 `json:"bash_cmd"`
-	WarnMsg   string                 `json:"warn_msg,omitempty"`
-	AgentName string                 `json:"agent_name"`
-	Event     string                 `json:"event"`
-	Tool      string                 `json:"tool"`
-	Team      string                 `json:"team"`
-	Usage     map[string]interface{} `json:"_usage,omitempty"`
+	TS      string `json:"ts"`
+	Session string `json:"session"`
+	// SessionFull is the emitting agent's untruncated session id and
+	// SessionRoot the lineage root's (the lead's); both are empty from older
+	// hubs, in which case RootSession degrades to the 12-char Session.
+	SessionFull string `json:"session_full,omitempty"`
+	SessionRoot string `json:"session_root,omitempty"`
+	Tag         string `json:"tag"`
+	Display     string `json:"display"`
+	Focus       string `json:"focus"`
+	BashCmd     string `json:"bash_cmd"`
+	WarnMsg     string `json:"warn_msg,omitempty"`
+	AgentName   string `json:"agent_name"`
+	// AgentID is the emitting agent instance's id when the hub stamps it
+	// (empty from older hubs); it makes per-agent filtering instance-exact.
+	AgentID string                 `json:"agent_id,omitempty"`
+	Event   string                 `json:"event"`
+	Tool    string                 `json:"tool"`
+	Team    string                 `json:"team"`
+	Usage   map[string]interface{} `json:"_usage,omitempty"`
 }
 
 const (
@@ -30,6 +38,19 @@ const (
 	SessionColMax      = 24
 	SessionHeaderLabel = "session/team"
 )
+
+// RootSession is the canonical colour salt and session-column key: the full
+// lineage-root session id, degrading to the emitting agent's full id and then
+// to the 12-char prefix when the hub predates those fields.
+func (r Record) RootSession() string {
+	switch {
+	case r.SessionRoot != "":
+		return r.SessionRoot
+	case r.SessionFull != "":
+		return r.SessionFull
+	}
+	return r.Session
+}
 
 // IsDisplayable reports whether a record has renderable content.
 func IsDisplayable(r Record) bool {
@@ -79,25 +100,34 @@ func usageSummary(usage map[string]interface{}) string {
 }
 
 // SessionLabel returns the display label and its color for the session column.
-// If a team is mapped for the session, uses "#team" with session-salted color.
+// The team comes from the record's own resolved Team field, else from teamFor
+// (keyed by root session, then by the record's 12-char session). A known team
+// renders as "#team", else the 8-char prefix of the lineage-root session. Both
+// colors are salted with the full root session (Record.RootSession).
 //
-// Known-remaining inconsistency (issue #20, not fixed by this convention pass):
-// this salts on the "#"-prefixed label with the session id, while every ctop
-// team-coloring site agrees on a different convention — un-prefixed team name,
-// empty salt (agents.go's teamTintRGB and renderRow's "#team" branch,
-// fleet_view.go's fleetHeaderTintRGB and renderTeamHeaderRow). This file is
-// the lone outlier, not one side of a tie. The conventions were left to
-// diverge deliberately rather than papered over — reconciling them is out of
-// scope for this pass since it needs its own call on which one is "correct".
+// Team colour convention (issue #20, resolved): the un-prefixed team name with
+// an empty salt, exactly as ctop's tree header and AGENT view colour it
+// (fleetHeaderTintRGB, teamTintRGB, renderRow). A team spans multiple sessions
+// by construction, so salting with a session id would give one team different
+// colours in different places. The prefix-8 fallback label is a session
+// identity, not a team, and keeps its own empty-salt colour.
 func SessionLabel(r Record, teamFor func(string) string) (label string, color [3]int) {
-	if team := teamFor(r.Session); team != "" {
+	root := r.RootSession()
+	team := r.Team
+	if team == "" {
+		team = teamFor(root)
+	}
+	if team == "" && r.Session != root {
+		team = teamFor(r.Session)
+	}
+	if team != "" {
 		label = "#" + team
-		color = display.EntityColor(label, r.Session)
+		color = display.EntityColor(team, "")
 		return
 	}
-	sid := r.Session
-	if len(sid) > SessionColMin {
-		sid = sid[:SessionColMin]
+	sid := root
+	if rs := []rune(sid); len(rs) > SessionColMin { // by rune: a byte cut can split a character
+		sid = string(rs[:SessionColMin])
 	}
 	return sid, display.EntityColor(sid, "")
 }
@@ -107,6 +137,7 @@ func SessionLabel(r Record, teamFor func(string) string) (label string, color [3
 // teamFor maps session_id → team name (returns "" if no team).
 // Returns nil if the record should be skipped.
 func FormatLine(r Record, excludeTags map[string]bool, agentWidth, sessionWidth int, teamFor func(string) string) []string {
+	r = SanitizeRecord(r)
 	tag := r.Tag
 	disp := oneline(r.Display)
 	focus := oneline(r.Focus)
@@ -137,12 +168,13 @@ func FormatLine(r Record, excludeTags map[string]bool, agentWidth, sessionWidth 
 	if agent == "" {
 		agent = "@lead"
 	}
-	ac := display.EntityColor(agent, r.Session)
+	ac := display.EntityColor(agent, r.RootSession())
 	agentStr := display.RGB(ac[0], ac[1], ac[2]) + fmt.Sprintf("%-*s", agentWidth, agent) + display.RESET
 
 	prefix := timeStr + " " + sessionStr + " " + agentStr
 
 	var lines []string
+	tagLineShown := false
 
 	// GOAL line from focus field
 	if focus != "" && !excludeTags["GOAL"] {
@@ -161,12 +193,13 @@ func FormatLine(r Record, excludeTags map[string]bool, agentWidth, sessionWidth 
 		if tag == "DONE" {
 			suffix = display.DIM + usageSummary(r.Usage) + display.RESET
 		}
-		dispStr := c + display.RenderDisplay(disp, tc, r.Session) + display.RESET
+		dispStr := c + display.RenderDisplay(disp, tc, r.RootSession()) + display.RESET
 		lines = append(lines, prefix+" "+tagStr+" "+dispStr+suffix)
+		tagLineShown = true
 	}
 
 	// EXEC line from bash_cmd field
-	if bashCmd != "" && !excludeTags["EXEC"] {
+	if bashCmd != "" && !excludeTags["EXEC"] && !(tagLineShown && bashCmd == disp) {
 		tc := display.TagColor("EXEC")
 		c := display.RGB(tc[0], tc[1], tc[2])
 		lines = append(lines, prefix+" "+display.DIM+c+"[EXEC]"+display.RESET+" "+display.DIM+bashCmd+display.RESET)

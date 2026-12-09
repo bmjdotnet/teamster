@@ -446,7 +446,11 @@ type TagAdminStore interface {
 	// can depend on one narrow interface.
 	RetireTagValue(ctx context.Context, tagKey, tagValue string) error
 
+	// UnretireTagValue clears the retired flag set by RetireTagValue.
+	UnretireTagValue(ctx context.Context, tagKey, tagValue string) error
+
 	// Reads for the CLI/TUI browsers.
+	// TagKeys' summary Description is the key's own description (key_description).
 	TagKeys(ctx context.Context) ([]wms.TagKeySummary, error)
 	TagValues(ctx context.Context, key string) ([]wms.Tag, error)
 	TagValueDetail(ctx context.Context, key, value string) (TagValueDetail, error)
@@ -457,6 +461,7 @@ type TagAdminStore interface {
 	AddTagValue(ctx context.Context, key, value, description string) error
 	DeleteTagKey(ctx context.Context, key string) (int64, error)
 	DeleteTagValue(ctx context.Context, key, value string) error
+	// UpdateTagDescription is key-level; it never touches per-value descriptions.
 	UpdateTagDescription(ctx context.Context, key, description string) error
 	SetTagRequired(ctx context.Context, key string, required bool) error
 	UpdateTagConventions(ctx context.Context, key, scope, exclusionGroup, autoExtract, interview string) error
@@ -731,14 +736,12 @@ type AllocationStore interface {
 	// outcome rollup.
 	BuildCostRollup(ctx context.Context) error
 	BuildOutcomeCostRollup(ctx context.Context) error
-	// BuildOutcomeTrueCostRollup rebuilds outcome_true_cost_rollup: for every
-	// outcome, the cost of itself, its workunits, and its transitive DAG
-	// descendants via outcome_edges (WP3 stage 1 — child_outcome legs only).
-	// Stage 2 adds a rework leg over outcome_relations; this method's
-	// signature does not change. Read-only with respect to
-	// usage_attribution/cost_rollup/outcome_cost_rollup — a projection,
-	// never a re-attribution. Uses AtomicReplace, same as BuildOutcomeCostRollup.
-	BuildOutcomeTrueCostRollup(ctx context.Context) error
+	// BuildOutcomeClosure rebuilds outcome_closure: one dollar-free row per
+	// (anchor, node) reachable over outcome_edges and taxable
+	// outcome_relations, with distance (depth) and taint (rework_hops,
+	// any-path). Inclusive cost is a read-time join to outcome_cost_rollup.
+	// Uses AtomicReplace, same as BuildOutcomeCostRollup.
+	BuildOutcomeClosure(ctx context.Context) error
 	// Reconcile is cited in 01-interfaces.md with no way to receive OTel data
 	// (MySQL cannot reach Prometheus itself; only the Go rollup service holds
 	// an OTelSource) — flagged to the lead, proceeding with otelCosts (keyed
@@ -979,6 +982,16 @@ type ReviewSweepStore interface {
 }
 
 // RosterEntry is one agent_roster row — the identity/credential anchor for
+// Roster backend values. hookd's identity resolver (internal/server) is the
+// only writer; consumers compare against these instead of re-deriving identity.
+const (
+	BackendLead      = "lead"
+	BackendInProcess = "in-process"
+	BackendPane      = "pane"
+	BackendSubagent  = "subagent"
+	BackendUnknown   = "unknown"
+)
+
 // a registered agent, potentially unbound (session_id nil) until a spawned
 // peer completes self-registration.
 type RosterEntry struct {
@@ -994,11 +1007,14 @@ type RosterEntry struct {
 	ParentRef    *string
 	AgentID      string
 	Description  string
+	Backend      string
 	CreatedAt    time.Time
 	BoundAt      *time.Time
-	// UpdatedAt is stamped by the store on every Create/Upsert/Bind — a
-	// heartbeat driven by the same auto-registration calls that fire on
-	// every hook event for an active session. A session that stops
+	// UpdatedAt is stamped by the store on every Create/Upsert/Bind and
+	// advanced by TouchRoster, which hookd calls on its throttled per-agent
+	// refresh path — registration alone does NOT fire on every event (only when
+	// the in-memory tracker sees an agent as new), so without TouchRoster a live
+	// agent's value would age out. A session that stops
 	// producing events simply stops advancing this value, which is what
 	// lets ListRosterEntries' UpdatedSince filter and SweepStaleRoster age
 	// a dead session's entry out without any explicit close signal —
@@ -1019,6 +1035,10 @@ type AgentToken struct {
 
 // RosterFilter controls which roster entries ListRosterEntries returns.
 type RosterFilter struct {
+	// SessionID, when set, restricts the listing to roster rows bound to that
+	// session (every agent_name under it: the lead's "" row, teammates,
+	// subagents).
+	SessionID    string
 	Host         string
 	BusTeam      string
 	Runtime      string
@@ -1049,8 +1069,42 @@ type RosterStore interface {
 	TouchTokenLastUsed(ctx context.Context, tokenHash string) error
 	// SweepStaleRoster deletes roster entries whose UpdatedAt is older than
 	// cutoff, returning the number of rows deleted. Mirrors
-	// gauge.GaugeStore.SweepOffline.
+	// gauge.GaugeStore.SweepOffline. A roster row is derived from its session
+	// and never outlives it by its own clock: a row whose (session_id,
+	// agent_name) still has a sessions row that is not closed is never swept,
+	// whatever its UpdatedAt says. Only rows bound to a session that is closed or
+	// gone age out on UpdatedAt, as a retention window after the session ended.
+	// An unbound peer (session_id NULL, pre-provisioned and not yet connected) is
+	// derived from no session and is never swept here. See semantic-conventions
+	// "Liveness clock".
 	SweepStaleRoster(ctx context.Context, cutoff time.Time) (int64, error)
+	// SetRosterTeamName overwrites only team_name (and updated_at) of one roster
+	// row, unconditionally.
+	SetRosterTeamName(ctx context.Context, rosterID, teamName string) error
+	// TouchRoster advances only updated_at on the roster row for (sessionID,
+	// agentName): the liveness heartbeat SweepStaleRoster ages rows by. It
+	// is a single-column write (never an Upsert, which would clobber
+	// host/runtime/model/relationship/bus_team) and a missing row is not an
+	// error — the touched agent may simply not be registered yet.
+	TouchRoster(ctx context.Context, sessionID, agentName string) error
+	// SetRosterModel records model on the roster row for (sessionID,
+	// agentName). An empty model is a no-op, and a full model id (one with a
+	// '-', e.g. claude-opus-5-5) is never replaced by a bare alias ("opus").
+	// UpsertRosterEntry applies the same guard to its model column. A missing
+	// row is not an error.
+	SetRosterModel(ctx context.Context, sessionID, agentName, model string) error
+	// AdoptRosterAgentName re-keys the roster and sessions rows of
+	// (sessionID, fromName) to toName, keeping the roster_id (so tokens, parent
+	// links and ledger joins survive). It exists for a Codex subagent that a hook
+	// event registered under its role (@lan_builder) before POST /session
+	// delivered its nickname: both name the same agent_id, and only one row may
+	// carry it. adopted is true when the rename happened. When a (sessionID,
+	// toName) row already exists nothing is renamed; the fromName roster row
+	// releases its agent_id so ResolveByAgentID finds toName and, when it owns no
+	// token_ledger rows, is deleted together with its sessions row; adopted is false. Rows the caller did not first verify to carry the same agent_id
+	// are never touched: agentID must equal the fromName row's agent_id, else
+	// this is a no-op (ErrNotFound).
+	AdoptRosterAgentName(ctx context.Context, sessionID, fromName, toName, agentID string) (adopted bool, err error)
 }
 
 // PricingStore is the externalized rate card (model_pricing): per-model,
@@ -1161,6 +1215,40 @@ type RepricerStore interface {
 	// and journals one reprice_journal row per stamped ledger row (cost
 	// unchanged), all in one transaction. Returns ledger rows updated.
 	ApplyBackfill(ctx context.Context, mappings []BackfillMapping, filter RepriceFilter, reason, operator string) (int64, error)
+
+	// RepointCandidates returns every row with a non-NULL, non-sentinel
+	// rate_id and a model, with its tokens, timestamp and booked cost, so the
+	// caller can resolve each row's correct rate and decide which move.
+	RepointCandidates(ctx context.Context, filter RepriceFilter) ([]RepointRow, error)
+
+	// ApplyRepoint moves each row to NewRateID/NewCostUSD and journals old and
+	// new rate_id and cost to reprice_journal, in one transaction. A row moves
+	// only while it still carries OldRateID and OldCostUSD, so a concurrent change (a re-stamp, or an upsert that re-costed it) is skipped
+	// rather than overwritten. Returns ledger rows updated.
+	ApplyRepoint(ctx context.Context, moves []RepointMove, reason, operator string) (int64, error)
+
+	// RepointRevertMoves returns the inverse of every repoint journaled under
+	// exactly reason (old_rate_id non-NULL and different from new_rate_id) whose
+	// ledger row is still at the journaled new rate_id. Feed the result to
+	// ApplyRepoint under a new reason to undo.
+	RepointRevertMoves(ctx context.Context, reason string) ([]RepointMove, error)
+}
+
+// RepointRow is one stamped token_ledger row with what is needed to reprice it.
+type RepointRow struct {
+	SessionID, MessageID, Runtime, Model string
+	Timestamp                            time.Time
+	RateID                               int64
+	CostUSD                              float64
+	Input, Output, CacheRead             int64
+	CacheWrite5m, CacheWrite1h           int64
+}
+
+// RepointMove is one ledger row's move from OldRateID to NewRateID.
+type RepointMove struct {
+	SessionID, MessageID, Runtime, Model string
+	OldRateID, NewRateID                 int64
+	OldCostUSD, NewCostUSD               float64
 }
 
 // BackfillCandidate is one (runtime, model) pair with unstamped ledger rows.

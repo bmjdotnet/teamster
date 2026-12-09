@@ -166,13 +166,14 @@ func TestDispatchObservability_TeammateInheritsLeadTeamName(t *testing.T) {
 	ctx := context.Background()
 
 	// Lead's first event: auto-registers the lead's session + roster entry
-	// via a detached goroutine. Wait for the session row before naming the
-	// team below, or SetSessionTeam races the insert and updates 0 rows.
+	// via a detached goroutine, session row first. Wait for both rows before
+	// naming the team below, or the roster lookup races the second insert.
 	s.dispatchObservability(hook.HookEvent{
 		HookEventName: "UserPromptSubmit",
 		SessionID:     "sess-1",
 	}, nil)
 	waitForSessionRow(t, obsStore, "sess-1")
+	waitForRosterEntry(t, obsStore, "sess-1", "")
 
 	// Simulate /teamster:bootstrap naming the team: registerPeer writes
 	// team_name to the roster entry (not the sessions table).

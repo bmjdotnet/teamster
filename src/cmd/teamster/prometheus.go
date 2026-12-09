@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"text/template"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/bmjdotnet/teamster/internal/config"
 )
 
@@ -163,7 +165,7 @@ func renderPrometheusConfig(dst string, cfg config.Config, dataDir string) error
 		Env:                     cfg.Env,
 		HookServerHost:          hookHost,
 		HookServerPort:          cfg.HookServerPort,
-		HealthMetricsPort:       cfg.HealthMetricsPort,
+		HealthMetricsPort:       resolveHealthMetricsPort(cfg),
 		PrometheusPort:          cfg.PrometheusPort,
 		PrometheusDataDir:       dataDir,
 		PrometheusRetention:     cfg.PrometheusRetention,
@@ -179,4 +181,30 @@ func prometheusBasedir(cfg config.Config) string {
 
 func prometheusTemplatePath(cfg config.Config) string {
 	return filepath.Join(prometheusBasedir(cfg), "etc", "prometheus.yaml.tmpl")
+}
+
+// resolveHealthMetricsPort is the health-collector /metrics port the scrape
+// target must point at: an explicit TEAMSTER_HEALTH_METRICS_PORT wins, then the
+// installer-resolved teamster.yaml health-collector.metrics_port (the one home
+// for it: when the installer moved the port off a clashing 9126 the process
+// rendering this config does not necessarily have the settings.json env), then
+// the compiled default. Reading the yaml here keeps the scrape target and the
+// unit's --metrics-addr from ever disagreeing.
+func resolveHealthMetricsPort(cfg config.Config) int {
+	if os.Getenv("TEAMSTER_HEALTH_METRICS_PORT") != "" {
+		return cfg.HealthMetricsPort
+	}
+	data, err := os.ReadFile(filepath.Join(prometheusBasedir(cfg), "etc", "teamster.yaml"))
+	if err != nil {
+		return cfg.HealthMetricsPort
+	}
+	var doc struct {
+		HealthCollector struct {
+			MetricsPort int `yaml:"metrics_port"`
+		} `yaml:"health-collector"`
+	}
+	if yaml.Unmarshal(data, &doc) != nil || doc.HealthCollector.MetricsPort <= 0 {
+		return cfg.HealthMetricsPort
+	}
+	return doc.HealthCollector.MetricsPort
 }

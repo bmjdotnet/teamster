@@ -54,8 +54,13 @@ and drop isolated schemas:
 
 ```bash
 export TEAMSTER_TEST_MYSQL_DSN='mysql://root:test@127.0.0.1:13306/'
-cd src && go test ./...
+cd src && go test -timeout 30m ./...
 ```
+
+Against MySQL, `internal/store` alone takes about 10 minutes on a typical dev
+host, which is `go test`'s default per-package timeout, so pass `-timeout 30m`
+yourself. `scripts/test-with-mysql.sh` does this for you (`MYSQL_TEST_TIMEOUT`,
+default 30m) unless you pass your own `-timeout`.
 
 **The test suite refuses to run against a server that isn't a verified
 disposable test instance, and refuses to skip silently just because

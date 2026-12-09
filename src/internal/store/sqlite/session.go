@@ -32,6 +32,7 @@ import (
 // --- Sessions ---
 
 func (s *Store) UpsertSession(ctx context.Context, sess store.Session) error {
+	sess.TeamName = store.NormalizeTeamName("UpsertSession", sess.SessionID, sess.TeamName)
 	if err := store.ValidateSession(sess); err != nil {
 		return fmt.Errorf("UpsertSession: %w", err)
 	}
@@ -65,11 +66,11 @@ func (s *Store) UpsertSession(ctx context.Context, sess store.Session) error {
 			focus = COALESCE(NULLIF(excluded.focus,''), focus),
 			last_seen = excluded.last_seen,
 			status = excluded.status,
-			runtime = excluded.runtime,
-			cwd = excluded.cwd,
+			runtime = CASE WHEN runtime = 'codex' THEN runtime ELSE excluded.runtime END,
+			cwd = COALESCE(NULLIF(excluded.cwd,''), cwd),
 			model = COALESCE(NULLIF(excluded.model,''), model),
-			originator = excluded.originator,
-			cli_version = excluded.cli_version`,
+			originator = COALESCE(NULLIF(excluded.originator,''), originator),
+			cli_version = COALESCE(NULLIF(excluded.cli_version,''), cli_version)`,
 		sess.SessionID, sess.AgentName, sess.Host, sess.Username, sess.TeamName,
 		sess.ProjectID, sess.GoalID, sess.TaskID, sess.WorkitemID,
 		sess.Focus, sess.FirstSeen, sess.LastSeen, string(sess.Status),
@@ -146,6 +147,9 @@ func (s *Store) UpdateSessionFocus(ctx context.Context, key store.SessionKey, fo
 }
 
 func (s *Store) SetSessionTeam(ctx context.Context, sessionID, teamName string) error {
+	if err := store.RejectAutoTeamName("SetSessionTeam", teamName); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE sessions SET team_name = ?, last_seen = ? WHERE session_id = ?`,
 		teamName, nowUTC(), sessionID,

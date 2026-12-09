@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bmjdotnet/teamster/internal/config"
 	"github.com/bmjdotnet/teamster/internal/teamsteryaml"
 	"gopkg.in/yaml.v3"
 )
@@ -17,16 +18,18 @@ import (
 // not new types, so every existing usage below and in yaml_config_test.go
 // compiles unchanged — this is a mechanical refactor, not a behavior change.
 type (
-	yamlHookd        = teamsteryaml.Hookd
-	yamlStore        = teamsteryaml.Store
-	yamlService      = teamsteryaml.Service
-	yamlOtelcol      = teamsteryaml.Otelcol
-	yamlTokenScraper = teamsteryaml.TokenScraper
-	yamlRelay        = teamsteryaml.Relay
-	yamlTagConfig    = teamsteryaml.TagConfig
-	yamlReviewSweep  = teamsteryaml.ReviewSweep
-	yamlMCPScraper   = teamsteryaml.MCPScraper
-	teamsterYAML     = teamsteryaml.Config
+	yamlHookd           = teamsteryaml.Hookd
+	yamlStore           = teamsteryaml.Store
+	yamlService         = teamsteryaml.Service
+	yamlOtelcol         = teamsteryaml.Otelcol
+	yamlTokenScraper    = teamsteryaml.TokenScraper
+	yamlRelay           = teamsteryaml.Relay
+	yamlTagConfig       = teamsteryaml.TagConfig
+	yamlReviewSweep     = teamsteryaml.ReviewSweep
+	yamlMCPScraper      = teamsteryaml.MCPScraper
+	yamlMailbox         = teamsteryaml.Mailbox
+	yamlHealthCollector = teamsteryaml.HealthCollector
+	teamsterYAML        = teamsteryaml.Config
 )
 
 // defaultReviewSweepConfig is the inert review-sweep: block written into a
@@ -51,6 +54,14 @@ func defaultReviewSweepConfig() yamlReviewSweep {
 // Matches config.Default().MCPScraper exactly — keep the two in lock-step.
 func defaultMCPScraperConfig() yamlMCPScraper {
 	return yamlMCPScraper{Enabled: false}
+}
+
+// defaultMailboxConfig is the mailbox: block written into a fresh
+// teamster.yaml. Matches config.Default().Mailbox exactly (600 s, warn) — keep
+// the two in lock-step.
+func defaultMailboxConfig() yamlMailbox {
+	d := config.Default().Mailbox
+	return yamlMailbox{PurgeGraceSeconds: d.PurgeGraceSeconds, Enforce: d.Enforce}
 }
 
 // defaultTagVocab is the starter work-item tag vocabulary written into a fresh
@@ -94,6 +105,7 @@ type yamlParams struct {
 	ports              portConfig
 	otelHTTP           int
 	otelCodexHTTP      int
+	mailboxChannel     string // "on" | "off" | "" (keep the prior mailbox.subscribe/wake values)
 }
 
 func writeYAMLConfig(p yamlParams) {
@@ -105,13 +117,20 @@ func writeYAMLConfig(p yamlParams) {
 		return
 	}
 
-	out, err := yaml.Marshal(cfg)
+	dest := filepath.Join(etcDir, "teamster.yaml")
+	// Merge onto the existing file rather than re-marshaling the struct over
+	// it: keys this schema does not model (log_level, the appended backup:
+	// block, anything an operator added) must survive an upgrade, while keys
+	// it does model come from cfg alone — which is why buildYAMLConfig
+	// carries every known prior value forward. A missing file reads as empty
+	// and yields a plain fresh-install marshal.
+	prior, _ := os.ReadFile(dest)
+	out, err := teamsteryaml.MergePreserving(prior, cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: marshaling teamster.yaml: %v\n", err)
 		return
 	}
 
-	dest := filepath.Join(etcDir, "teamster.yaml")
 	// 0600: teamster.yaml carries the store DSN (password) inline as a fallback
 	// the CLIs read, so it must be owner-only — same credential-hygiene class as
 	// the secrets EnvironmentFile. WriteFile honors the mode only on create, so
@@ -249,6 +268,29 @@ func buildYAMLConfig(p yamlParams) teamsterYAML {
 		mcpScraper = defaultMCPScraperConfig()
 	}
 
+	// Same preserve-on-upgrade / default-on-first-install pattern, per key: an
+	// operator's purge_grace_seconds or enforce round-trips; an absent one gets
+	// its default.
+	mailbox := prior.Mailbox
+	if mailbox.PurgeGraceSeconds <= 0 {
+		mailbox.PurgeGraceSeconds = defaultMailboxConfig().PurgeGraceSeconds
+	}
+	if mailbox.Enforce == "" {
+		mailbox.Enforce = defaultMailboxConfig().Enforce
+	}
+	applyMailboxChannel(&mailbox, p.mailboxChannel)
+
+	// clone.forbidden_basedirs is only ever set by hand, so it is carried
+	// forward verbatim. It has to be: MergePreserving treats every key the
+	// schema knows as authoritative from this struct, so a known value left
+	// out here is deleted from the file, not preserved.
+	clone := prior.Clone
+
+	// The health-collector's metrics port: the installer's resolved value
+	// (which already honours a prior/operator-set one), else whatever the file
+	// holds.
+	healthCollector := yamlHealthCollector{MetricsPort: intOr(p.ports.healthMetrics, prior.HealthCollector.MetricsPort)}
+
 	return teamsterYAML{
 		Hookd: yamlHookd{
 			Mode: hookdMode,
@@ -284,7 +326,34 @@ func buildYAMLConfig(p yamlParams) teamsterYAML {
 		},
 		Env:         envLabel,
 		Tags:        tags,
+		Clone:       clone,
 		ReviewSweep: reviewSweep,
 		MCPScraper:  mcpScraper,
+		Mailbox:     mailbox,
+
+		HealthCollector: healthCollector,
 	}
+}
+
+// applyMailboxChannel materializes --mailbox-channel into the two keys hookd
+// reads: mailbox.subscribe.enabled (the channel itself) and mailbox.wake.mod
+// (routing mail through it). Unset keeps whatever the file already holds,
+// including a hand-set value and the operator's other mailbox.wake keys, which
+// ride along untouched because only these two are modeled. The blocks are
+// created only when a value is being set, so a plain install does not grow
+// empty wake:/subscribe: sections.
+func applyMailboxChannel(m *yamlMailbox, choice string) {
+	if choice == "" {
+		return
+	}
+	on := choice == "on"
+	if m.Subscribe == nil {
+		m.Subscribe = &teamsteryaml.MailboxSubscribe{}
+	}
+	if m.Wake == nil {
+		m.Wake = &teamsteryaml.MailboxWake{}
+	}
+	m.Subscribe.Enabled = &on
+	wakeMod := on
+	m.Wake.Mod = &wakeMod
 }

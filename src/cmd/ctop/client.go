@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -43,11 +44,19 @@ type Agent struct {
 	ToolCallsTotal      int64   `json:"tool_calls_total"`
 	LastActivityTs      *string `json:"last_activity_ts,omitempty"`
 	LastActivityDisplay string  `json:"last_activity_display,omitempty"`
+	SessionFirstSeen    *string `json:"session_first_seen,omitempty"`
 	LastActivityTag     string  `json:"last_activity_tag,omitempty"`
 	CurrentFocus        string  `json:"current_focus,omitempty"`
+	SessionGoal         string  `json:"session_goal,omitempty"` // lead rows: strategic outcome title, hub-resolved
 	CompositionJSON     *string `json:"composition_json,omitempty"`
 	GaugeUpdatedAt      *string `json:"gauge_updated_at,omitempty"`
 	ContextReportedAt   *string `json:"context_reported_at,omitempty"`
+	ContextSource       string  `json:"context_source,omitempty"`
+	// MailboxDepth / MailboxHasStop are injected by hookd's /health/api/agents
+	// handler from the mailbox store (undelivered mail waiting for this
+	// agent, and whether a STOP is among it); absent from older hubs.
+	MailboxDepth   int  `json:"mailbox_depth,omitempty"`
+	MailboxHasStop bool `json:"mailbox_has_stop,omitempty"`
 }
 
 // SelectionKey returns the stable identity used to keep a selection anchored
@@ -63,15 +72,17 @@ func (a Agent) SelectionKey() string {
 // plus the extra fields returned only by /health/api/agents/{roster_id}.
 type Snapshot struct {
 	Agent
-	ContextWindowTokens   int64   `json:"context_window_tokens"`
-	ContextTokensUsed     int64   `json:"context_tokens_used"`
-	ContextTokensFree     int64   `json:"context_tokens_free"`
-	LongContextActive     bool    `json:"long_context_active"`
-	ContextResetSuspected bool    `json:"context_reset_suspected"`
-	CompositionJSON       *string `json:"composition_json,omitempty"`
-	ToolCallCountsJSON    *string `json:"tool_call_counts_json,omitempty"`
-	StatuslineJSON        *string `json:"statusline_json,omitempty"`
-	FidelityNotes         *string `json:"fidelity_notes,omitempty"`
+	ContextWindowTokens   int64           `json:"context_window_tokens"`
+	ContextTokensUsed     int64           `json:"context_tokens_used"`
+	ContextTokensFree     int64           `json:"context_tokens_free"`
+	LongContextActive     bool            `json:"long_context_active"`
+	ContextResetSuspected bool            `json:"context_reset_suspected"`
+	CompositionJSON       *string         `json:"composition_json,omitempty"`
+	ToolCallCountsJSON    *string         `json:"tool_call_counts_json,omitempty"`
+	ToolCountsScope       string          `json:"tool_counts_scope,omitempty"`
+	StatuslineJSON        *string         `json:"statusline_json,omitempty"`
+	FidelityNotes         *string         `json:"fidelity_notes,omitempty"`
+	ContextBreakdown      json.RawMessage `json:"context_breakdown,omitempty"`
 }
 
 // hubClient is a pure HTTP client over hookd's /health/api/* + /health/stream
@@ -159,16 +170,46 @@ func (c *hubClient) ListAgents(ctx context.Context, host, runtime string, livene
 	if err := c.getJSON(ctx, path, &agents); err != nil {
 		return nil, err
 	}
+	for i := range agents {
+		agents[i].sanitize()
+	}
 	return agents, nil
 }
 
 // Snapshot fetches GET /health/api/agents/{roster_id}.
+// agentHistoryLimit is how many of one agent's events `f` asks the hub for
+// (the hub's own maximum).
+const agentHistoryLimit = 500
+
+// AgentHistory fetches one agent's recent events from hookd's GET /api/events
+// (session_root + agent filter). The hub answers a bare JSON array, newest
+// first; the result is returned newest first.
+func (c *hubClient) AgentHistory(ctx context.Context, sessionRoot, agent, agentID string, limit int) ([]render.Record, error) {
+	q := url.Values{}
+	q.Set("session_root", sessionRoot)
+	q.Set("agent", agent)
+	if agentID != "" {
+		q.Set("agent_id", agentID)
+	}
+	q.Set("limit", fmt.Sprintf("%d", limit))
+	var recs []render.Record
+	if err := c.getJSON(ctx, "/api/events?"+q.Encode(), &recs); err != nil {
+		return nil, err
+	}
+	for i := range recs {
+		recs[i] = sanitizeRecord(recs[i])
+	}
+	sort.SliceStable(recs, func(i, j int) bool { return recs[i].TS > recs[j].TS })
+	return recs, nil
+}
+
 func (c *hubClient) Snapshot(ctx context.Context, rosterID string) (*Snapshot, error) {
 	path := "/health/api/agents/" + url.PathEscape(rosterID)
 	var snap Snapshot
 	if err := c.getJSON(ctx, path, &snap); err != nil {
 		return nil, err
 	}
+	snap.Agent.sanitize()
 	return &snap, nil
 }
 
@@ -177,6 +218,9 @@ func (c *hubClient) Alerts(ctx context.Context) ([]Agent, error) {
 	var alerts []Agent
 	if err := c.getJSON(ctx, "/health/api/alerts", &alerts); err != nil {
 		return nil, err
+	}
+	for i := range alerts {
+		alerts[i].sanitize()
 	}
 	return alerts, nil
 }
@@ -430,10 +474,45 @@ func (c *hubClient) streamOnce(ctx context.Context, history int, out chan<- tea.
 			continue // skip unparseable frames silently, same tolerance as feed
 		}
 		select {
-		case out <- activityEventMsg(rec):
+		case out <- activityEventMsg(sanitizeRecord(rec)):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
 	return scanner.Err()
+}
+
+// MailItem is one pending mail from GET /health/api/agents/{roster_id}/mail.
+// Body is nil when the hub withheld it (BodyWithheld) or it was purged.
+type MailItem struct {
+	ID           int64   `json:"id"`
+	From         string  `json:"from"`
+	At           string  `json:"at"`
+	AgeS         int64   `json:"age_s"`
+	Class        string  `json:"class"`
+	WuID         *string `json:"wu_id,omitempty"`
+	Body         *string `json:"body"`
+	BodyBytes    int     `json:"body_bytes"`
+	BodyWithheld bool    `json:"body_withheld"`
+	Purged       bool    `json:"purged"`
+}
+
+// AgentMail is the agent's undelivered mail, oldest first.
+type AgentMail struct {
+	Agent   string     `json:"agent"`
+	Depth   int        `json:"depth"`
+	HasStop bool       `json:"has_stop"`
+	Mail    []MailItem `json:"mail"`
+}
+
+// AgentMail fetches GET /health/api/agents/{roster_id}/mail, a read-only peek:
+// the hub never marks this mail delivered. Every string is sanitised, because
+// bodies are untrusted agent text.
+func (c *hubClient) AgentMail(ctx context.Context, rosterID string) (*AgentMail, error) {
+	var am AgentMail
+	if err := c.getJSON(ctx, "/health/api/agents/"+url.PathEscape(rosterID)+"/mail", &am); err != nil {
+		return nil, err
+	}
+	am.sanitize()
+	return &am, nil
 }

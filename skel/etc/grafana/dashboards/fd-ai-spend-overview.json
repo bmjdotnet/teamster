@@ -512,7 +512,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#E02F44",
+                  "fixedColor": "#686868",
                   "mode": "fixed"
                 }
               }
@@ -527,7 +527,22 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#9E9E9E",
+                  "fixedColor": "#B8B8B8",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "(other)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8F8F8F",
                   "mode": "fixed"
                 }
               }
@@ -606,7 +621,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#E02F44",
+                  "fixedColor": "#686868",
                   "mode": "fixed"
                 }
               }
@@ -621,7 +636,22 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#9E9E9E",
+                  "fixedColor": "#B8B8B8",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "(other)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8F8F8F",
                   "mode": "fixed"
                 }
               }
@@ -714,7 +744,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#FF7F00",
+                  "fixedColor": "#3CB923",
                   "mode": "fixed"
                 }
               }
@@ -729,7 +759,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#FFD700",
+                  "fixedColor": "#F02D32",
                   "mode": "fixed"
                 }
               }
@@ -744,7 +774,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#A855F7",
+                  "fixedColor": "#BE4BDC",
                   "mode": "fixed"
                 }
               }
@@ -759,7 +789,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#3B82F6",
+                  "fixedColor": "#0096FF",
                   "mode": "fixed"
                 }
               }
@@ -774,7 +804,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#22C55E",
+                  "fixedColor": "#FAB900",
                   "mode": "fixed"
                 }
               }
@@ -789,7 +819,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#EF4444",
+                  "fixedColor": "#FAA073",
                   "mode": "fixed"
                 }
               }
@@ -804,7 +834,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#14B8A6",
+                  "fixedColor": "#00DCB4",
                   "mode": "fixed"
                 }
               }
@@ -819,7 +849,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#9E9E9E",
+                  "fixedColor": "#FF7DAF",
                   "mode": "fixed"
                 }
               }
@@ -834,7 +864,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#E02F44",
+                  "fixedColor": "#686868",
                   "mode": "fixed"
                 }
               }
@@ -849,7 +879,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#CCCCCC",
+                  "fixedColor": "#B8B8B8",
                   "mode": "fixed"
                 }
               }

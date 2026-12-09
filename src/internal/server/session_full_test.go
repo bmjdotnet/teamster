@@ -1,6 +1,10 @@
 package server
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/bmjdotnet/teamster/internal/config"
+)
 
 // WP11 §1: buildRecord must keep writing the 12-char `session` field
 // (feed's display key, unchanged) while additively carrying the untruncated
@@ -77,7 +81,7 @@ func TestBuildRecord_SessionFullShortSessionMatchesSession(t *testing.T) {
 // display) is written as-is — it is not this code's job to retrofit
 // session_full onto a line the origin hub already finished building.
 func TestBuildRecord_RelayPassthroughDoesNotInjectSessionFull(t *testing.T) {
-	s := &Server{}
+	s := &Server{cfg: config.Config{ReadOnly: true}} // relay passthrough exists only on a replica
 	data := map[string]interface{}{
 		"ts":      "2026-06-16T00:00:00Z",
 		"tag":     " ACT",

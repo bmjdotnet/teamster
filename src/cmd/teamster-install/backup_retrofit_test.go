@@ -22,7 +22,7 @@ func TestMergeSettings_BacksUpBeforeWrite(t *testing.T) {
 	extraVars := map[string]string{"TEAMSTER_STORE_DSN": fakeDSN}
 	if err := mergeSettings(path, "/opt/teamster/bin/teamster", "/opt/teamster/lib/scripts/teamster-statusline.sh",
 		"http://localhost:9125/event", dir+"/var", 9125,
-		extraVars, domainConfig{}, modeConfig{}, portConfig{}); err != nil {
+		extraVars, domainConfig{}, modeConfig{}, portConfig{}, false); err != nil {
 		t.Fatalf("mergeSettings: %v", err)
 	}
 
@@ -96,9 +96,9 @@ func TestMergeClaudeMD_BacksUpBeforeWrite(t *testing.T) {
 func TestMergeClaudeMD_NoOpDoesNotBackup(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/CLAUDE.md"
-	// Contains all three markers mergeClaudeMD checks for, so it takes the
-	// early "already fully merged" return and never writes.
-	original := activityProtocol
+	// Already carries the current managed block, so mergeClaudeMD takes the
+	// unchanged early return and never writes.
+	original := managedClaudeMDBlock()
 	if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
 		t.Fatal(err)
 	}

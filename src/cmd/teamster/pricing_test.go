@@ -49,7 +49,8 @@ func countRates(t *testing.T, st store.PricingStore) int {
 
 func TestPricingListDefaultAndFilters(t *testing.T) {
 	st := newPricingTestStore(t)
-	seed := len(store.ModelPricingSeedV1()) + len(store.EmbeddedFallbackSentinelsV1())
+	// The in-effect list omits the closed v73 sonnet-5-5 row and the closed history-correction row.
+	seed := len(store.ModelPricingSeedV1()) + len(store.ModelPricingSeedV2()) + len(store.EmbeddedFallbackSentinelsV1()) - 2
 
 	code, out, errs := runPricingT(t, st, "list")
 	if code != 0 {

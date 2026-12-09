@@ -35,7 +35,7 @@ send-back from review or validate is `phase=iterate`.
 complete when the code compiles and the implementer believes it is correct.
 
 **First action — claim the work unit.** Before touching code, the implementer
-calls `wms_claimWorkUnit('<work unit id>')` — this returns the assignment
+calls `wms_claimWorkUnit(id=<work unit id>)` — this returns the assignment
 brief and transitions the WU to active atomically, and requests a focus
 interval alongside it. The interval open is hookd's, asynchronous and
 best-effort, and can decline (a follow-up nudge then asks for `wms_setFocus`

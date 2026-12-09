@@ -4,8 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/bmjdotnet/teamster/internal/config"
+	"github.com/bmjdotnet/teamster/internal/teamsteryaml"
 	"gopkg.in/yaml.v3"
 )
 
@@ -379,5 +382,304 @@ func TestWriteYAMLConfigPerms0600(t *testing.T) {
 	writeYAMLConfig(yamlParams{basedir: basedir, storeDSN: fakeDSN})
 	if mode := fileMode(t, dest); mode != 0o600 {
 		t.Fatalf("re-install teamster.yaml perms = %o, want 600 (must narrow, not widen)", mode)
+	}
+}
+
+// TestWriteYAMLConfig_UpgradePreservesMailboxSection is the round trip through
+// the real on-disk path: an operator-edited `mailbox:` block (appended by hand
+// to teamster.yaml) must survive writeYAMLConfig's read-merge-marshal, which
+// used to drop it because the schema had no Mailbox field.
+func TestWriteYAMLConfig_UpgradePreservesMailboxSection(t *testing.T) {
+	basedir := t.TempDir()
+	etc := filepath.Join(basedir, "etc")
+	if err := os.MkdirAll(etc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prior := "hookd:\n  mode: systemd\n  port: 9125\nenv: production\nmailbox:\n  purge_grace_seconds: 20\n"
+	if err := os.WriteFile(filepath.Join(etc, "teamster.yaml"), []byte(prior), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeYAMLConfig(yamlParams{basedir: basedir})
+
+	raw, err := os.ReadFile(filepath.Join(etc, "teamster.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got teamsterYAML
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Mailbox.PurgeGraceSeconds != 20 {
+		t.Fatalf("mailbox.purge_grace_seconds = %d after upgrade, want 20\n%s", got.Mailbox.PurgeGraceSeconds, raw)
+	}
+}
+
+// TestBuildYAMLConfig_FreshInstallMailboxDefaults verifies a fresh install
+// writes the default 600 s grace, matching config.Default().
+func TestBuildYAMLConfig_FreshInstallMailboxDefaults(t *testing.T) {
+	got := buildYAMLConfig(yamlParams{basedir: t.TempDir()})
+	if got.Mailbox.PurgeGraceSeconds != config.Default().Mailbox.PurgeGraceSeconds {
+		t.Errorf("fresh install mailbox.purge_grace_seconds = %d, want %d",
+			got.Mailbox.PurgeGraceSeconds, config.Default().Mailbox.PurgeGraceSeconds)
+	}
+}
+
+// TestWriteYAMLConfig_MailboxEnforce: a fresh install writes enforce: warn; an
+// operator's enforce: off survives an upgrade even when the block lacks
+// purge_grace_seconds, and a block that predates enforce gains the default
+// without losing its purge value.
+func TestWriteYAMLConfig_MailboxEnforce(t *testing.T) {
+	if got := buildYAMLConfig(yamlParams{basedir: t.TempDir()}); got.Mailbox.Enforce != config.MailboxEnforceWarn {
+		t.Errorf("fresh install mailbox.enforce = %q, want warn", got.Mailbox.Enforce)
+	}
+	for _, c := range []struct {
+		prior   string
+		purge   int
+		enforce string
+	}{
+		{"mailbox:\n  enforce: \"off\"\n", 600, "off"},
+		{"mailbox:\n  purge_grace_seconds: 20\n", 20, "warn"},
+	} {
+		basedir := t.TempDir()
+		etc := filepath.Join(basedir, "etc")
+		if err := os.MkdirAll(etc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(etc, "teamster.yaml"), []byte("env: production\n"+c.prior), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeYAMLConfig(yamlParams{basedir: basedir})
+		raw, err := os.ReadFile(filepath.Join(etc, "teamster.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got teamsterYAML
+		if err := yaml.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Mailbox.PurgeGraceSeconds != c.purge || got.Mailbox.Enforce != c.enforce {
+			t.Errorf("prior %q: mailbox = %+v, want purge %d enforce %q\n%s", c.prior, got.Mailbox, c.purge, c.enforce, raw)
+		}
+	}
+}
+
+// TestWriteYAMLConfig_UpgradePreservesUnknownKeysAndComments is the general
+// form of the mailbox-section test above: anything the teamsteryaml schema
+// does not model — an unknown top-level key, an unknown nested key under a
+// known section, an appended backup: block, and the operator's comments —
+// must survive an upgrade install, while the known values the installer
+// computes still land.
+func TestWriteYAMLConfig_UpgradePreservesUnknownKeysAndComments(t *testing.T) {
+	basedir := t.TempDir()
+	etc := filepath.Join(basedir, "etc")
+	if err := os.MkdirAll(etc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prior := `# tuned by hand on this host
+hookd:
+    mode: systemd
+    port: 9125 # keep: other hosts point here
+    trace_requests: true
+store:
+    mode: managed
+    dsn: u:p@tcp(db:3306)/teamster
+env: production
+log_level: debug
+mailbox:
+    purge_grace_seconds: 20
+backup:
+    backup_dir: /srv/backups
+    schedule: 6h
+`
+	path := filepath.Join(etc, "teamster.yaml")
+	if err := os.WriteFile(path, []byte(prior), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeYAMLConfig(yamlParams{basedir: basedir, hookdPort: 9200, env: "staging"})
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(raw)
+	var doc map[string]interface{}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("rewritten teamster.yaml is not valid yaml: %v\n%s", err, out)
+	}
+
+	if doc["log_level"] != "debug" {
+		t.Errorf("unknown top-level key log_level dropped: %v\n%s", doc["log_level"], out)
+	}
+	if backup, _ := doc["backup"].(map[string]interface{}); backup["schedule"] != "6h" {
+		t.Errorf("appended backup: block dropped or altered: %v\n%s", doc["backup"], out)
+	}
+	hookd := doc["hookd"].(map[string]interface{})
+	if hookd["trace_requests"] != true {
+		t.Errorf("unknown nested key hookd.trace_requests dropped: %v\n%s", hookd, out)
+	}
+	if hookd["port"] != 9200 {
+		t.Errorf("hookd.port = %v, want the flag value 9200\n%s", hookd["port"], out)
+	}
+	if doc["env"] != "staging" {
+		t.Errorf("env = %v, want the flag value staging\n%s", doc["env"], out)
+	}
+	if mb, _ := doc["mailbox"].(map[string]interface{}); mb["purge_grace_seconds"] != 20 {
+		t.Errorf("mailbox.purge_grace_seconds = %v, want 20 (8e8cf92 behaviour)\n%s", mb["purge_grace_seconds"], out)
+	}
+	for _, c := range []string{"# tuned by hand on this host", "# keep: other hosts point here"} {
+		if !strings.Contains(out, c) {
+			t.Errorf("comment %q lost\n%s", c, out)
+		}
+	}
+	if strings.Index(out, "hookd:") > strings.Index(out, "store:") {
+		t.Errorf("prior section order not kept\n%s", out)
+	}
+
+	// The runtime loader must still read the result.
+	var typed teamsterYAML
+	if err := yaml.Unmarshal(raw, &typed); err != nil {
+		t.Fatalf("typed re-read failed: %v\n%s", err, out)
+	}
+	if typed.Hookd.Port != 9200 || typed.Env != "staging" || typed.Store.DSN != "u:p@tcp(db:3306)/teamster" {
+		t.Errorf("typed re-read = %+v", typed)
+	}
+}
+
+// TestWriteYAMLConfig_FreshInstallStillWritesFullSchema guards the fresh path:
+// with no prior file the merge degenerates to the plain marshal.
+func TestWriteYAMLConfig_FreshInstallStillWritesFullSchema(t *testing.T) {
+	basedir := t.TempDir()
+	writeYAMLConfig(yamlParams{basedir: basedir})
+	raw, err := os.ReadFile(filepath.Join(basedir, "etc", "teamster.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var typed teamsterYAML
+	if err := yaml.Unmarshal(raw, &typed); err != nil {
+		t.Fatal(err)
+	}
+	if typed.Hookd.Port != 9125 || typed.Mailbox.PurgeGraceSeconds != 600 || len(typed.Tags) == 0 {
+		t.Errorf("fresh install schema incomplete: %+v", typed)
+	}
+}
+
+// TestWriteYAMLConfig_UpgradeKeepsHandSetKnownKeys: known keys are
+// authoritative from the struct the installer builds, so a known value the
+// operator set by hand and no flag touches must be carried forward by
+// buildYAMLConfig or the merge would delete it. clone.forbidden_basedirs is
+// the one section that was previously read but never written back.
+func TestWriteYAMLConfig_UpgradeKeepsHandSetKnownKeys(t *testing.T) {
+	basedir := t.TempDir()
+	etc := filepath.Join(basedir, "etc")
+	if err := os.MkdirAll(etc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prior := `hookd:
+    mode: supervisor
+    port: 9311
+store:
+    mode: external
+    dsn: u:p@tcp(db:3306)/teamster
+relay:
+    mode: install
+    target: http://hub:9125/event
+    repl_push_remote: admin@replica
+env: staging
+clone:
+    forbidden_basedirs:
+        - /mnt/shared
+        - /srv/shared
+review-sweep:
+    enabled: true
+    older_than: 24h
+    abandon_after: 48h
+    confirm: true
+    notify_hookd: false
+mailbox:
+    purge_grace_seconds: 20
+`
+	path := filepath.Join(etc, "teamster.yaml")
+	if err := os.WriteFile(path, []byte(prior), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeYAMLConfig(yamlParams{basedir: basedir})
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got teamsterYAML
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("re-read: %v\n%s", err, raw)
+	}
+	if !reflect.DeepEqual(got.Clone.ForbiddenBasedirs, []string{"/mnt/shared", "/srv/shared"}) {
+		t.Errorf("clone.forbidden_basedirs = %v, want the hand-set list\n%s", got.Clone.ForbiddenBasedirs, raw)
+	}
+	if got.Relay != (yamlRelay{Mode: "install", Target: "http://hub:9125/event", ReplPushRemote: "admin@replica"}) {
+		t.Errorf("relay = %+v, want the prior values\n%s", got.Relay, raw)
+	}
+	if got.Hookd != (yamlHookd{Mode: "supervisor", Port: 9311}) || got.Store.Mode != "external" || got.Env != "staging" {
+		t.Errorf("hand-set service values not carried: hookd=%+v store=%+v env=%q", got.Hookd, got.Store, got.Env)
+	}
+	if got.ReviewSweep.NotifyHookd == nil || *got.ReviewSweep.NotifyHookd || !got.ReviewSweep.Confirm {
+		t.Errorf("review-sweep = %+v, want the hand-set values incl. notify_hookd: false", got.ReviewSweep)
+	}
+	if got.Mailbox.PurgeGraceSeconds != 20 {
+		t.Errorf("mailbox.purge_grace_seconds = %d", got.Mailbox.PurgeGraceSeconds)
+	}
+}
+
+// TestWriteYAMLConfig_FlagOverridesHandSetKnownKey: when a flag IS passed the
+// typed value wins over the prior file, which is the authority rule from the
+// other side.
+func TestWriteYAMLConfig_FlagOverridesHandSetKnownKey(t *testing.T) {
+	basedir := t.TempDir()
+	etc := filepath.Join(basedir, "etc")
+	if err := os.MkdirAll(etc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prior := "hookd:\n    mode: supervisor\n    port: 9311\nrelay:\n    mode: install\n    target: http://old:9125/event\n"
+	path := filepath.Join(etc, "teamster.yaml")
+	if err := os.WriteFile(path, []byte(prior), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeYAMLConfig(yamlParams{basedir: basedir, hookdMode: "systemd", relayTarget: "http://new:9125/event"})
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got teamsterYAML
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Hookd.Mode != "systemd" || got.Hookd.Port != 9311 {
+		t.Errorf("hookd = %+v, want mode from the flag and port from the prior file", got.Hookd)
+	}
+	if got.Relay.Target != "http://new:9125/event" {
+		t.Errorf("relay.target = %q, want the flag value", got.Relay.Target)
+	}
+}
+
+// TestBuildYAMLConfig_CarriesCloneForbiddenBasedirsOnUpgrade names the bug the
+// known-key rule exposed: buildYAMLConfig read clone.forbidden_basedirs into
+// prior but never wrote it back, so every upgrade dropped the operator's
+// list. It must round-trip like every other known section.
+func TestBuildYAMLConfig_CarriesCloneForbiddenBasedirsOnUpgrade(t *testing.T) {
+	basedir := t.TempDir()
+	writePriorYAML(t, basedir, teamsterYAML{
+		Hookd: yamlHookd{Mode: "systemd", Port: 9125},
+		Clone: teamsteryaml.Clone{ForbiddenBasedirs: []string{"/mnt/shared", "/srv/shared"}},
+	})
+	got := buildYAMLConfig(yamlParams{basedir: basedir})
+	if !reflect.DeepEqual(got.Clone.ForbiddenBasedirs, []string{"/mnt/shared", "/srv/shared"}) {
+		t.Fatalf("clone.forbidden_basedirs = %v after upgrade, want the prior list", got.Clone.ForbiddenBasedirs)
+	}
+	if fresh := buildYAMLConfig(yamlParams{basedir: t.TempDir()}); len(fresh.Clone.ForbiddenBasedirs) != 0 {
+		t.Errorf("fresh install should not invent forbidden_basedirs: %v", fresh.Clone.ForbiddenBasedirs)
 	}
 }

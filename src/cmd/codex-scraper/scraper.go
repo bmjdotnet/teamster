@@ -91,7 +91,7 @@ type cursorEntry struct {
 	Seq        int64  `json:"seq"`
 	SessionID  string `json:"session_id"`
 	ThreadID   string `json:"thread_id"`
-	AgentName  string `json:"agent_name"`         // subagentName() ("@"+nickname||role||id[:8], whitespace -> "-") for a subagent thread, else ""
+	AgentName  string `json:"agent_name"`         // subagentName() ("@"+nickname||role||id[-8:], whitespace -> "-") for a subagent thread, else ""
 	Subagent   bool   `json:"subagent,omitempty"` // parent_thread_id set or thread_source=="subagent"
 	Cwd        string `json:"cwd"`
 	Originator string `json:"originator"`
@@ -99,6 +99,18 @@ type cursorEntry struct {
 	Model      string `json:"model"` // last-known model, updated per turn_context
 
 	SeenUsageRecord bool `json:"seen_usage_record,omitempty"`
+
+	// Guardian marks a Codex 0.174.0 auto-review thread (thread_source ==
+	// "guardian_review"): its own rollout file, no session of its own. Its
+	// rows are booked under the parent thread's agent_name and model,
+	// resolved per row from the parent's cursor (guardianBooking), never
+	// from this file (whose every model field is the codex-auto-review
+	// sentinel). ParentThreadID is the thread to resolve.
+	Guardian       bool   `json:"guardian,omitempty"`
+	ParentThreadID string `json:"parent_thread_id,omitempty"`
+	// IdentityV2 marks a cursor that has had the guardian/name rules applied;
+	// one saved before them is re-derived once from the file's first line.
+	IdentityV2 bool `json:"identity_v2,omitempty"`
 
 	// PendingRegistration is set whenever the session identity changes and
 	// cleared only after hookd accepts the sessions upsert. Persisted so a
@@ -141,6 +153,7 @@ type telemetryRow struct {
 	OutputTokens          int64   `json:"output_tokens"`
 	CacheReadTokens       int64   `json:"cache_read_tokens"`
 	CacheWriteTokens      int64   `json:"cache_write_tokens"`
+	CacheWrite5m          int64   `json:"cache_write_5m"`
 	CostUSD               float64 `json:"cost_usd"`
 	RateID                int64   `json:"rate_id,omitempty"`
 	Timestamp             string  `json:"timestamp"`
@@ -160,6 +173,9 @@ type scraper struct {
 	username     string
 	roots        []string // directories walked for *.jsonl (sessions/ + archived_sessions/)
 	cursorPath   string
+	// guardianWarned dedupes the "waits for its parent" warning within one run
+	// (each oneshot run warns again while a guardian is still waiting).
+	guardianWarned map[string]bool
 	dryRun       bool
 	cursors      map[string]*cursorEntry
 	st           sessionUpserter // nil-able: session upsert is skipped (logged) when unset
@@ -168,6 +184,12 @@ type scraper struct {
 // errPostFailed marks a telemetry POST failure so processFile stops advancing
 // the cursor past the unsent row.
 var errPostFailed = fmt.Errorf("telemetry post failed")
+
+// errGuardianWait marks a guardian_review row that cannot be booked yet: its
+// parent thread's cursor is unknown or has no model. processFile stops at the
+// row exactly as for errPostFailed (the offset does not advance past it) but
+// returns no error: it is an expected, logged-once wait, not a failure.
+var errGuardianWait = fmt.Errorf("guardian parent not known yet")
 
 // discoverFiles walks every configured root for *.jsonl files. Missing roots
 // are skipped silently (a fresh CODEX_HOME may not have archived_sessions/
@@ -199,12 +221,28 @@ func (s *scraper) discoverFiles() []string {
 func (s *scraper) poll(ctx context.Context) error {
 	files := s.discoverFiles()
 
+	// Migrate every old cursor before any file is processed, so a guardian
+	// scanned before its parent never reads the parent's un-migrated name.
+	for _, path := range files {
+		if c := s.cursors[path]; c != nil && c.Offset > 0 && !c.IdentityV2 {
+			migrateIdentity(path, c)
+		}
+	}
 	for _, path := range files {
 		if ctx.Err() != nil {
 			break
 		}
 		if err := s.processFile(ctx, path); err != nil {
 			slog.Error("process file error", "path", path, "error", err)
+		}
+	}
+	// A guardian file sorted before its parent's waited above; the parent's
+	// cursor exists now, so give those files one more pass in the same poll.
+	for _, path := range files {
+		if c := s.cursors[path]; c != nil && c.Guardian && ctx.Err() == nil {
+			if err := s.processFile(ctx, path); err != nil {
+				slog.Error("process file error", "path", path, "error", err)
+			}
 		}
 	}
 
@@ -235,6 +273,9 @@ func (s *scraper) processFile(ctx context.Context, path string) error {
 	// Codex-side event whose exact on-disk effect isn't guaranteed forever).
 	if fi.Size() < cursor.Offset {
 		*cursor = cursorEntry{}
+	}
+	if cursor.Offset > 0 && !cursor.IdentityV2 {
+		migrateIdentity(path, cursor)
 	}
 
 	if fi.Size() == cursor.Offset {
@@ -287,10 +328,13 @@ func (s *scraper) processFile(ctx context.Context, path string) error {
 				cursor.dirty = false
 			}
 			if err != nil {
-				if err == errPostFailed {
+				if err == errPostFailed || err == errGuardianWait {
 					// Stop here; do not advance past this unsent row. It will
 					// be retried from this offset on the next poll.
 					cursor.Offset = newOffset
+					if err == errGuardianWait {
+						return nil
+					}
 					return err
 				}
 				slog.Debug("skipping unparseable rollout line", "path", path, "error", err)
@@ -321,8 +365,10 @@ func (s *scraper) flushPendingRegistration(ctx context.Context, cursor *cursorEn
 const identityWS = " \t\n\r\f\v"
 
 // subagentName derives the agent_name for a subagent thread: "@" + nickname,
-// falling back to role, then the first 8 chars of the thread id. Each
-// candidate is trimmed before falling back; whitespace runs collapse to "-".
+// falling back to role, then the LAST 8 chars of the thread id (the random
+// tail of a UUIDv7; the first 8 are a millisecond timestamp, so threads
+// started seconds apart shared a prefix). Each candidate is trimmed before
+// falling back; whitespace runs collapse to "-".
 func subagentName(p sessionMetaPayload) string {
 	name := strings.Trim(p.AgentNickname, identityWS)
 	if name == "" {
@@ -331,7 +377,7 @@ func subagentName(p sessionMetaPayload) string {
 	if name == "" {
 		name = p.ID
 		if len(name) > 8 {
-			name = name[:8]
+			name = name[len(name)-8:]
 		}
 	}
 	parts := strings.FieldsFunc(name, func(r rune) bool { return strings.ContainsRune(identityWS, r) })
@@ -362,14 +408,24 @@ func (s *scraper) processLine(ctx context.Context, raw []byte, cursor *cursorEnt
 				cursor.SessionID = p.ID
 			}
 			cursor.Subagent = p.ParentThreadID != "" || p.ThreadSource == "subagent"
+			cursor.IdentityV2 = true
+			cursor.ParentThreadID = p.ParentThreadID
+			cursor.Cwd = p.Cwd
+			cursor.Originator = p.Originator
+			cursor.CliVersion = p.CliVersion
+			if p.ThreadSource == "guardian_review" {
+				// No session of its own: nothing to register (dirty stays
+				// false); rows resolve their identity per row.
+				cursor.Guardian = true
+				cursor.AgentName = ""
+				return nil
+			}
+			cursor.Guardian = false
 			if cursor.Subagent {
 				cursor.AgentName = subagentName(p)
 			} else {
 				cursor.AgentName = ""
 			}
-			cursor.Cwd = p.Cwd
-			cursor.Originator = p.Originator
-			cursor.CliVersion = p.CliVersion
 			cursor.dirty = true
 		}
 
@@ -387,7 +443,7 @@ func (s *scraper) processLine(ctx context.Context, raw []byte, cursor *cursorEnt
 		// which is a much better cost approximation for that turn.
 		if p.Model != "" && p.Model != "codex-auto-review" && p.Model != cursor.Model {
 			cursor.Model = p.Model
-			cursor.dirty = true
+			cursor.dirty = !cursor.Guardian
 		}
 
 	case "event_msg":
@@ -460,6 +516,13 @@ func (s *scraper) processLine(ctx context.Context, raw []byte, cursor *cursorEnt
 // This differs from Claude Code's transcript semantics, where input_tokens
 // already excludes cache reads — do not copy that assumption here.
 func (s *scraper) emitLedgerRow(ctx context.Context, timestamp string, u tokenUsage, cursor *cursorEntry) error {
+	agentName, model := cursor.AgentName, cursor.Model
+	if cursor.Guardian {
+		var ok bool
+		if agentName, model, ok = s.guardianBooking(cursor); !ok {
+			return errGuardianWait
+		}
+	}
 	seq := cursor.Seq
 	cursor.Seq++
 
@@ -495,7 +558,7 @@ func (s *scraper) emitLedgerRow(ctx context.Context, timestamp string, u tokenUs
 		}
 	}
 
-	priced := s.resolver.Price(ctx, store.RateRuntimeCodex, cursor.Model, ts, pricing.Tokens{
+	priced := s.resolver.Price(ctx, store.RateRuntimeCodex, model, ts, pricing.Tokens{
 		Input:        uncachedInput,
 		Output:       u.OutputTokens,
 		CacheRead:    u.CachedInputTokens,
@@ -510,14 +573,15 @@ func (s *scraper) emitLedgerRow(ctx context.Context, timestamp string, u tokenUs
 	row := telemetryRow{
 		MessageID:             messageID,
 		SessionID:             cursor.SessionID,
-		AgentName:             cursor.AgentName, // "" for direct/parent spend, "@"+nickname for a subagent thread
+		AgentName:             agentName, // "" for direct/parent spend, "@"+nickname for a subagent thread; a guardian's rows carry its parent's
 		Host:                  s.host,
 		Username:              s.username,
-		Model:                 cursor.Model,
+		Model:                 model, // a guardian's rows are priced at its parent thread's model
 		InputTokens:           uncachedInput,
 		OutputTokens:          u.OutputTokens,
 		CacheReadTokens:       u.CachedInputTokens,
 		CacheWriteTokens:      u.CacheWriteInputTokens,
+		CacheWrite5m:          u.CacheWriteInputTokens, // OpenAI has no TTL split; priced and recomputed in the 5m bucket
 		CostUSD:               costUSD,
 		RateID:                rateID,
 		Timestamp:             ts.UTC().Format(time.RFC3339Nano),
@@ -539,6 +603,71 @@ func (s *scraper) emitLedgerRow(ctx context.Context, timestamp string, u tokenUs
 		return errPostFailed
 	}
 	return nil
+}
+
+// guardianBooking returns the agent_name and model a guardian_review thread's
+// rows are booked under: its parent thread's, read from the parent's cursor
+// (the parent's file is usually scanned earlier in the same poll). ok is false
+// until the parent is known AND has a model: the caller waits rather than
+// booking under a guessed name. The model is the parent's latest, an estimate
+// of what the guardian ran (its own rollout only ever names the sentinel).
+func (s *scraper) guardianBooking(cursor *cursorEntry) (agentName, model string, ok bool) {
+	var parent *cursorEntry
+	for _, c := range s.cursors {
+		// a thread seen under two paths (sessions -> archived_sessions): the further-read cursor wins
+		if c != nil && !c.Guardian && c.ThreadID == cursor.ParentThreadID && c.ThreadID != "" &&
+			(parent == nil || c.Offset > parent.Offset) {
+			parent = c
+		}
+	}
+	if parent == nil || parent.Model == "" {
+		if !s.guardianWarned[cursor.ThreadID] {
+			if s.guardianWarned == nil {
+				s.guardianWarned = map[string]bool{}
+			}
+			s.guardianWarned[cursor.ThreadID] = true
+			slog.Warn("guardian_review thread waits for its parent (not scanned yet, or no model yet); its usage is not booked until then",
+				"thread", cursor.ThreadID, "parent", cursor.ParentThreadID)
+		}
+		return "", "", false
+	}
+	return parent.AgentName, parent.Model, true
+}
+
+// migrateIdentity re-derives the guardian flag and nameless-subagent name
+// once for a cursor saved before those rules: its offset is past session_meta,
+// so the first line is re-read. Rows already booked are left to the backfill.
+func migrateIdentity(path string, cursor *cursorEntry) {
+	cursor.IdentityV2 = true
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close() //nolint:errcheck
+	first, err := bufio.NewReaderSize(f, 64*1024).ReadBytes('\n')
+	if err != nil {
+		return
+	}
+	var env envelope
+	if json.Unmarshal(first, &env) != nil || env.Type != "session_meta" {
+		return
+	}
+	var p sessionMetaPayload
+	if json.Unmarshal(env.Payload, &p) != nil || p.ID == "" {
+		return
+	}
+	cursor.ParentThreadID = p.ParentThreadID
+	switch {
+	case p.ThreadSource == "guardian_review":
+		cursor.Guardian = true
+		cursor.AgentName = ""
+		cursor.PendingRegistration = false
+	case cursor.Subagent:
+		if name := subagentName(p); name != cursor.AgentName {
+			cursor.AgentName = name
+			cursor.PendingRegistration = true // post /session for the new name
+		}
+	}
 }
 
 func (s *scraper) postTelemetry(row telemetryRow) error {

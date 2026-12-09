@@ -13,11 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/bmjdotnet/teamster/internal/agenthealth/sanitize"
 	"github.com/bmjdotnet/teamster/internal/redact"
 )
 
@@ -43,17 +45,26 @@ const ACTIVITY_INSTRUCTION = "Before starting work this turn, call reportActivit
 // Leading "\n\n" so ACTIVITY_INSTRUCTION + TEAM_DISPATCH_INSTRUCTION is
 // byte-identical to the pre-split string.
 const TEAM_DISPATCH_INSTRUCTION = "\n\n" +
-	"When dispatching parallel work, spawn named teammates (give each a `name` for addressability) " +
-	"and route follow-up tasks to existing idle teammates via SendMessage — " +
-	"do not spawn replacements. Teammates collaborate directly: @tester messages @store about a " +
-	"bug, @store fixes, @tester re-tests. The lead monitors but does not relay. Keep all " +
-	"teammates alive until the human operator reviews and accepts the work."
+	"When dispatching parallel work, spawn named teammates, giving each a `name` for addressability drawn from the code or component it owns, not a role. " +
+	"Route follow-up work by affinity: prefer an existing idle teammate that already holds the context, and spawn a new one only when none does. " +
+	"Content for a teammate goes in `mailbox_queue(to, body)`, which stores it but cannot always wake the recipient: send a SendMessage only when the result returns a `poke`, and then only that poke, copied verbatim (a decorated poke is not recognised), never content; otherwise send nothing, and the mail arrives by a wake or at the recipient's next check-in. Keep substance in the mailbox, not in your turn result: Claude Code truncates long turn results, while a mailbox body holds 32768 bytes, so end a turn that queued mail with a short result that points at it. " +
+	"Teammates message each other the same way, and the lead monitors but does not relay. " +
+	"Idle teammates keep their context and resume when woken, on their next turn, not instantly. " +
+	"Keep all teammates alive until the human operator reviews and accepts the work. " +
+	"Verify autonomously: build, test and exercise the result before presenting it as done."
+
+// BOOTSTRAP_NUDGE is appended on UserPromptSubmit when neither solo mode nor a
+// team config is present.
+const BOOTSTRAP_NUDGE = "\n\nNo Teamster session is active. Run /teamster:start to set up WMS " +
+	"tracking and the dispatch protocol before starting work."
 
 // TOOL_TAGS maps tool names to their display category tag.
 var TOOL_TAGS = map[string]string{
 	"Read": "READ", "Grep": "READ", "Glob": "READ",
 	"Edit": "EDIT", "Write": "EDIT", "NotebookEdit": "EDIT",
 	"Bash":        " ACT",
+	"PowerShell":  " ACT",
+	"apply_patch": "EDIT",
 	"Agent":       "TEAM",
 	"SendMessage": "COMM",
 	"TaskCreate":  "TASK", "TaskUpdate": "TASK",
@@ -62,6 +73,63 @@ var TOOL_TAGS = map[string]string{
 	"WebSearch":       " WEB", "WebFetch": " WEB",
 	"Monitor":       "EXEC",
 	"EnterPlanMode": "PLAN", "ExitPlanMode": "PLAN",
+
+	"Skill":    " ACT",
+	"TaskStop": "TASK",
+
+	"SubagentHandback": "TEAM",
+
+	"spawn_agent": "TEAM", "collaborationspawn_agent": "TEAM",
+	"collaborationwait_agent": "TEAM", "collaborationlist_agents": "TEAM",
+	"collaborationinterrupt_agent": "TEAM",
+	"collaborationsend_message":    "COMM", "collaborationfollowup_task": "COMM",
+	"request_user_input_async": " ASK",
+	"view_image":               "READ",
+	"update_plan":              "TASK",
+	"write_stdin":              "EXEC",
+
+	"send_message_to_user_async": "COMM",
+	"clockcurr_time":             "READ",
+	"webrun":                     " WEB",
+}
+
+// isShellTool reports whether toolName is a built-in shell tool that takes a
+// command and an optional description: Bash everywhere, PowerShell on native
+// Windows Claude Code.
+func isShellTool(toolName string) bool {
+	return toolName == "Bash" || toolName == "PowerShell"
+}
+
+// firstLine returns the first non-blank line of s, cut to max runes.
+func firstLine(s string, max int) string {
+	for _, l := range strings.Split(s, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if r := []rune(l); len(r) > max {
+			return string(r[:max])
+		}
+		return l
+	}
+	return ""
+}
+
+// patchTargets lists the file paths named by an apply_patch envelope's
+// "*** Add/Update/Delete File:" headers, in order.
+func patchTargets(patch string) []string {
+	var paths []string
+	for _, l := range strings.Split(patch, "\n") {
+		l = strings.TrimSpace(l)
+		for _, p := range []string{"*** Add File: ", "*** Update File: ", "*** Delete File: "} {
+			if strings.HasPrefix(l, p) {
+				if t := strings.TrimSpace(strings.TrimPrefix(l, p)); t != "" {
+					paths = append(paths, t)
+				}
+			}
+		}
+	}
+	return paths
 }
 
 // HookEvent represents the JSON payload Claude Code sends to the hook client.
@@ -148,7 +216,7 @@ func GetToolTarget(toolName string, toolInput interface{}) ToolResult {
 	}
 
 	switch toolName {
-	case "Bash":
+	case "Bash", "PowerShell":
 		raw := strVal("command")
 		desc := strVal("description")
 		if desc != "" {
@@ -171,6 +239,114 @@ func GetToolTarget(toolName string, toolInput interface{}) ToolResult {
 			return ToolResult{Type: "bash_exec_only", Command: raw}
 		}
 		return ToolResult{Type: "plain"}
+
+	case "apply_patch":
+		files := patchTargets(strVal("command"))
+		switch len(files) {
+		case 0:
+			return ToolResult{Type: "plain", Display: "Patching files"}
+		case 1:
+			return ToolResult{Type: "plain", Display: "Editing __" + basename(files[0]) + "__"}
+		}
+		return ToolResult{Type: "plain", Display: "Editing __" + basename(files[0]) + "__ and " + strconv.Itoa(len(files)-1) + " more"}
+
+	case "Skill":
+		if name := firstOf("skill", "name"); name != "" {
+			return ToolResult{Type: "plain", Display: "Invoking skill __" + name + "__"}
+		}
+		return ToolResult{Type: "plain", Display: "Invoking skill"}
+
+	case "TaskStop":
+		if id := firstOf("task_id", "taskId", "shell_id"); id != "" {
+			return ToolResult{Type: "plain", Display: "Stopping task " + id}
+		}
+		return ToolResult{Type: "plain", Display: "Stopping task"}
+
+	case "SubagentHandback":
+		if msg := firstLine(redact.Redact(strVal("message")), 256); msg != "" {
+			return ToolResult{Type: "plain", Display: "Handing back: " + msg}
+		}
+		return ToolResult{Type: "plain", Display: "Handing back to spawner"}
+
+	case "spawn_agent", "collaborationspawn_agent":
+		name := firstOf("task_name", "agent_type")
+		model := strVal("model")
+		modelTag := ""
+		if model != "" {
+			modelTag = " <" + model + ">"
+		}
+		msg := firstLine(redact.Redact(strVal("message")), 256)
+		raw := msg
+		if name != "" {
+			raw = "Spawning @" + name + modelTag
+			if msg != "" {
+				raw += ": " + msg
+			}
+		}
+		return ToolResult{Type: "plain", Display: raw}
+
+	case "collaborationsend_message", "collaborationfollowup_task":
+		to := strVal("target")
+		msg := firstLine(redact.Redact(strVal("message")), 256)
+		switch {
+		case to != "" && msg != "":
+			return ToolResult{Type: "plain", Display: "@" + to + ": " + msg}
+		case to != "":
+			return ToolResult{Type: "plain", Display: "@" + to}
+		}
+		return ToolResult{Type: "plain", Display: msg}
+
+	case "send_message_to_user_async":
+		if msg := firstLine(redact.Redact(firstOf("message", "text", "content")), 256); msg != "" {
+			return ToolResult{Type: "plain", Display: "To user: " + msg}
+		}
+		return ToolResult{Type: "plain", Display: "Messaging user"}
+
+	case "clockcurr_time":
+		return ToolResult{Type: "plain", Display: "Checking the time"}
+
+	case "webrun":
+		return ToolResult{Type: "plain", Display: "Browsing the web"}
+
+	case "collaborationwait_agent":
+		return ToolResult{Type: "plain", Display: "Waiting for agents"}
+
+	case "collaborationlist_agents":
+		return ToolResult{Type: "plain", Display: "Listing agents"}
+
+	case "collaborationinterrupt_agent":
+		if to := strVal("target"); to != "" {
+			return ToolResult{Type: "plain", Display: "Interrupting @" + to}
+		}
+		return ToolResult{Type: "plain", Display: "Interrupting agent"}
+
+	case "view_image":
+		if p := basename(firstOf("path", "file_path")); p != "" {
+			return ToolResult{Type: "plain", Display: "Reading __" + p + "__"}
+		}
+		return ToolResult{Type: "plain", Display: "Reading image"}
+
+	case "update_plan":
+		explanation := firstLine(strVal("explanation"), 256)
+		steps, _ := m["plan"].([]interface{})
+		switch {
+		case explanation != "":
+			return ToolResult{Type: "plain", Display: "Updating plan: " + explanation}
+		case len(steps) > 0:
+			return ToolResult{Type: "plain", Display: "Updating plan (" + strconv.Itoa(len(steps)) + " steps)"}
+		}
+		return ToolResult{Type: "plain", Display: "Updating plan"}
+
+	case "write_stdin":
+		switch id := m["session_id"].(type) {
+		case float64:
+			return ToolResult{Type: "plain", Display: "Writing to session " + strconv.Itoa(int(id))}
+		case string:
+			if id != "" {
+				return ToolResult{Type: "plain", Display: "Writing to session " + id}
+			}
+		}
+		return ToolResult{Type: "plain", Display: "Writing to session"}
 
 	case "Read":
 		raw := firstOf("file_path", "path")
@@ -297,7 +473,7 @@ func GetToolTarget(toolName string, toolInput interface{}) ToolResult {
 		}
 		return ToolResult{Type: "plain", Display: "Monitoring"}
 
-	case "AskUserQuestion":
+	case "AskUserQuestion", "request_user_input_async":
 		// questions is an array; extract the first entry's question/header text.
 		var qText string
 		if qs, ok := m["questions"].([]interface{}); ok && len(qs) > 0 {
@@ -375,6 +551,16 @@ func ProcessEvent(event HookEvent, rawData map[string]interface{}, serverURL, de
 	} else if event.TeammateName != "" {
 		rawData["_agent_name"] = "@" + event.TeammateName
 	}
+	applyParentIdentity(event, sessionID, dedupDir, rawData)
+	if pid, ok := ownerPID(); ok {
+		rawData["_claude_pid"] = pid
+	}
+	// Capability marker: this client prints a Stop-block. hookd blocks only when
+	// it is present, so a payload-supplied value is never trusted on other events.
+	delete(rawData, "_stop_block")
+	if event.HookEventName == "Stop" {
+		rawData["_stop_block"] = 1
+	}
 
 	rawData["_host"] = getHostID()
 	rawData["_session_id"] = sessionID
@@ -392,6 +578,10 @@ func ProcessEvent(event HookEvent, rawData map[string]interface{}, serverURL, de
 		}
 	} else if model := getModel(); model != "" {
 		rawData["_model"] = model
+	}
+
+	if mode := readModeMarker(sessionID, dedupDir); mode != "" {
+		rawData["_mode"] = mode
 	}
 
 	hookEvent := event.HookEventName
@@ -451,8 +641,8 @@ func ProcessEvent(event HookEvent, rawData map[string]interface{}, serverURL, de
 			}
 			// All other WMS MCP tools: fall through to POST with no tool fields.
 
-		} else if toolName == "ToolSearch" {
-			// skip plumbing tool
+		} else if toolName == "ToolSearch" || toolName == "tool_search" || toolName == "" {
+			// skip plumbing tool and nameless events
 
 		} else {
 			isTeammate := event.AgentType != ""
@@ -494,7 +684,7 @@ func ProcessEvent(event HookEvent, rawData map[string]interface{}, serverURL, de
 
 			} else {
 				shouldEmit := hookEvent == "PreToolUse" ||
-					(hookEvent == "PostToolUse" && toolName != "Bash" && !isTeammate)
+					(hookEvent == "PostToolUse" && !isShellTool(toolName) && !isTeammate)
 
 				if shouldEmit {
 					result := GetToolTarget(toolName, toolInput)
@@ -594,6 +784,10 @@ func ProcessEvent(event HookEvent, rawData map[string]interface{}, serverURL, de
 		// model alias (e.g. "haiku") when the child transcript has no
 		// assistant turn yet — SubagentStart fires before the first response
 		// lands.
+		// When neither child source answers, _model is dropped rather than
+		// left as the parent's: hookd records SubagentStart's _model on the
+		// child's roster row.
+		delete(rawData, "_model")
 		if event.AgentID != "" && event.TranscriptPath != "" {
 			childDir := strings.TrimSuffix(event.TranscriptPath, ".jsonl")
 			childBase := filepath.Join(childDir, "subagents", "agent-"+event.AgentID)
@@ -648,6 +842,15 @@ func ProcessEvent(event HookEvent, rawData map[string]interface{}, serverURL, de
 		rawData["_tool_display"] = display
 	}
 
+	if hookEvent == "PostToolUse" && event.ToolName == "Agent" {
+		if st, id := agentSpawnOutcome(event.ToolResponse); st != "" {
+			rawData["_agent_spawn_status"] = st
+			if id != "" {
+				rawData["_agent_spawn_id"] = id
+			}
+		}
+	}
+
 	// Strip large fields that hookd's buildRecord never persists. Without this,
 	// PostToolUse events with big tool_response exceed hookd's 1MB body limit,
 	// the JSON gets truncated by io.LimitReader, and the event is rejected 400.
@@ -659,6 +862,10 @@ func ProcessEvent(event HookEvent, rawData map[string]interface{}, serverURL, de
 	evResp := postEvent(rawData, serverURL)
 
 	switch hookEvent {
+	case "Stop":
+		if evResp != nil && evResp.Decision == "block" && evResp.Reason != "" {
+			return stopBlockOutput(evResp.Reason)
+		}
 	case "UserPromptSubmit":
 		ctx := ACTIVITY_INSTRUCTION
 		// Gate (a): the team-dispatch mandate is suppressed in solo mode.
@@ -667,30 +874,41 @@ func ProcessEvent(event HookEvent, rawData map[string]interface{}, serverURL, de
 		}
 		// Gate (b): the bootstrap nudge is suppressed in solo mode.
 		if !effectiveSolo && !hasTeam() {
-			ctx += "\n\nNo Teamster session is active. Run /teamster:start to set up WMS " +
-				"tracking and the dispatch protocol before starting work."
+			ctx += BOOTSTRAP_NUDGE
 		}
-		out, _ := json.Marshal(map[string]interface{}{
-			"hookSpecificOutput": map[string]interface{}{
-				"hookEventName":     "UserPromptSubmit",
-				"additionalContext": ctx,
-			},
-		})
-		return string(out)
+		return contextOutput("UserPromptSubmit", ctx)
 	case "PreToolUse":
-		// Focus-absent nudge: pass through additionalContext from hookd when the
-		// agent has no open WMS focus interval.
+		// Pass through hookd's additionalContext (focus, mailbox and other
+		// nudges) unchanged.
 		if evResp != nil && evResp.AdditionalContext != "" {
-			out, _ := json.Marshal(map[string]interface{}{
-				"hookSpecificOutput": map[string]interface{}{
-					"hookEventName":     "PreToolUse",
-					"additionalContext": evResp.AdditionalContext,
-				},
-			})
-			return string(out)
+			return contextOutput("PreToolUse", evResp.AdditionalContext)
 		}
 	}
 	return ""
+}
+
+// contextOutput is the hook stdout that hands Claude Code additionalContext.
+// skel/lib/hook/teamster.py's _context_output must produce the same bytes;
+// testdata/context_output_parity.json pins both.
+func contextOutput(hookEventName, ctx string) string {
+	out, _ := json.Marshal(map[string]interface{}{
+		"hookSpecificOutput": map[string]interface{}{
+			"hookEventName":     hookEventName,
+			"additionalContext": ctx,
+		},
+	})
+	return string(out)
+}
+
+// stopBlockOutput is the hook stdout that keeps a Stop from ending the turn.
+// skel/lib/hook/teamster.py's _stop_block_output must produce the same bytes;
+// testdata/stop_block_parity.json pins both.
+func stopBlockOutput(reason string) string {
+	out, _ := json.Marshal(map[string]interface{}{
+		"decision": "block",
+		"reason":   reason,
+	})
+	return string(out)
 }
 
 // --- internal helpers ---
@@ -962,6 +1180,8 @@ func dedupCheck(sessionID, category, value, dedupDir string) bool {
 // eventResponse holds the parsed hookd response.
 type eventResponse struct {
 	AdditionalContext string `json:"additionalContext,omitempty"`
+	Decision          string `json:"decision,omitempty"`
+	Reason            string `json:"reason,omitempty"`
 }
 
 func postEvent(data map[string]interface{}, serverURL string) *eventResponse {
@@ -1021,11 +1241,18 @@ func StrField(m map[string]interface{}, key string, maxLen int) string {
 		return ""
 	}
 	v, _ := m[key].(string)
+	// Names and ids read through here reach the roster and the event stream:
+	// no control characters or invalid UTF-8, and a rune-safe cap.
+	// Every control character (line breaks and tabs included) becomes a space, so
+	// a multi-line description stays readable and an escape sequence is inert.
+	v = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(v, ""))
 	v = strings.TrimSpace(v)
-	if maxLen > 0 && len(v) > maxLen {
-		v = v[:maxLen]
-	}
-	return v
+	return sanitize.Clip(v, maxLen)
 }
 
 // strField is the package-internal alias retained so existing call sites
@@ -1040,8 +1267,8 @@ func intField(m map[string]interface{}, key string) int {
 }
 
 func basename(path string) string {
-	path = strings.TrimRight(path, "/")
-	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+	path = strings.TrimRight(path, "/\\")
+	if idx := strings.LastIndexAny(path, "/\\"); idx >= 0 {
 		return path[idx+1:]
 	}
 	return path

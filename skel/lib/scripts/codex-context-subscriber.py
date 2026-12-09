@@ -27,6 +27,7 @@ import base64
 import getpass
 import json
 import logging
+import logging.handlers
 import os
 import re
 import select
@@ -41,6 +42,7 @@ import urllib.request
 __version__ = "dev"
 _HTTP_TIMEOUT = 3  # seconds
 _BACKOFF_MAX = 30.0
+_LOCK_RETRY_S = 60.0
 # thread/resume results embed the full turn history (multi-MB in practice);
 # 64 MiB leaves ample headroom while bounding memory against a corrupt length.
 _MAX_FRAME = 64 * 1024 * 1024
@@ -60,7 +62,9 @@ def _codex_home() -> str:
 
 
 def _hub_base_url() -> str:
-    hook_url = os.environ.get("TEAMSTER_HOOK_SERVER_URL", "http://localhost:9125/event")
+    hook_url = (os.environ.get("TEAMSTER_HOOK_SERVER_URL")
+                or _remote_str(_remote_config(), "hub_url")
+                or "http://localhost:9125/event")
     base = hook_url
     if base.endswith("/event"):
         base = base[:-len("/event")]
@@ -91,7 +95,7 @@ def _username() -> str:
 
 
 def _host() -> str:
-    host = os.environ.get("TEAMSTER_HOST", "")
+    host = os.environ.get("TEAMSTER_HOST", "") or _remote_str(_remote_config(), "host")
     if not host:
         try:
             host = socket.gethostname().split(".")[0]
@@ -100,9 +104,101 @@ def _host() -> str:
     return host
 
 
+def _script_tree() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "..", ".."), os.path.join(here, "..")):
+        if os.path.isfile(os.path.join(cand, "lib", "hook", "teamster.py")):
+            return os.path.abspath(cand)
+    return ""
+
+
+def _basedir() -> str:
+    """The client tree: TEAMSTER_BASEDIR, else the tree this script is installed
+    in (lib/scripts/ or bin/), else ~/teamster."""
+    return (os.environ.get("TEAMSTER_BASEDIR") or _script_tree()
+            or os.path.join(os.path.expanduser("~"), "teamster"))
+
+
+def _remote_config() -> dict:
+    """<basedir>/etc/teamster-remote.json, written at remote install. Any problem
+    (absent, unreadable, bad JSON, not an object) yields {}."""
+    try:
+        with open(os.path.join(_basedir(), "etc", "teamster-remote.json"), "rb") as f:
+            cfg = json.loads(f.read(65536).decode("utf-8-sig"))
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _remote_str(cfg: dict, key: str) -> str:
+    v = cfg.get(key)
+    return v.strip() if isinstance(v, str) else ""
+
+
 def _socket_path() -> str:
     return os.environ.get("CODEX_APP_SERVER_SOCK") or os.path.join(
         _codex_home(), "app-server-control", "app-server-control.sock")
+
+
+def _lock_file(f):
+    """Try a non-blocking exclusive lock on open file f. True if acquired,
+    False if another process holds it, None if no lock primitive exists."""
+    if sys.platform == "win32":
+        try:
+            import msvcrt
+        except ImportError:
+            return None
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _acquire_single_instance(path: str):
+    """Hold an exclusive lock on `path` for the process lifetime (the OS drops it
+    on exit or crash). Returns the open file, None if another process holds it,
+    or an unlocked devnull handle when locking is impossible (fail open: run
+    unguarded rather than not at all)."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        f = open(path, "a+b")
+    except OSError:
+        return open(os.devnull)
+    got = _lock_file(f)
+    if got is False:
+        f.close()
+        return None
+    return f
+
+
+def _attach_file_log(path: str, rotate: bool) -> None:
+    """pythonw.exe has no stderr: send the root logger to a file instead.
+    Rotate only while holding the single-instance lock, so a second process can
+    never rename the file under a live peer; otherwise plain append."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if rotate:
+            handler = logging.handlers.RotatingFileHandler(
+                path, maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        else:
+            handler = logging.FileHandler(path, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        root = logging.getLogger()
+        root.addHandler(handler)
+        root.setLevel(logging.INFO)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -117,10 +213,10 @@ class WSClient:
     def __init__(self, sock_path: str, timeout: float = 10.0):
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.settimeout(timeout)
-        self.sock.connect(sock_path)
         self.buf = bytearray()
         self._frag = bytearray()
         try:
+            self.sock.connect(sock_path)
             self._handshake()
         except BaseException:
             self.close()
@@ -311,6 +407,7 @@ class PostWorker:
 
 
 _IDENTITY_WS = " \t\n\r\f\v"
+_GUARDIAN_SOURCE = "guardian_review"
 _IDENTITY_WS_RUN = re.compile("[" + re.escape(_IDENTITY_WS) + "]+")
 
 
@@ -361,10 +458,14 @@ class Subscriber:
         info = self.threads.setdefault(tid, {})
         info["session_id"] = sid
         info["thread_id"] = tid
+        # Approval-review threads are the parent's own spend: no /session row,
+        # no /context row (their window is not the parent's, so a reading would
+        # overwrite the parent's gauge), and no subscription.
+        info["guardian"] = thread.get("threadSource") == _GUARDIAN_SOURCE
         if is_sub:
             nick, role = thread.get("agentNickname"), thread.get("agentRole")
             name = ((nick if isinstance(nick, str) else "").strip(_IDENTITY_WS)
-                    or (role if isinstance(role, str) else "").strip(_IDENTITY_WS) or tid[:8])
+                    or (role if isinstance(role, str) else "").strip(_IDENTITY_WS) or tid[-8:])
             info["agent_name"] = "@" + _IDENTITY_WS_RUN.sub("-", name)
             info["relationship"] = "subagent"
         else:
@@ -389,7 +490,7 @@ class Subscriber:
         if not tid:
             return None
         info = self.threads.get(tid, {})
-        if info.get("ephemeral"):
+        if info.get("ephemeral") or info.get("guardian"):
             return None
         if window <= 0:
             if tid not in self._warned_nowindow:
@@ -416,7 +517,7 @@ class Subscriber:
 
     def build_session(self, tid: str):
         info = self.threads.get(tid)
-        if not info or info.get("ephemeral"):
+        if not info or info.get("ephemeral") or info.get("guardian"):
             return None
         body = {
             "session_id": info.get("session_id", tid),
@@ -494,7 +595,8 @@ class Subscriber:
         self._request(ws, "thread/unsubscribe", {"threadId": tid}, ("unsub", tid))
 
     def _on_status(self, ws: WSClient, tid: str, status) -> None:
-        if tid in self.threads and self.threads[tid].get("ephemeral"):
+        if tid in self.threads and (self.threads[tid].get("ephemeral") or
+                                    self.threads[tid].get("guardian")):
             return
         if _status_type(status) == "active":
             self._live.add(tid)
@@ -524,7 +626,7 @@ class Subscriber:
         if not tid:
             return
         self._learn_thread(thread)
-        if thread.get("ephemeral"):
+        if thread.get("ephemeral") or self.threads.get(tid, {}).get("guardian"):
             return
         self._submit_session(tid)
         if _status_type(thread.get("status")) == "active":
@@ -537,7 +639,8 @@ class Subscriber:
         if thread.get("id"):
             self._learn_thread(thread, result.get("model") or "")
         self._subscribed.add(tid)
-        if self.threads.get(tid, {}).get("ephemeral"):
+        if (self.threads.get(tid, {}).get("ephemeral") or
+                self.threads.get(tid, {}).get("guardian")):
             self._unsubscribe(ws, tid)
             return
         st = _status_type(thread.get("status"))
@@ -649,16 +752,13 @@ class Subscriber:
 
     def run(self, once: bool = False) -> int:
         while not self.stop.is_set():
-            if not os.path.exists(self.sock_path):
-                if once:
-                    logging.info("no app-server socket at %s", self.sock_path)
-                    return 0
-                self._sleep(self._backoff)
-                self._backoff = min(self._backoff * 2, _BACKOFF_MAX)
-                continue
             try:
                 self.session(once=once)
                 if once:
+                    return 0
+            except (FileNotFoundError, ConnectionRefusedError):
+                if once:
+                    logging.info("no app-server socket at %s", self.sock_path)
                     return 0
             except (WSClosed, OSError) as exc:
                 logging.warning("connection ended: %s", exc)
@@ -687,12 +787,30 @@ def main(argv=None) -> int:
                         help="hookd /session URL (default: context URL with /context -> /session)")
     args = parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
-                        format="%(asctime)s %(levelname)s codex-context-subscriber %(message)s")
+    if not hasattr(socket, "AF_UNIX"):
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+        logging.info("this Python has no AF_UNIX; the app-server socket is unreachable, exiting")
+        return 0
 
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
+
+    lock = None
+    if not (args.once or args.dry_run):
+        lock_path = os.path.join(_basedir(), "var", "codex-context-subscriber.lock")
+        lock = _acquire_single_instance(lock_path)
+        while lock is None:
+            if stop.wait(_LOCK_RETRY_S):
+                return 0
+            lock = _acquire_single_instance(lock_path)
+
+    if sys.stderr is None:
+        _attach_file_log(os.path.join(_basedir(), "var", "codex-context-subscriber.log"),
+                         rotate=lock is not None)
+    else:
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                            format="%(asctime)s %(levelname)s codex-context-subscriber %(message)s")
 
     sub = Subscriber(sock_path=_socket_path(), context_url=_context_url(),
                      host=_host(), dry_run=args.dry_run, stop=stop,

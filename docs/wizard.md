@@ -193,7 +193,7 @@ that drives Teamster's cost attribution, dashboards, and drill-down analysis.
 ## Two modes
 
 On **first run** (no product values exist in the vocabulary), it launches
-the guided interview wizard. On **subsequent runs**, it opens the 3-column
+the guided interview wizard. On **subsequent runs**, it opens the tree-based
 tag editor.
 
 To re-run the interview after initial setup:
@@ -238,29 +238,77 @@ Selecting an integration seeds its namespace of keys. For example, selecting
 GitHub seeds: `github.owner`, `github.repo`, `github.pr`, `github.issue`,
 `github.milestone`.
 
-## Tag editor (3-column)
+## Tag editor
 
 After initial setup, `teamster setup tags` opens the full-screen editor:
 
-- **Left column** — tag key list (navigate with arrow keys)
-- **Center column** — values for the selected key
-- **Right column** — key metadata (category, cardinality, description)
+- **Tree pane (left)** — groups (Context, integration namespaces, Lifecycle)
+  containing keys, which contain values. Navigate with arrow keys; `→`/`←`
+  expand and collapse, `/` filters, `r` hides or shows retired values (shown by
+  default; retired keys are always shown, dimmed with `[retired]`).
+- **Detail pane (right)** — metadata for the highlighted node. `tab` focuses
+  it so it can scroll.
+- **Form modal** — `enter` or `e` opens an edit form for the highlighted key
+  or value; `a` adds a value, `A` adds a key, `t` toggles the required flag (clearing it is refused on the engine-managed keys).
+  In a form, `ctrl+s` saves and `esc` discards. Press `?` for the full key
+  list. Description fields are multi-line, and a help panel in the form
+  explains the focused field.
+- **`d` on a key is usage-driven.** A key with no current bindings gets a
+  delete confirmation and is permanently removed (including its values). A key
+  with bindings gets a retire confirmation naming the binding count; the
+  bindings, rollups and cost history are kept. A retired key is restored
+  immediately, with no confirmation, except when it is still marked seed and
+  has retired values (a key the shipped vocabulary yaml declares, once an
+  install-time reconcile has re-declared it, stays in this state, so expect the
+  confirm every time for such keys; also a key whose values were all retired
+  individually): then a confirm says how
+  many retired values the restore will clear. This is a heuristic, because key
+  and value retirement share one column; a user-added key whose values were all
+  retired individually restores without the confirm. "No current bindings" is not "never
+  used" — bindings are deleted when an entity is untagged, so a key that was
+  once used and later untagged is deletable. The editor refuses `d` on any key whose
+  category is lifecycle (the CLI's `retire` and `delete` refuse only the four
+  engine-managed keys by name), and a required key is refused until required is cleared with
+  `t` (or `teamster tags required <key> off`). On a value, `d` retires or restores that value, and refuses
+  with a status line when the value's key is retired; restore the key first.
+- **Retire is sticky.** Re-declaring a retired key (`wms_defineTag`, or the
+  shipped vocabulary yaml at install-time reconcile) does not restore it: the
+  key stays retired and shows dim `[retired]`. Restore it explicitly. Restoring
+  a key also clears the retired flag on values that were retired individually
+  beforehand, and marks every restored row as seed (`is_seed=1`), including
+  values that were originally operator-added rather than seeded; the original
+  flag is not recoverable. Both are accepted trade-offs of key and value state
+  sharing one column, so check the values after a restore.
+- **No promotion from `d`.** `d` no longer promotes a non-seed key into the
+  seed vocabulary; use `teamster tags add-key` (or `wms_defineTag`).
+- **Known limitation.** Tagging an entity with a retired key or value is not
+  refused; the binding does not restore the key, but it is accepted.
 
-The editor supports adding products, adding keys and values, retiring keys,
-and re-running the interview.
+A **key description** says what the dimension is for; a **value description**
+says when to apply that value. They are stored separately. Lifecycle keys are
+engine-managed: their vocabulary is locked, but descriptions are
+editable, and on the four engine-managed keys (`phase`, `work-type`,
+`resolution`, `lifecycle`) the required flag can be set but not cleared (the classifier's
+done-gate depends on it).
 
 ## Related: teamster tags CLI
 
 For scriptable (non-interactive) tag management, use `teamster tags`:
 
 ```bash
-teamster tags list                           # list all keys
+teamster tags list                           # list all keys (retired keys hidden; add --show-retired to find one to restore)
 teamster tags list --key product             # list values for a key
 teamster tags add-key mykey                  # add a new key
 teamster tags add-key mykey --category context --cardinality single --description "..."
 teamster tags add-value product:myproduct    # add a value
 teamster tags add-value product:myproduct --description "..."
-teamster tags retire mykey                   # demote a key (non-destructive)
+teamster tags retire mykey                   # retire a key: leaves search and required checks, bindings kept
+teamster tags list --show-retired            # include retired keys and values
+teamster tags unretire mykey                 # restore a retired key (also clears individually retired values)
+teamster tags retire-value mykey:myvalue     # retire one value
+teamster tags delete mykey                   # permanently delete a key; cascades to entity bindings
+teamster tags delete-value mykey:myvalue     # permanently delete one value; cascades to bindings
+teamster tags required mykey off            # set (on) or clear (off) the required flag; clearing is refused for the engine-managed keys
 teamster tags describe mykey "new desc"      # update key description
 ```
 

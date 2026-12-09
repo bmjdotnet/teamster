@@ -1,0 +1,30 @@
+ agent     @lead                                            
+ model     fable-5-2                                        
+ liveness  ● live                                           
+ relation  lead                                             
+ runtime   claude_code                                      
+ pressure  ok                                               
+ host      chunk                                            
+ collector fresh                                            
+ cost      $0.06 · $12 session                              
+ tokens    6 in · 973 out                                   
+ tools     166 calls                                        
+ team      #transcriber                                     
+ focus     Phase 2 transcript breakdown                     
+ context   ▋▒░░░░░░░░    6.1%   60.5k / 1.0M   [1m]         
+ output    ▓▓▓▓▓▓▓▓▓▓   text 13% · tool 24% · think 54% · r…
+                                                            
+ CONTEXT BREAKDOWN  [exact] via mod · 4s ago     60,530 used
+ category                    tokens    used  share of used  
+ messages ▸                  27,391   45.3%  ██████▊░░░░░░░░
+ system_tools                20,431   33.8%  █████▏░░░░░░░░░
+ skills                       6,097   10.1%  █▌░░░░░░░░░░░░░
+ system_prompt                3,068    5.1%  ▊░░░░░░░░░░░░░░
+ memory_files                 2,626    4.3%  ▋░░░░░░░░░░░░░░
+ mcp_server_instructions        658    1.1%  ▏░░░░░░░░░░░░░░
+ +2 smaller                     259    0.4%  ▏░░░░░░░░░░░░░░
+ ───────────────────────────────────────────────────────────
+ autocompact_buffer          33,000          ▒              
+ free                       906,470          █████████████▋░
+ deferred (2)                58,545          not loaded     
+ tools     activity·reportActivity 41 · Read 33 · +12 more  

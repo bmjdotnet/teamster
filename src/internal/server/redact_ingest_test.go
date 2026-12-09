@@ -1,6 +1,7 @@
 package server
 
 import (
+	"github.com/bmjdotnet/teamster/internal/config"
 	"strings"
 	"testing"
 )
@@ -68,7 +69,7 @@ func TestBuildRecord_RedactsRawPythonClientCommand(t *testing.T) {
 // returned as-is, but its bash_cmd must still pass through the redactor — the
 // replica's safety net against an un-redacted line arriving by any path.
 func TestBuildRecord_RedactsRelayPassthrough(t *testing.T) {
-	s := &Server{}
+	s := &Server{cfg: config.Config{ReadOnly: true}} // relay passthrough exists only on a replica
 	data := map[string]interface{}{
 		"ts":       "2026-06-16T00:00:00Z",
 		"tag":      " ACT",

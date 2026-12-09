@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -25,8 +26,15 @@ import (
 	"github.com/bmjdotnet/teamster/internal/display"
 	"github.com/bmjdotnet/teamster/internal/hook"
 	"github.com/bmjdotnet/teamster/internal/intercept"
+	"github.com/bmjdotnet/teamster/internal/mailbox"
+	mailboxsqlite "github.com/bmjdotnet/teamster/internal/mailbox/store/sqlite"
+	"github.com/bmjdotnet/teamster/internal/mailbox/wake"
+	"github.com/bmjdotnet/teamster/internal/mailbox/wake/ccsock"
+	"github.com/bmjdotnet/teamster/internal/subscribe"
+	"github.com/bmjdotnet/teamster/internal/mailbox/wake/codexapp"
 	mcpactivity "github.com/bmjdotnet/teamster/internal/mcp/activity"
 	mcphealth "github.com/bmjdotnet/teamster/internal/mcp/health"
+	mcpmailbox "github.com/bmjdotnet/teamster/internal/mcp/mailbox"
 	mcproster "github.com/bmjdotnet/teamster/internal/mcp/roster"
 	mcpwms "github.com/bmjdotnet/teamster/internal/mcp/wms"
 	"github.com/bmjdotnet/teamster/internal/observability"
@@ -110,12 +118,15 @@ type mcpIdentity struct {
 // genuine new spawn (key absent) from a turn-resume of an already-registered
 // instance (key present).
 type instanceEntry struct {
-	name         string // unique roster name (e.g., "@Explore-2")
-	rosterID     string
-	healAttempts int       // bounds selfHealParentRef retries — see its doc comment
-	parentKnown  bool      // ParentRef is set; no heal needed
-	descKnown    bool      // description came from the sidecar (ground truth); no heal needed
-	lastHealAt   time.Time // spaces async heal launches from tool events
+	name          string // unique roster name (e.g., "@Explore-2")
+	rosterID      string
+	healAttempts  int       // bounds selfHealParentRef retries — see its doc comment
+	sidecarMisses int       // heal attempts refunded because the sidecar was not written yet
+	teamMisses    int       // heal attempts refunded because no team was known yet
+	teamKnown     bool      // team_name is set; no team heal needed
+	parentKnown   bool      // ParentRef is set; no heal needed
+	descKnown     bool      // description came from the sidecar (ground truth); no heal needed
+	lastHealAt    time.Time // spaces async heal launches from tool events
 }
 
 // Server receives hook telemetry events via HTTP and writes them to a JSONL log.
@@ -126,7 +137,12 @@ type Server struct {
 	bus              eventBus
 	wmsStore         wms.Store
 	wmsEng           *wms.EngineImpl
-	obsStore         store.Store // new unified store (nil when store package not ready)
+	obsStore         store.Store          // new unified store (nil when store package not ready)
+	goalCache        goalTitleCache       // session -> strategic outcome title for the health API
+	gaugeRosterIDs   sync.Map             // "session|agent" -> cachedRosterID, positive lookups only (see linkRosterID)
+	paneCache        paneLookupCache      // /context pane-teammate attribution (context_report.go)
+	agentNameCache   paneLookupCache      // (session|agent_id) -> roster name for payload-agent_id resolution (resolveSubagentName)
+	mailboxStore     mailbox.MailboxStore // private SQLite; hookd is its only writer (nil when unavailable)
 	gaugeStore       gauge.GaugeStore
 	gaugeDB          *sql.DB
 	sessions         *observability.SessionTracker
@@ -138,19 +154,37 @@ type Server struct {
 	telemetryCtx     context.Context
 	telemetryCancel  context.CancelFunc
 	subagentNames    subagentNameMap
+	teammateModels   teammateModelMap
 	regMu            sync.Mutex
 	instanceRegistry map[string]instanceEntry
 	// earlyRegistered holds instKeys whose roster row was written by the
 	// early (first tool event) path, so SubagentStart still owes a FIFO pop.
-	earlyRegistered map[string]struct{}
-	pendingMCPMu    sync.Mutex
-	pendingMCPIdent map[string][]mcpIdentity // key: "toolSuffix:entityID", FIFO per key
-	focusNudge      focusNudgeCache
-	pressureNudge   pressureNudgeCache
-	wmsWarnings     wmsWarningQueue
-	rosterLastSeen  lastSeenCache
-	turnStates      turnStateTracker
-	registry        *intercept.Registry
+	earlyRegistered  map[string]struct{}
+	mailboxIdents    mailboxIdentStash
+	mailboxNudger    mailboxNudger
+	learnedRoots     learnedRootCache
+	agentKinds       agentKindCache
+	mailboxPurgeStop context.CancelFunc
+	mailboxPurgeDone chan struct{}
+	wakeEngine       *wake.Engine
+	subHub           *subscribe.Hub // client-initiated subscription channel (nil until the mailbox opens)
+	subCreds         *subscribe.Credentials
+	subSweepStop     chan struct{}
+	wakeStop         context.CancelFunc
+	wakeDone         chan struct{}
+	localAddrs       localAddrCache
+	stopLedger       stopLedger
+	pendingMCPMu     sync.Mutex
+	pendingMCPIdent  map[string][]mcpIdentity // key: "toolSuffix:entityID", FIFO per key
+	focusNudge       focusNudgeCache
+	teamNameNudge    teamNameNudgeCache
+	pressureNudge    pressureNudgeCache
+	wmsWarnings      wmsWarningQueue
+	rosterLastSeen   lastSeenCache
+	turnStates       turnStateTracker
+	registry         *intercept.Registry
+
+	lineage lineageCache
 }
 
 // storeOpenMaxAttempts bounds how many times NewServer retries store.Open
@@ -214,6 +248,10 @@ func NewServer(cfg config.Config) (*Server, error) {
 		observability.NewEntitiesCollector(),
 		observability.NewSweepCollector(filepath.Join(cfg.DataDir, "sweep-state.json")),
 		claimFocusIntervalFailuresTotal,
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "teamster_store_auto_team_name_normalized_total",
+			Help: "Harness auto team names (session-<prefix8>) the store coerced to blank. Expected 0: non-zero means a client is sending Claude Code's implicit team as a team name again.",
+		}, func() float64 { return float64(store.AutoTeamNormalizedTotal()) }),
 	)
 
 	sweepStop := make(chan struct{})
@@ -242,6 +280,7 @@ func NewServer(cfg config.Config) (*Server, error) {
 		registry:         interceptReg,
 	}
 	s.bus.subscribers = make(map[uint64]chan ssePayload)
+	s.openMailbox()
 
 	if cfg.StoreDSN.Raw != "" {
 		// Retry store.Open to ride out a boot race: on host startup hookd can
@@ -269,7 +308,11 @@ func NewServer(cfg config.Config) (*Server, error) {
 				observability.HydrateCounts(initialCounts)
 			}
 			s.wmsEng = wms.NewEngine(ms, nil)
-			s.wmsEng.AddObserver(observability.NewInProcessObserver(observability.IncrementEntityCounts))
+			// Status changes reach handleEvent's WMSStatusChange branch the same
+			// way the stdio wms-mcp's do, so an HTTP claim opens its focus
+			// interval and a done WU closes it. That branch also counts the
+			// change, which is why the in-process count observer is not added.
+			s.wmsEng.AddObserver(wms.NewHookObserver(fmt.Sprintf("http://127.0.0.1:%d/event", s.cfg.HookServerPort), s.cfg.Host))
 			reg.MustRegister(
 				observability.NewUsageCollector(s.obsStore),
 				observability.NewTagCountsCollector(s.obsStore),
@@ -329,6 +372,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 		mux.Handle("/mcp/wms", timed(reject))
 		mux.Handle("/mcp/roster", timed(reject))
 		mux.Handle("/mcp/health", timed(reject))
+		mux.Handle("/mcp/mailbox", timed(reject))
+		mux.Handle("/subscribe", timed(reject))
+		mux.Handle("/subscribe/ack", timed(reject))
 		mux.Handle("/telemetry", timed(reject))
 		mux.Handle("/session", timed(reject))
 		mux.Handle("/focus-timeline", timed(reject))
@@ -340,6 +386,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 		mux.Handle("/mcp/wms", timed(s.handleMCPWMS))
 		mux.Handle("/mcp/roster", timed(s.handleMCPRoster))
 		mux.Handle("/mcp/health", timed(s.handleMCPHealth))
+		mux.Handle("/mcp/mailbox", timed(s.handleMCPMailbox))
+		mux.Handle("/subscribe", timed(s.handleSubscribe))
+		mux.Handle("/subscribe/ack", timed(s.handleSubscribeAck))
 		mux.Handle("/telemetry", timed(s.handleTelemetry))
 		mux.Handle("/session", timed(s.handleSession))
 		mux.Handle("/focus-timeline", timed(s.handleFocusTimeline))
@@ -358,6 +407,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// which stays scoped/agent-facing and is rejected in read-only mode).
 	mux.Handle("GET /health/api/agents", timed(s.handleHealthAgentsAPI))
 	mux.Handle("GET /health/api/agents/{roster_id}", timed(s.handleHealthSnapshotAPI))
+	mux.Handle("GET /health/api/agents/{roster_id}/mail", timed(s.handleHealthAgentMailAPI))
 	mux.Handle("GET /health/api/alerts", timed(s.handleHealthAlertsAPI))
 	mux.Handle("GET /health/api/team/{team_name}", timed(s.handleHealthTeamAPI))
 	mux.Handle("GET /health/dashboard", timed(web.HandleHealthPage))
@@ -399,6 +449,32 @@ func (s *Server) Close() error {
 	if s.gaugeDB != nil {
 		s.gaugeDB.Close() //nolint:errcheck
 	}
+	if s.mailboxPurgeStop != nil {
+		s.mailboxPurgeStop()
+		select {
+		case <-s.mailboxPurgeDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if s.subSweepStop != nil {
+		close(s.subSweepStop)
+	}
+	if s.subCreds != nil {
+		s.subCreds.Close()
+	}
+	if s.subHub != nil {
+		s.subHub.Close()
+	}
+	if s.wakeStop != nil {
+		s.wakeStop()
+		select {
+		case <-s.wakeDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if s.mailboxStore != nil {
+		s.mailboxStore.Close() //nolint:errcheck
+	}
 	return s.logFile.Close()
 }
 
@@ -430,24 +506,24 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Orphan dispatch warning: SendMessage PreToolUse with no WMS entity refs.
-	if event.HookEventName == "PreToolUse" && event.ToolName == "SendMessage" {
-		refs := s.sessions.GetEntityRefsForSession(event.SessionID)
-		hasRef := false
-		for _, r := range refs {
-			if len(r.OutcomeIDs) > 0 || len(r.WorkunitIDs) > 0 {
-				hasRef = true
-				break
-			}
-		}
-		if !hasRef {
-			data["_warn_msg"] = "no WMS task — orphan dispatch"
-		}
+	// No control bytes or invalid UTF-8 may reach the roster or events.jsonl.
+	sanitizeEvent(&event, data)
+
+	s.issueSubscribeCredential(r, event, data)
+
+	if event.HookEventName == "PreToolUse" && event.ToolName == "SendMessage" &&
+		!s.dispatchHasWMSContext(r.Context(), event, data, time.Now()) {
+		data["_warn_msg"] = orphanDispatchWarning
 	}
 
 	// Subagent name resolution: when the lead spawns an Agent with a name,
 	// record the mapping; when subagent events arrive, resolve to the name.
 	s.resolveSubagentName(event, data)
+	if !s.preEnriched(data) {
+		s.canonicalMailboxEmitter(event, data)
+		s.stampLineage(event, data)
+		s.learnSessionRoot(event.SessionID, data)
+	}
 
 	record := s.buildRecord(data)
 
@@ -475,7 +551,17 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 	s.bus.publish(ssePayload{html: []byte(html), raw: raw})
 
 	// Observability branches — keyed on the typed event struct + raw map for enriched fields.
+	stopBlock, stopReason := s.mailboxStopBlock(event, data)
+	if stopBlock {
+		data[stopBlockKey] = true
+	}
 	s.dispatchObservability(event, data)
+	s.observeWake(r, event, data, mailboxStopBlocked(data))
+	s.stashMailboxIdentity(event, data)
+	s.stashCallerIdentity(event, data)
+	// Before the poke stamp, so a first poke is never judged against itself.
+	sendNote := s.mailboxSendNote(event, data)
+	s.stampMailboxPoke(event, data, sendNote)
 
 	// Focus-absent nudge: on PreToolUse, check whether (session, agent) has an
 	// open focus interval. If not, return additionalContext asking the agent to
@@ -488,24 +574,34 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 		!strings.HasPrefix(event.ToolName, "mcp__activity__") &&
 		!strings.HasPrefix(event.ToolName, "mcp__wms__") &&
 		event.ToolName != "ToolSearch" {
-		agent := agentNameFor(event.AgentType)
+		agent := s.wmsAgentKey(event, data)
 		if msg, shouldNudge := s.focusNudge.check(event.SessionID, agent, func() bool {
 			return s.hasAnyFocusInterval(event.SessionID, agent)
 		}); shouldNudge {
 			resp["additionalContext"] = msg
 		}
+		// Team-name nudge: a team-mode lead (hook client reports _mode=team)
+		// whose roster row has no team_name shows as solo·hash in ctop forever.
+		if event.AgentType == "" && event.SessionID != "" {
+			if mode, _ := data["_mode"].(string); mode == "team" {
+				if msg, shouldNudge := s.teamNameNudge.check(event.SessionID, func() bool {
+					return s.leadHasTeamName(event.SessionID)
+				}); shouldNudge {
+					if existing, ok := resp["additionalContext"].(string); ok && existing != "" {
+						resp["additionalContext"] = existing + "\n\n" + msg
+					} else {
+						resp["additionalContext"] = msg
+					}
+				}
+			}
+		}
 	}
 
-	// Activity/team-dispatch nudge for UserPromptSubmit: return the same
-	// instruction text the hub Go client injects locally so remote clients
-	// (e.g. the Python thin client) receive it from hookd and can pass it
-	// through. The hub Go client generates its own copy from the constants
-	// directly and ignores this field — no double-injection on the hub.
-	// Always return both halves: hookd cannot observe a remote session's
-	// solo/team marker (it is client-local state, never sent over the wire),
-	// so remote UserPromptSubmit always receives team context. A solo remote
-	// will see the dispatch mandate; this is the least-harm default since the
-	// common remote case is team and the text is guidance, not enforcement.
+	// Activity/team-dispatch text for UserPromptSubmit, always both halves.
+	// Both hook clients (Go and skel/lib/hook/teamster.py) compose their own
+	// gated copy from the same constants (solo marker, no-team nudge) and
+	// treat this prefix as superseded; teamster.py keeps only what follows it
+	// (e.g. a pressure nudge). Kept for older remote clients that relay it.
 	if event.HookEventName == "UserPromptSubmit" {
 		resp["additionalContext"] = hook.ACTIVITY_INSTRUCTION + hook.TEAM_DISPATCH_INSTRUCTION
 	}
@@ -552,6 +648,29 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if sendNote != "" {
+		if existing, ok := resp["additionalContext"].(string); ok && existing != "" {
+			resp["additionalContext"] = existing + "\n\n" + sendNote
+		} else {
+			resp["additionalContext"] = sendNote
+		}
+	}
+
+	// Mailbox waiting-mail nudge goes last: it is the only one that touches a
+	// store, so every in-memory one-shot above has already been consumed.
+	if msg := s.mailboxNudge(event, data); msg != "" {
+		if existing, ok := resp["additionalContext"].(string); ok && existing != "" {
+			resp["additionalContext"] = existing + "\n\n" + msg
+		} else {
+			resp["additionalContext"] = msg
+		}
+	}
+
+	if stopBlock {
+		resp["decision"] = "block"
+		resp["reason"] = stopReason
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(resp) //nolint:errcheck
@@ -577,6 +696,180 @@ func modelFromData(data map[string]interface{}) string {
 	return v
 }
 
+// registerOrRefreshAgent is the PreToolUse/UserPromptSubmit registration path:
+// the first event of an (session, agent) writes its sessions and roster rows,
+// later ones refresh liveness and heal a teammate's lineage. It returns the
+// resolved agent name.
+func (s *Server) registerOrRefreshAgent(ctx context.Context, event hook.HookEvent, data map[string]interface{}, agentType string) string {
+	agent := resolvedAgentName(data, agentType)
+	isNew := s.sessions.Upsert(event.SessionID, strings.TrimPrefix(agent, "@"))
+	if spawnerType, _ := data["_spawner_type"].(string); spawnerType != "" {
+		// Sub-subagent: SubagentStart is the registration authority.
+		// Skip roster/session creation here to prevent competing writes.
+		return agent
+	}
+	if isNew {
+		s.metrics.SessionsTotal.With(prometheus.Labels{
+			"host": s.cfg.Host,
+		}).Inc()
+		// Early upsert: make the session visible in MySQL immediately
+		// (not just after Stop). Paired with an agent_roster row so
+		// roster queries can see live agents. §1.1 + §2.1 of P0-roster.
+		if s.obsStore != nil {
+			now := time.Now().UTC()
+			go func() {
+				if event.AgentID != "" {
+					if runtimeFromData(data) == "codex" {
+						if owner, err := s.obsStore.ResolveByAgentID(ctx, event.SessionID, event.AgentID); err == nil && owner != "" && owner != agent {
+							slog.Debug("agent_id already registered under another name; not creating a second row",
+								"session", event.SessionID, "agent", agent, "agent_id", event.AgentID, "owner", owner)
+							return
+						}
+					}
+					if existingID, err := s.obsStore.ResolveRosterID(ctx, event.SessionID, agent); err == nil {
+						if existing, err := s.obsStore.GetRosterEntry(ctx, existingID); err == nil &&
+							existing.AgentID != "" && existing.AgentID != event.AgentID {
+							slog.Debug("roster row belongs to another instance; deferring to SubagentStart",
+								"session", event.SessionID, "agent", agent, "agent_id", event.AgentID, "owner_agent_id", existing.AgentID)
+							return
+						}
+					}
+				}
+				sess := store.Session{
+					SessionID: event.SessionID,
+					AgentName: agent,
+					Host:      hostFromData(data, s.cfg.Host),
+					Username:  s.cfg.User,
+					Status:    store.SessionStatusActive,
+					Runtime:   runtimeFromData(data),
+				}
+				// Model only for the lead — teammate events carry
+				// the lead's _model (hook client reads the parent
+				// transcript), so stamping it clobbers the sessions
+				// row. health-collector sources teammate model from
+				// token_ledger.model (authoritative).
+				if agentType == "" {
+					sess.Model = modelFromData(data)
+				}
+				if err := s.obsStore.UpsertSession(ctx, sess); err != nil {
+					slog.Warn("upsert session", "session", event.SessionID, "agent", agent, "error", err)
+				}
+				id := resolveIdentity(event, data)
+				if id.Backend == BackendPane {
+					// The lead queued this teammate's spawn in its own
+					// session; retire it (see discardNamed).
+					psid, _ := data["_parent_session_id"].(string)
+					s.subagentNames.discardNamed(psid, strings.TrimPrefix(id.AgentName, "@"))
+				}
+				if id.Backend == BackendUnknown {
+					slog.Warn("unclassified agent backend",
+						"session", event.SessionID,
+						"agent", id.AgentName,
+						"agent_type", event.AgentType)
+					s.metrics.IdentityUnclassified.Inc()
+				}
+				rosterID := roster.GenerateRosterID()
+				boundAt := now
+				sid := event.SessionID
+				entry := store.RosterEntry{
+					RosterID:     rosterID,
+					SessionID:    &sid,
+					AgentName:    agent,
+					Host:         hostFromData(data, s.cfg.Host),
+					Runtime:      runtimeFromData(data),
+					Relationship: id.Relationship,
+					Backend:      id.Backend,
+					CreatedAt:    now,
+					BoundAt:      &boundAt,
+					AgentID:      event.AgentID,
+					Model:        s.rosterModel(event, data, id),
+				}
+				// Attempt to resolve the parent's roster_id as parent_ref.
+				// Pane-backend separate-session teammates carry
+				// _parent_session_id (from the teammate process's argv via the
+				// ancestry walk, Go client or teamster.py) — resolve the
+				// parent in THAT session.
+				// In-process teammates share the lead's session_id, so fall
+				// back to resolving within this event's own session.
+				// Also inherit team_name from the lead (registeredTeamFor). The
+				// launch-arg --team-name is deliberately NOT consulted: it is
+				// Claude Code's implicit "session-<prefix>" team, not the one
+				// registerPeer writes.
+				parentSessionID := event.SessionID
+				if psid, _ := data["_parent_session_id"].(string); psid != "" {
+					parentSessionID = psid
+				}
+				if id.Relationship != "lead" {
+					if parentID, err := s.obsStore.ResolveRosterID(ctx, parentSessionID, id.ParentAgent); err == nil {
+						entry.ParentRef = &parentID
+					}
+					entry.TeamName = s.registeredTeamFor(ctx, parentSessionID)
+				} else if agentType == "" {
+					// A lead (re)registering after its roster row was swept:
+					// carry the registered team over from the durable
+					// sessions row instead of coming back blank.
+					entry.TeamName = s.registeredTeamFor(ctx, event.SessionID)
+				}
+				if err := s.upsertRoster(ctx, entry); err != nil {
+					slog.Warn("upsert roster entry", "session", event.SessionID, "agent", agent, "roster_id", rosterID, "error", err)
+				} else if event.AgentID != "" {
+					s.regMu.Lock()
+					if s.earlyRegistered == nil {
+						s.earlyRegistered = make(map[string]struct{})
+					}
+					s.earlyRegistered[event.SessionID+"|"+event.AgentID] = struct{}{}
+					s.regMu.Unlock()
+				}
+			}()
+		}
+	} else if s.obsStore != nil {
+		// Throttled last_seen refresh: once per ~30s per (session, agent).
+		if s.rosterLastSeen.shouldRefresh(event.SessionID, agent) {
+			parentHint, _ := data["_parent_session_id"].(string)
+			// Main-thread event of a separate-session teammate: either no
+			// agent_id, or the Go client vouched for the hint (argv marker)
+			// because the payload carried the teammate's own id.
+			argvSrc, _ := data["_agent_name_src"].(string)
+			mainThread := event.AgentID == "" || argvSrc == "argv"
+			go func() {
+				sess := store.Session{
+					SessionID: event.SessionID,
+					AgentName: agent,
+					Host:      hostFromData(data, s.cfg.Host),
+					Username:  s.cfg.User,
+					Status:    store.SessionStatusActive,
+					Runtime:   runtimeFromData(data),
+				}
+				if agentType == "" {
+					sess.Model = modelFromData(data)
+				}
+				if err := s.obsStore.UpsertSession(ctx, sess); err != nil {
+					slog.Warn("upsert session", "session", event.SessionID, "agent", agent, "error", err)
+				}
+				s.touchRoster(ctx, event.SessionID, agent)
+				if m := s.rosterModel(event, data, resolveIdentity(event, data)); m != "" {
+					if err := s.obsStore.SetRosterModel(ctx, event.SessionID, agent, m); err != nil {
+						slog.Warn("set roster model", "session", event.SessionID, "agent", agent, "error", err)
+					}
+				}
+				if agentType != "" && mainThread {
+					s.backfillTeammateParent(ctx, event.SessionID, agent, parentHint)
+				}
+			}()
+		}
+	}
+	return agent
+}
+
+// isVouchedPaneMainThread reports whether event comes from a pane teammate's
+// own main thread with the argv identity the hook client vouched for.
+func isVouchedPaneMainThread(event hook.HookEvent, data map[string]interface{}) bool {
+	src, _ := data["_agent_name_src"].(string)
+	name, _ := data["_agent_name"].(string)
+	psid, _ := data["_parent_session_id"].(string)
+	return src == "argv" && name != "" && psid != "" && psid != event.SessionID
+}
+
 // hostFromData extracts the hook client's "_host" enrichment field so
 // observability writes attribute to the event's originating host (remote
 // client) rather than always the hub's own configured host. The value is
@@ -587,6 +880,18 @@ func hostFromData(data map[string]interface{}, fallback string) string {
 		return shortHostname(v)
 	}
 	return shortHostname(fallback)
+}
+
+// runtimeFromData is the runtime a hook event came from. The Codex hook client
+// marks every event "_runtime":"codex"; Claude Code's carries no marker, so an
+// absent or unknown value is claude_code. The sessions and roster upserts take
+// it from here so a Codex event cannot stamp its session as claude_code over
+// what /session wrote.
+func runtimeFromData(data map[string]interface{}) string {
+	if v, _ := data["_runtime"].(string); v == store.RateRuntimeCodex {
+		return store.RateRuntimeCodex
+	}
+	return store.RateRuntimeClaudeCode
 }
 
 func shortHostname(h string) string {
@@ -636,140 +941,7 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 				break
 			}
 
-			agent := resolvedAgentName(data, agentType)
-			isNew := s.sessions.Upsert(event.SessionID, strings.TrimPrefix(agent, "@"))
-			if spawnerType, _ := data["_spawner_type"].(string); spawnerType != "" {
-				// Sub-subagent: SubagentStart is the registration authority.
-				// Skip roster/session creation here to prevent competing writes.
-				break
-			}
-			if isNew {
-				s.metrics.SessionsTotal.With(prometheus.Labels{
-					"host": s.cfg.Host,
-				}).Inc()
-				// Early upsert: make the session visible in MySQL immediately
-				// (not just after Stop). Paired with an agent_roster row so
-				// roster queries can see live agents. §1.1 + §2.1 of P0-roster.
-				if s.obsStore != nil {
-					now := time.Now().UTC()
-					spawnerType, _ := data["_spawner_type"].(string)
-					go func() {
-						if event.AgentID != "" {
-							if existingID, err := s.obsStore.ResolveRosterID(ctx, event.SessionID, agent); err == nil {
-								if existing, err := s.obsStore.GetRosterEntry(ctx, existingID); err == nil &&
-									existing.AgentID != "" && existing.AgentID != event.AgentID {
-									slog.Debug("roster row belongs to another instance; deferring to SubagentStart",
-										"session", event.SessionID, "agent", agent, "agent_id", event.AgentID, "owner_agent_id", existing.AgentID)
-									return
-								}
-							}
-						}
-						sess := store.Session{
-							SessionID: event.SessionID,
-							AgentName: agent,
-							Host:      hostFromData(data, s.cfg.Host),
-							Username:  s.cfg.User,
-							Status:    store.SessionStatusActive,
-							Runtime:   "claude_code",
-						}
-						// Model only for the lead — teammate events carry
-						// the lead's _model (hook client reads the parent
-						// transcript), so stamping it clobbers the sessions
-						// row. health-collector sources teammate model from
-						// token_ledger.model (authoritative).
-						if agentType == "" {
-							sess.Model = modelFromData(data)
-						}
-						if err := s.obsStore.UpsertSession(ctx, sess); err != nil {
-							slog.Warn("upsert session", "session", event.SessionID, "agent", agent, "error", err)
-						}
-						// Relationship heuristic for S2: empty agentType = lead,
-						// non-empty = teammate (the predominant Agent Teams case).
-						// A non-empty spawnerType means a teammate spawned this via
-						// the Agent tool — a sub-subagent, not a direct teammate.
-						// Gate 1 refines via meta.json taskKind.
-						rel := "lead"
-						parentAgent := ""
-						if agentType != "" {
-							rel = "teammate"
-							if spawnerType != "" {
-								parentAgent = agentNameFor(spawnerType)
-								rel = "subagent"
-							}
-						}
-						rosterID := roster.GenerateRosterID()
-						boundAt := now
-						sid := event.SessionID
-						entry := store.RosterEntry{
-							RosterID:     rosterID,
-							SessionID:    &sid,
-							AgentName:    agent,
-							Host:         hostFromData(data, s.cfg.Host),
-							Runtime:      "claude_code",
-							Relationship: rel,
-							CreatedAt:    now,
-							BoundAt:      &boundAt,
-							AgentID:      event.AgentID,
-						}
-						// Attempt to resolve the parent's roster_id as parent_ref.
-						// macOS separate-session teammates carry _parent_session_id
-						// (injected by teamster.py from the process's CLI args) —
-						// resolve the parent in THAT session. Hub/Linux teammates
-						// share the lead's session_id, so fall back to resolving
-						// within this event's own session.
-						// Also inherit team_name: prefer _team_name from the event
-						// (macOS), else the lead's roster entry.
-						parentSessionID := event.SessionID
-						if psid, _ := data["_parent_session_id"].(string); psid != "" {
-							parentSessionID = psid
-						}
-						if agentType != "" || parentSessionID != event.SessionID {
-							if parentID, err := s.obsStore.ResolveRosterID(ctx, parentSessionID, parentAgent); err == nil {
-								entry.ParentRef = &parentID
-							}
-							if leadRID, err := s.obsStore.ResolveRosterID(ctx, parentSessionID, ""); err == nil {
-								if leadRoster, err := s.obsStore.GetRosterEntry(ctx, leadRID); err == nil && leadRoster.TeamName != "" {
-									entry.TeamName = leadRoster.TeamName
-								}
-							}
-							if entry.TeamName == "" {
-								if tn, _ := data["_team_name"].(string); tn != "" {
-									entry.TeamName = tn
-								}
-							}
-						}
-						if err := s.obsStore.UpsertRosterEntry(ctx, entry); err != nil {
-							slog.Warn("upsert roster entry", "session", event.SessionID, "agent", agent, "roster_id", rosterID, "error", err)
-						} else if event.AgentID != "" {
-							s.regMu.Lock()
-							if s.earlyRegistered == nil {
-								s.earlyRegistered = make(map[string]struct{})
-							}
-							s.earlyRegistered[event.SessionID+"|"+event.AgentID] = struct{}{}
-							s.regMu.Unlock()
-						}
-					}()
-				}
-			} else if s.obsStore != nil {
-				// Throttled last_seen refresh: once per ~30s per (session, agent).
-				if s.rosterLastSeen.shouldRefresh(event.SessionID, agent) {
-					go func() {
-						sess := store.Session{
-							SessionID: event.SessionID,
-							AgentName: agent,
-							Host:      hostFromData(data, s.cfg.Host),
-							Username:  s.cfg.User,
-							Status:    store.SessionStatusActive,
-						}
-						if agentType == "" {
-							sess.Model = modelFromData(data)
-						}
-						if err := s.obsStore.UpsertSession(ctx, sess); err != nil {
-							slog.Warn("upsert session", "session", event.SessionID, "agent", agent, "error", err)
-						}
-					}()
-				}
-			}
+			agent := s.registerOrRefreshAgent(ctx, event, data, agentType)
 			s.metrics.HookEventsTotal.With(prometheus.Labels{
 				"event":      event.HookEventName,
 				"host":       s.cfg.Host,
@@ -787,6 +959,11 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 				}).Inc()
 			}
 		case "Stop", "SubagentStop":
+			if event.HookEventName == "Stop" && isVouchedPaneMainThread(event, data) {
+				// A pane teammate whose turn is text only fires no PreToolUse;
+				// its Stop is the first event that can register it.
+				s.registerOrRefreshAgent(ctx, event, data, agentType)
+			}
 			s.metrics.HookEventsTotal.With(prometheus.Labels{
 				"event":      event.HookEventName,
 				"host":       s.cfg.Host,
@@ -804,6 +981,9 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 			// end), so a teammate between turns reads as "processing" the
 			// whole time it's alive. Identity here is teammate_name, not
 			// agent_type (this isn't a tool call).
+			if isVouchedPaneMainThread(event, data) {
+				s.registerOrRefreshAgent(ctx, event, data, agentType)
+			}
 			agent := agentNameFor(event.TeammateName)
 			if agent != "" {
 				s.turnStates.EndTurnForAgent(event.SessionID, agent)
@@ -845,7 +1025,15 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 	switch event.HookEventName {
 	case "PreToolUse":
 		toolInput := normaliseToolInput(event.ToolInput)
+		// WMS focus is keyed on the resolved name, the same key a claim's
+		// status change opens under, never the harness agent_type every pane
+		// teammate shares ("general-purpose").
+		wmsKey := s.wmsAgentKey(event, data)
 		switch event.ToolName {
+		case "mcp__roster__" + mcproster.MCPToolRegisterPeer:
+			if hook.StrField(toolInput, "team_name", 128) != "" {
+				s.teamNameNudge.setTeamName(event.SessionID)
+			}
 		// WMS label population uses PreToolUse (not PostToolUse) because Claude Code
 		// does not fire PostToolUse for successful MCP calls. The caller-provides-ID
 		// design means the id is in the tool INPUT, so PreToolUse has all data needed.
@@ -857,35 +1045,35 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 		// allocator, so the sessions pointer is redundant for v3.
 		case mcpwms.MCPToolCreateOutcome:
 			if id := hook.StrField(toolInput, "id", 64); id != "" {
-				s.focusNudge.setFocus(event.SessionID, agentNameFor(agentType))
+				s.focusNudge.setFocus(event.SessionID, wmsKey)
 				s.sessions.SetOutcome(event.SessionID, agentType, id)
 				if s.obsStore != nil {
-					key := store.SessionKey{SessionID: event.SessionID, AgentName: agentNameFor(agentType)}
+					key := store.SessionKey{SessionID: event.SessionID, AgentName: wmsKey}
 					go func() {
 						if err := s.obsStore.OpenFocusInterval(ctx, key, wms.EntityOutcome, id); err != nil {
 							slog.Warn("open focus interval", "session", key.SessionID, "agent", key.AgentName, "entity_type", wms.EntityOutcome, "entity_id", id, "error", err)
 						}
 					}()
 				}
-				s.stashMCPIdentity(mcpwms.ToolCreateOutcome, id, event.SessionID, agentType)
+				s.stashMCPIdentity(mcpwms.ToolCreateOutcome, id, event.SessionID, strings.TrimPrefix(wmsKey, "@"))
 			}
 		case mcpwms.MCPToolCreateWorkUnit:
 			if id := hook.StrField(toolInput, "id", 64); id != "" {
-				s.focusNudge.setFocus(event.SessionID, agentNameFor(agentType))
+				s.focusNudge.setFocus(event.SessionID, wmsKey)
 				s.sessions.SetWorkUnit(event.SessionID, agentType, id)
 				if s.obsStore != nil {
-					key := store.SessionKey{SessionID: event.SessionID, AgentName: agentNameFor(agentType)}
+					key := store.SessionKey{SessionID: event.SessionID, AgentName: wmsKey}
 					go func() {
 						if err := s.obsStore.OpenFocusInterval(ctx, key, wms.EntityWorkUnit, id); err != nil {
 							slog.Warn("open focus interval", "session", key.SessionID, "agent", key.AgentName, "entity_type", wms.EntityWorkUnit, "entity_id", id, "error", err)
 						}
 					}()
 				}
-				s.stashMCPIdentity(mcpwms.ToolCreateWorkUnit, id, event.SessionID, agentType)
+				s.stashMCPIdentity(mcpwms.ToolCreateWorkUnit, id, event.SessionID, strings.TrimPrefix(wmsKey, "@"))
 			}
 		case mcpwms.MCPToolUpdateOutcomeStatus:
 			if id := hook.StrField(toolInput, "id", 64); id != "" {
-				s.stashMCPIdentity(mcpwms.ToolUpdateOutcomeStatus, id, event.SessionID, agentType)
+				s.stashMCPIdentity(mcpwms.ToolUpdateOutcomeStatus, id, event.SessionID, strings.TrimPrefix(wmsKey, "@"))
 			}
 		case mcpwms.MCPToolUpdateWorkUnitStatus:
 			// Register the workunit ref when an agent transitions it to active so
@@ -895,7 +1083,7 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 				if id := hook.StrField(toolInput, "id", 64); id != "" {
 					s.sessions.SetWorkUnit(event.SessionID, agentType, id)
 					if s.obsStore != nil {
-						key := store.SessionKey{SessionID: event.SessionID, AgentName: agentNameFor(agentType)}
+						key := store.SessionKey{SessionID: event.SessionID, AgentName: wmsKey}
 						go func() {
 							if err := s.obsStore.OpenFocusInterval(ctx, key, wms.EntityWorkUnit, id); err != nil {
 								slog.Warn("open focus interval", "session", key.SessionID, "agent", key.AgentName, "entity_type", wms.EntityWorkUnit, "entity_id", id, "error", err)
@@ -905,7 +1093,7 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 				}
 			}
 			if id := hook.StrField(toolInput, "id", 64); id != "" {
-				s.stashMCPIdentity(mcpwms.ToolUpdateWorkUnitStatus, id, event.SessionID, agentType)
+				s.stashMCPIdentity(mcpwms.ToolUpdateWorkUnitStatus, id, event.SessionID, strings.TrimPrefix(wmsKey, "@"))
 			}
 		// wms_setFocus is the explicit per-agent focus signal: the agent
 		// declares the entity it is now working on, which is what attributes
@@ -915,7 +1103,7 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 			entityType := hook.StrField(toolInput, "entityType", 64)
 			id := hook.StrField(toolInput, "entityID", 64)
 			if id != "" {
-				s.focusNudge.setFocus(event.SessionID, agentNameFor(agentType))
+				s.focusNudge.setFocus(event.SessionID, wmsKey)
 				switch entityType {
 				case wms.EntityOutcome:
 					s.sessions.SetOutcome(event.SessionID, agentType, id)
@@ -923,26 +1111,26 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 					s.sessions.SetWorkUnit(event.SessionID, agentType, id)
 				}
 				if s.obsStore != nil && (entityType == wms.EntityOutcome || entityType == wms.EntityWorkUnit) {
-					key := store.SessionKey{SessionID: event.SessionID, AgentName: agentNameFor(agentType)}
+					key := store.SessionKey{SessionID: event.SessionID, AgentName: wmsKey}
 					go func() {
 						if err := s.obsStore.OpenFocusInterval(ctx, key, entityType, id); err != nil {
 							slog.Warn("open focus interval", "session", key.SessionID, "agent", key.AgentName, "entity_type", entityType, "entity_id", id, "error", err)
 						}
 					}()
 				}
-				s.stashMCPIdentity(mcpwms.ToolSetFocus, id, event.SessionID, agentType)
+				s.stashMCPIdentity(mcpwms.ToolSetFocus, id, event.SessionID, strings.TrimPrefix(wmsKey, "@"))
 			}
 		case mcpwms.MCPToolTagEntity:
 			if id := hook.StrField(toolInput, "entityID", 64); id != "" {
-				s.stashMCPIdentity(mcpwms.ToolTagEntity, id, event.SessionID, agentType)
+				s.stashMCPIdentity(mcpwms.ToolTagEntity, id, event.SessionID, strings.TrimPrefix(wmsKey, "@"))
 			}
 		case mcpwms.MCPToolUpdateStatus:
 			if id := hook.StrField(toolInput, "entityID", 64); id != "" {
-				s.stashMCPIdentity(mcpwms.ToolUpdateStatus, id, event.SessionID, agentType)
+				s.stashMCPIdentity(mcpwms.ToolUpdateStatus, id, event.SessionID, strings.TrimPrefix(wmsKey, "@"))
 			}
 		case mcpwms.MCPToolClaimWorkUnit:
 			if id := hook.StrField(toolInput, "id", 64); id != "" {
-				s.stashMCPIdentity(mcpwms.ToolClaimWorkUnit, id, event.SessionID, agentType)
+				s.stashMCPIdentity(mcpwms.ToolClaimWorkUnit, id, event.SessionID, strings.TrimPrefix(wmsKey, "@"))
 			}
 		// wms_assignWorkUnit is NOT a trigger per SPEC §4.4 / ERRATA E-04.
 		case "mcp__activity__reportActivity":
@@ -1164,7 +1352,9 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 			s.pressureNudge.clearAgent(event.SessionID, agent)
 			s.wmsWarnings.clearAgent(event.SessionID, agent)
 			s.rosterLastSeen.clearAgent(event.SessionID, agent)
-			s.turnStates.EndTurnForAgent(event.SessionID, agent)
+			if !mailboxStopBlocked(data) {
+				s.turnStates.EndTurnForAgent(event.SessionID, agent)
+			}
 		} else {
 			// Lead stop: end the lead's turn and clear every agent's per-turn
 			// state. This does NOT mean the session ended — Claude Code emits
@@ -1177,7 +1367,9 @@ func (s *Server) dispatchObservability(event hook.HookEvent, data map[string]int
 			s.pressureNudge.clearSession(event.SessionID)
 			s.wmsWarnings.clearSession(event.SessionID)
 			s.rosterLastSeen.clearSession(event.SessionID)
-			s.turnStates.EndTurn(event.SessionID)
+			if !mailboxStopBlocked(data) {
+				s.turnStates.EndTurn(event.SessionID)
+			}
 			s.regMu.Lock()
 			for k := range s.instanceRegistry {
 				if strings.HasPrefix(k, event.SessionID+"|") {
@@ -1243,12 +1435,14 @@ func (s *Server) registerSubagentStart(ctx context.Context, event hook.HookEvent
 					Host:      hostFromData(data, s.cfg.Host),
 					Username:  s.cfg.User,
 					Status:    store.SessionStatusActive,
+					Runtime:   runtimeFromData(data),
 					// Model intentionally omitted — the store's COALESCE guard on
 					// that column protects against an empty value clobbering one
 					// already captured from a prior event.
 				}); err != nil {
 					slog.Warn("upsert session", "session", event.SessionID, "agent", inst.name, "error", err)
 				}
+				s.touchRoster(ctx, event.SessionID, inst.name)
 			}()
 		}
 		// A resumed instance may still carry a nil ParentRef from a spawn-time
@@ -1256,6 +1450,7 @@ func (s *Server) registerSubagentStart(ctx context.Context, event hook.HookEvent
 		// see selfHealParentRef's doc comment for why this is safe to call on
 		// every resume.
 		s.selfHealParentRef(ctx, event, instKey)
+		s.recordSubagentStartModel(ctx, event, data, inst.name)
 		// SubagentStart marks the subagent processing the same way a lead's
 		// UserPromptSubmit does — without this, a subagent that never
 		// receives its own UserPromptSubmit would stay at the
@@ -1269,8 +1464,52 @@ func (s *Server) registerSubagentStart(ctx context.Context, event hook.HookEvent
 
 	// Unknown key — new spawn or hookd-restart resume.
 	name := s.registerNewSubagentInstance(ctx, event, data, instKey)
+	s.regMu.Lock()
+	inst, registered := s.instanceRegistry[instKey]
+	s.regMu.Unlock()
+	if registered && s.obsStore != nil && (!inst.parentKnown || !inst.descKnown) {
+		go s.healTimed(event, instKey, selfHealTimedDelays)
+	}
+	s.recordSubagentStartModel(ctx, event, data, name)
 	s.turnStates.StartTurn(event.SessionID, name)
 	return name
+}
+
+// recordSubagentStartModel stamps the child's own model, which the hook client
+// reads from the child's transcript (or sidecar) on SubagentStart only, onto
+// its roster row. Every other event of an in-process teammate or subagent
+// carries its parent's model.
+func (s *Server) recordSubagentStartModel(ctx context.Context, event hook.HookEvent, data map[string]interface{}, name string) {
+	m := modelFromData(data)
+	if m == "" || s.obsStore == nil {
+		return
+	}
+	go func() {
+		if err := s.obsStore.SetRosterModel(ctx, event.SessionID, name, m); err != nil {
+			slog.Warn("set roster model", "session", event.SessionID, "agent", name, "error", err)
+		}
+	}()
+}
+
+// rosterModel is the model to record on the roster row this event registers
+// or refreshes. _model comes from the event's transcript_path, which is the
+// agent's own only for a lead and a pane teammate (its own session); an
+// in-process teammate's events carry the lead's. A teammate without a model
+// of its own falls back to the alias its spawning Agent call gave.
+func (s *Server) rosterModel(event hook.HookEvent, data map[string]interface{}, id AgentIdentity) string {
+	if id.Backend == BackendLead || id.Backend == BackendPane {
+		if m := modelFromData(data); m != "" {
+			return m
+		}
+	}
+	if id.Relationship != "teammate" {
+		return ""
+	}
+	spawnSession := event.SessionID
+	if psid, _ := data["_parent_session_id"].(string); psid != "" {
+		spawnSession = psid
+	}
+	return s.teammateModels.lookup(spawnSession, strings.TrimPrefix(id.AgentName, "@"))
 }
 
 // registerNewSubagentInstance handles a SubagentStart whose instance key is
@@ -1322,7 +1561,16 @@ func (s *Server) registerNewSubagentInstance(ctx context.Context, event hook.Hoo
 		}
 	}
 
-	baseName, spawnerType, fifoDesc := s.subagentNames.popWithDescription(sessionID, agentType)
+	baseName, spawnerType, fifoDesc, boundSpawn := s.subagentNames.takeBound(sessionID, agentType, event.AgentID)
+	if !boundSpawn {
+		baseName, spawnerType, fifoDesc = s.subagentNames.popWithDescription(sessionID, agentType)
+	}
+	if baseName == "" && agentType != "" {
+		// An in-process teammate's agent_type is its spawn name, so the pop
+		// above misses the entry its spawn queued under the subagent_type.
+		// Retire that entry here so it cannot name a later subagent.
+		s.subagentNames.discardNamed(sessionID, agentType)
+	}
 	// spawnerKnown distinguishes "the FIFO gave us a confirmed answer, and
 	// that answer happens to be the lead" (baseName came back non-empty,
 	// spawnerType=="" because the lead's own events carry no agent_type)
@@ -1375,13 +1623,25 @@ func (s *Server) registerNewSubagentInstance(ctx context.Context, event hook.Hoo
 		spawnerKnown = false
 	}
 
+	// A spawn the FIFO (or its bound result) predicted came from an Agent-tool
+	// call, so it is a subagent whoever spawned it; an empty spawnerType only
+	// means the spawner was the lead. An in-process teammate's SubagentStart
+	// never matches a queued entry (its agent_type is its nickname), so it
+	// stays "teammate".
 	rel := "teammate"
 	parentAgent := "" // resolves to the lead when empty AND spawnerKnown
-	if spawnerType != "" {
+	if spawnerKnown {
 		rel = "subagent"
+	}
+	if spawnerType != "" {
 		parentAgent = agentNameFor(spawnerType)
 	}
 	if sidecarMeta != nil && sidecarMeta.SpawnDepth > 0 {
+		rel = "subagent"
+	}
+	if boundSpawn {
+		// Claude Code reported this spawn as an async subagent launch; a
+		// teammate spawn reports teammate_spawned instead.
 		rel = "subagent"
 	}
 
@@ -1416,18 +1676,31 @@ func (s *Server) registerNewSubagentInstance(ctx context.Context, event hook.Hoo
 		}
 	}
 	rosterID := roster.GenerateRosterID()
+	backend := BackendInProcess
+	if rel == "subagent" {
+		backend = BackendSubagent
+	}
+	if backend == BackendUnknown {
+		slog.Warn("unclassified agent backend",
+			"session", sessionID,
+			"agent", unique,
+			"agent_type", agentType)
+		s.metrics.IdentityUnclassified.Inc()
+	}
 	entry := store.RosterEntry{
 		RosterID:     rosterID,
 		SessionID:    &sid,
 		AgentName:    unique,
 		AgentID:      event.AgentID,
 		Host:         hostFromData(data, s.cfg.Host),
-		Runtime:      "claude_code",
+		Runtime:      runtimeFromData(data),
 		Relationship: rel,
+		Backend:      backend,
 		CreatedAt:    now,
 		BoundAt:      &boundAt,
 	}
-	if sidecarMeta != nil && sidecarMeta.Model != "" {
+	entry.Model = modelFromData(data)
+	if entry.Model == "" && sidecarMeta != nil {
 		entry.Model = sidecarMeta.Model
 	}
 	// The sidecar is exact per agent_id; the FIFO can cross-label parallel
@@ -1465,21 +1738,25 @@ func (s *Server) registerNewSubagentInstance(ctx context.Context, event hook.Hoo
 		// honest unknown that selfHealParentRef can correct once the sidecar
 		// becomes readable (ctop and the roster/health APIs already render a
 		// nil ParentRef as an unparented top-level row, not an error).
+		if entry.ParentRef == nil {
+			if parentID, ok := s.inProcessTeammateParent(ctx, sessionID, sidecarMeta); ok {
+				entry.ParentRef = &parentID
+			}
+		}
 		if entry.ParentRef == nil && spawnerKnown {
 			if parentID, err := s.obsStore.ResolveRosterID(ctx, sessionID, parentAgent); err == nil {
 				entry.ParentRef = &parentID
 			}
 		}
-		if leadRID, err := s.obsStore.ResolveRosterID(ctx, sessionID, ""); err == nil {
-			if leadRoster, err := s.obsStore.GetRosterEntry(ctx, leadRID); err == nil {
-				entry.TeamName = leadRoster.TeamName
-			}
+		entry.TeamName = s.registeredTeamFor(ctx, sessionID)
+		if entry.TeamName == "" {
+			entry.TeamName = s.parentTeam(ctx, entry.ParentRef)
 		}
-		if err := s.obsStore.UpsertRosterEntry(ctx, entry); err != nil {
+		if err := s.upsertRoster(ctx, entry); err != nil {
 			slog.Warn("upsert roster entry", "session", sessionID, "agent", unique, "roster_id", rosterID, "error", err)
 		}
 	}
-	s.instanceRegistry[instKey] = instanceEntry{name: unique, rosterID: rosterID, parentKnown: entry.ParentRef != nil, descKnown: descFromSidecar}
+	s.instanceRegistry[instKey] = instanceEntry{name: unique, rosterID: rosterID, parentKnown: entry.ParentRef != nil, descKnown: descFromSidecar, teamKnown: entry.TeamName != ""}
 	s.regMu.Unlock()
 
 	s.subagentNames.setResolved(sessionID, agentType, unique, spawnerType)
@@ -1496,7 +1773,7 @@ func (s *Server) registerNewSubagentInstance(ctx context.Context, event hook.Hoo
 			Host:      hostFromData(data, s.cfg.Host),
 			Username:  s.cfg.User,
 			Status:    store.SessionStatusActive,
-			Runtime:   "claude_code",
+			Runtime:   runtimeFromData(data),
 		}); err != nil {
 			slog.Warn("upsert session", "session", sessionID, "agent", unique, "error", err)
 		}
@@ -1593,7 +1870,8 @@ func (s *Server) completeEarlyRegistration(ctx context.Context, event hook.HookE
 	}
 	entry.ParentRef = &parentID
 	entry.Relationship = "subagent"
-	if err := s.obsStore.UpsertRosterEntry(ctx, entry); err != nil {
+	entry.Backend = BackendSubagent
+	if err := s.upsertRoster(ctx, entry); err != nil {
 		slog.Warn("early registration: set parent_ref", "session", event.SessionID, "roster_id", rosterID, "error", err)
 		return
 	}
@@ -1612,6 +1890,7 @@ type subagentMeta struct {
 	Model         string `json:"model"`
 	SpawnDepth    int    `json:"spawnDepth"`
 	Description   string `json:"description"`
+	TaskKind      string `json:"taskKind"`
 }
 
 // readSubagentMeta reads and parses a subagent's meta.json sidecar.
@@ -1650,6 +1929,26 @@ func (s *Server) resolveParentRosterID(ctx context.Context, sessionID, parentAge
 	return s.obsStore.ResolveRosterID(ctx, sessionID, parentName)
 }
 
+// inProcessTeammateParent resolves an Agent-Teams in-process teammate's parent
+// to the lead. Neither general parent signal works for one: its sidecar has no
+// parentAgentId (the lead has no agent_id), and the lead's Agent-tool FIFO
+// entry is keyed by subagent_type while the teammate's events carry its
+// nickname, so the pop misses. The sidecar's taskKind is the exact signal, and
+// an in-process teammate shares the lead's session, so the parent is that
+// session's lead row. Anything else (no sidecar, a nested spawn, a sidecar
+// naming its parent) returns false and keeps the honest nil.
+func (s *Server) inProcessTeammateParent(ctx context.Context, sessionID string, meta *subagentMeta) (string, bool) {
+	if meta == nil || meta.TaskKind != taskKindInProcessTeammate || meta.ParentAgentID != "" || meta.SpawnDepth > 0 {
+		return "", false
+	}
+	leadID, err := s.obsStore.ResolveRosterID(ctx, sessionID, "")
+	if err != nil {
+		slog.Warn("resolve in-process teammate parent: lead roster row not found", "session", sessionID, "error", err)
+		return "", false
+	}
+	return leadID, true
+}
+
 // readSidecarForEvent reads a subagent's own .meta.json sidecar
 // (<parentTranscriptDir>/subagents/agent-<agent_id>.meta.json, written by
 // Claude Code itself at spawn time, same layout hook.go's
@@ -1675,10 +1974,66 @@ func readSidecarForEvent(event hook.HookEvent) *subagentMeta {
 	metaPath := filepath.Join(childDir, "subagents", "agent-"+event.AgentID+".meta.json")
 	meta, err := readSubagentMeta(metaPath)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// Claude Code writes the sidecar a moment after SubagentStart, so a
+			// missing file is the expected state at registration; the heal
+			// paths retry it. Anything else (permissions, bad JSON) is a fault.
+			slog.Debug("read subagent sidecar: not written yet", "session", event.SessionID, "agent_id", event.AgentID, "path", metaPath)
+			return nil
+		}
 		slog.Warn("read subagent sidecar", "session", event.SessionID, "agent_id", event.AgentID, "path", metaPath, "error", err)
 		return nil
 	}
 	return meta
+}
+
+// backfillTeammateParent repairs a separate-session teammate whose roster row
+// was created without a parent_ref or team_name. The registration block above
+// runs once per teammate (isNew-gated) and nothing else heals the row, so a
+// single missed parent-session hint on the teammate's first event would
+// otherwise orphan it for life. Any later main-thread event that carries the
+// hint (the throttled refresh path calls this) fills in only what is still
+// blank: an existing parent_ref or team_name is never overwritten.
+func (s *Server) backfillTeammateParent(ctx context.Context, sessionID, agent, parentSessionID string) {
+	if parentSessionID == "" || parentSessionID == sessionID {
+		return
+	}
+	rid, err := s.obsStore.ResolveRosterID(ctx, sessionID, agent)
+	if err != nil {
+		return
+	}
+	entry, err := s.obsStore.GetRosterEntry(ctx, rid)
+	if err != nil {
+		return
+	}
+	changed := false
+	if entry.ParentRef == nil {
+		if parentID, err := s.obsStore.ResolveRosterID(ctx, parentSessionID, ""); err == nil {
+			entry.ParentRef = &parentID
+			changed = true
+		} else {
+			// registeredTeamFor below can still heal team_name from the durable
+			// sessions row, but parent_ref has no such fallback: a swept lead
+			// roster row leaves it half-healed on every refresh. Say so.
+			slog.Warn("backfill teammate parent: lead roster row not found",
+				"session", sessionID, "agent", agent, "parent_session", parentSessionID, "error", err)
+		}
+	}
+	if entry.TeamName == "" {
+		if team := s.registeredTeamFor(ctx, parentSessionID); team != "" {
+			entry.TeamName = team
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	// entry is the complete row from GetRosterEntry on purpose: UpsertRosterEntry
+	// overwrites model, relationship and bus_team unconditionally, so a partial
+	// entry literal here would blank them. Do not "optimise" this into one.
+	if err := s.upsertRoster(ctx, entry); err != nil {
+		slog.Warn("backfill teammate parent", "session", sessionID, "agent", agent, "error", err)
+	}
 }
 
 // selfHealMaxAttempts bounds how many SubagentStart resumes will retry a nil
@@ -1689,6 +2044,15 @@ func readSidecarForEvent(event hook.HookEvent) *subagentMeta {
 // agent's every turn-resume (@agent-defs had 17 in one session) into a disk
 // read plus a DB round trip for the rest of its life.
 const selfHealMaxAttempts = 3
+
+// selfHealMaxSidecarMisses is how many heal attempts may be refunded because
+// the sidecar did not exist yet. Claude Code writes an in-process teammate's
+// sidecar 16-36 s after its SubagentStart, by which time a busy teammate has
+// launched more than selfHealMaxAttempts heals; without the refund the budget
+// is spent before the answer exists. At selfHealMinSpacing that covers about
+// two minutes, after which misses count like any other attempt. A var so tests
+// can pin the pre-refund behaviour.
+var selfHealMaxSidecarMisses = 24
 
 // selfHealMinSpacing is the minimum gap between heal attempts launched from
 // an instance's tool events, so a Pre/Post pair can't burn the whole budget
@@ -1721,6 +2085,58 @@ func (s *Server) selfHealParentRef(ctx context.Context, event hook.HookEvent, in
 	s.instanceRegistry[instKey] = inst
 	s.regMu.Unlock()
 
+	s.selfHealCore(ctx, event, instKey, true)
+}
+
+// selfHealTimedDelays is the schedule healTimed re-reads a new instance's
+// sidecar on, measured from registration. It exists because event-driven
+// heals need a later event: an in-process teammate that registers before
+// Claude Code has written its sidecar, then goes idle, produces no event for
+// the heal to ride on, and its parent_ref stays NULL for good. The schedule
+// covers Claude Code's observed write lag (up to ~36 s) with margin. A var so
+// tests can shrink it; healTimed takes it as an argument, read when the heal
+// is started, so a test swapping it never races a running heal.
+var selfHealTimedDelays = []time.Duration{
+	time.Second, 3 * time.Second, 8 * time.Second, 20 * time.Second,
+	45 * time.Second, 90 * time.Second, 150 * time.Second,
+}
+
+// healTimed retries selfHealCore on delays until the instance's
+// parent and description are known, the instance leaves the registry, or the
+// server closes. Its attempts are not counted against selfHealMaxAttempts
+// (the schedule bounds them), so they neither consume nor refund the
+// event-driven budget.
+func (s *Server) healTimed(event hook.HookEvent, instKey string, delays []time.Duration) {
+	var last time.Duration
+	for _, at := range delays {
+		select {
+		case <-time.After(at - last):
+		case <-s.sweepStop:
+			return
+		}
+		last = at
+		s.regMu.Lock()
+		inst, ok := s.instanceRegistry[instKey]
+		s.regMu.Unlock()
+		if !ok || (inst.parentKnown && inst.descKnown) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s.selfHealCore(ctx, event, instKey, false)
+		cancel()
+	}
+}
+
+// selfHealCore is one heal pass. counted is true when the caller already
+// charged the pass to selfHealMaxAttempts, so a pass that learned nothing
+// because the answer does not exist yet can be refunded.
+func (s *Server) selfHealCore(ctx context.Context, event hook.HookEvent, instKey string, counted bool) {
+	s.regMu.Lock()
+	inst, ok := s.instanceRegistry[instKey]
+	s.regMu.Unlock()
+	if !ok {
+		return
+	}
 	entry, err := s.obsStore.GetRosterEntry(ctx, inst.rosterID)
 	if err != nil {
 		return
@@ -1730,12 +2146,30 @@ func (s *Server) selfHealParentRef(ctx context.Context, event hook.HookEvent, in
 	if !needParent {
 		s.markParentKnown(instKey)
 	}
+	if entry.TeamName == "" {
+		if team := s.healTeamFor(ctx, event.SessionID, entry.ParentRef); team != "" {
+			if err := s.obsStore.SetRosterTeamName(ctx, inst.rosterID, team); err != nil {
+				slog.Warn("self-heal: set team_name", "session", event.SessionID, "roster_id", inst.rosterID, "error", err)
+			} else {
+				entry.TeamName = team
+			}
+		}
+	}
+	if entry.TeamName != "" {
+		s.markTeamKnown(instKey)
+	}
 	if !needParent && !needDesc {
+		if entry.TeamName == "" && counted {
+			s.refundTeamMiss(instKey)
+		}
 		return
 	}
 
 	sidecarMeta := readSidecarForEvent(event)
 	if sidecarMeta == nil {
+		if counted {
+			s.refundSidecarMiss(instKey)
+		}
 		return
 	}
 	// The sidecar description is ground truth for this agent_id, so unlike
@@ -1750,16 +2184,46 @@ func (s *Server) selfHealParentRef(ctx context.Context, event hook.HookEvent, in
 			s.markDescKnown(instKey)
 		}
 	}
-	if !needParent || sidecarMeta.ParentAgentID == "" {
+	if entry.Relationship == "subagent" && sidecarMeta.TaskKind == taskKindInProcessTeammate && sidecarMeta.SpawnDepth == 0 {
+		// A teammate whose nickname matched a queued subagent_type entry was
+		// taken for a subagent; its sidecar says otherwise.
+		entry.Relationship = "teammate"
+		entry.Backend = BackendInProcess
+		if err := s.upsertRoster(ctx, entry); err != nil {
+			slog.Warn("self-heal: correct relationship", "session", event.SessionID, "roster_id", inst.rosterID, "error", err)
+		}
+	}
+	if entry.Relationship == "teammate" && sidecarMeta.SpawnDepth > 0 && sidecarMeta.TaskKind != taskKindInProcessTeammate {
+		// A lead's synchronous subagent registered before its sidecar existed
+		// looks like a teammate (the lead's spawner type is empty). The sidecar
+		// settles it: Agent-Teams teammates are spawnDepth 0.
+		entry.Relationship = "subagent"
+		entry.Backend = BackendSubagent
+		if err := s.upsertRoster(ctx, entry); err != nil {
+			slog.Warn("self-heal: correct relationship", "session", event.SessionID, "roster_id", inst.rosterID, "error", err)
+		}
+	}
+	if !needParent {
 		return
 	}
-	parentID, err := s.resolveParentRosterID(ctx, event.SessionID, sidecarMeta.ParentAgentID)
-	if err != nil {
-		slog.Warn("self-heal: resolve parent by agent_id", "session", event.SessionID, "agent_id", event.AgentID,
-			"parent_agent_id", sidecarMeta.ParentAgentID, "error", err)
+	var parentID string
+	if sidecarMeta.ParentAgentID != "" {
+		id, err := s.resolveParentRosterID(ctx, event.SessionID, sidecarMeta.ParentAgentID)
+		if err != nil {
+			slog.Warn("self-heal: resolve parent by agent_id", "session", event.SessionID, "agent_id", event.AgentID,
+				"parent_agent_id", sidecarMeta.ParentAgentID, "error", err)
+			return
+		}
+		parentID = id
+	} else if id, ok := s.inProcessTeammateParent(ctx, event.SessionID, sidecarMeta); ok {
+		parentID = id
+	} else {
 		return
 	}
 	entry.ParentRef = &parentID
+	if entry.TeamName == "" {
+		entry.TeamName = s.parentTeam(ctx, entry.ParentRef)
+	}
 	if sidecarMeta.SpawnDepth > 0 {
 		// The sidecar becoming readable also resolves the rel misclassification
 		// that a nil ParentRef at spawn time leaves behind (see
@@ -1767,12 +2231,82 @@ func (s *Server) selfHealParentRef(ctx context.Context, event hook.HookEvent, in
 		// without the other would leave the row internally inconsistent
 		// (a correctly-parented row still labeled "teammate").
 		entry.Relationship = "subagent"
+		entry.Backend = BackendSubagent
 	}
-	if err := s.obsStore.UpsertRosterEntry(ctx, entry); err != nil {
+	if err := s.upsertRoster(ctx, entry); err != nil {
 		slog.Warn("self-heal: correct parent_ref", "session", event.SessionID, "roster_id", inst.rosterID, "error", err)
 		return
 	}
 	s.markParentKnown(instKey)
+}
+
+// parentTeam is the team_name of the roster row parentRef points at. A
+// subagent of a pane teammate registers in the teammate's own session, which
+// has no lead row for registeredTeamFor to read, so its team comes from its
+// parent instead.
+func (s *Server) parentTeam(ctx context.Context, parentRef *string) string {
+	if parentRef == nil {
+		return ""
+	}
+	p, err := s.obsStore.GetRosterEntry(ctx, *parentRef)
+	if err != nil {
+		return ""
+	}
+	return p.TeamName
+}
+
+// healTeamFor is the team an agent registered without one should carry now:
+// its session lead's registered team, else its parent row's. The lead may
+// register (or be named by registerPeer) after a teammate and its subagents
+// already registered, and a pane teammate's subagent lives in a session with
+// no lead row, so neither source is final at registration time.
+func (s *Server) healTeamFor(ctx context.Context, sessionID string, parentRef *string) string {
+	if team := s.registeredTeamFor(ctx, sessionID); team != "" {
+		return team
+	}
+	return s.parentTeam(ctx, parentRef)
+}
+
+func (s *Server) markTeamKnown(instKey string) {
+	s.regMu.Lock()
+	if inst, ok := s.instanceRegistry[instKey]; ok {
+		inst.teamKnown = true
+		s.instanceRegistry[instKey] = inst
+	}
+	s.regMu.Unlock()
+}
+
+// selfHealMaxTeamMisses bounds how many heal attempts may be refunded while an
+// agent's only gap is a team nobody has registered yet. Same budget and
+// reasoning as selfHealMaxSidecarMisses.
+var selfHealMaxTeamMisses = 24
+
+// refundTeamMiss returns a heal attempt that found no team to inherit yet, up
+// to selfHealMaxTeamMisses.
+func (s *Server) refundTeamMiss(instKey string) {
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
+	inst, ok := s.instanceRegistry[instKey]
+	if !ok || inst.teamMisses >= selfHealMaxTeamMisses || inst.healAttempts == 0 {
+		return
+	}
+	inst.teamMisses++
+	inst.healAttempts--
+	s.instanceRegistry[instKey] = inst
+}
+
+// refundSidecarMiss returns a heal attempt spent on a sidecar that does not
+// exist yet, up to selfHealMaxSidecarMisses (see its doc comment).
+func (s *Server) refundSidecarMiss(instKey string) {
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
+	inst, ok := s.instanceRegistry[instKey]
+	if !ok || inst.sidecarMisses >= selfHealMaxSidecarMisses || inst.healAttempts == 0 {
+		return
+	}
+	inst.sidecarMisses++
+	inst.healAttempts--
+	s.instanceRegistry[instKey] = inst
 }
 
 // activityFromData extracts the (tag, display) pair hook.EnrichRecord wrote
@@ -1888,6 +2422,12 @@ func missingRequiredKeys(required []string, present []wms.EntityTag) []string {
 	return missing
 }
 
+// NOTE: this record is written and published directly and is never POSTed to
+// /event, which is the only reason it does not reach observeWake. If it is ever
+// routed through /event, add "WMSCloseOutWarning" to hookdOwnEventKinds
+// (mailbox_wake.go) first, or it will register wake targets for the session it
+// names. TestHookdOwnEventKindsAreEnumerated records it as not posted.
+//
 // emitCloseOutWarning appends a WMSCloseOutWarning record to the JSONL log and
 // publishes it to SSE subscribers, using the same enrich/write/publish path as
 // handleEvent so feed and the dashboard render it like any other event. The
@@ -1950,6 +2490,24 @@ func (s *Server) hasAnyFocusInterval(sessionID, agentName string) bool {
 	return has
 }
 
+// leadHasTeamName reports whether the session lead's roster row carries a
+// team_name. Errors count as "has one" so a lookup failure never nudges.
+func (s *Server) leadHasTeamName(sessionID string) bool {
+	if s.obsStore == nil {
+		return true
+	}
+	ctx := context.Background()
+	rid, err := s.obsStore.ResolveRosterID(ctx, sessionID, "")
+	if err != nil {
+		return true
+	}
+	entry, err := s.obsStore.GetRosterEntry(ctx, rid)
+	if err != nil {
+		return true
+	}
+	return entry.TeamName != ""
+}
+
 // agentNameFor converts hook AgentType to the canonical agent_name label.
 func agentNameFor(agentType string) string {
 	if agentType == "" {
@@ -1970,33 +2528,50 @@ func resolvedAgentName(data map[string]interface{}, agentType string) string {
 	return agentNameFor(agentType)
 }
 
-// stashMCPIdentity records hook-derived identity for injection into the
-// subsequent MCP call keyed by toolSuffix:entityID (10 s TTL). Appended to a
-// FIFO per key rather than overwriting: two agents calling the same tool on
-// the same entity within the TTL window each get their own stashed identity
-// instead of the second stash clobbering the first, and injectMCPIdentity
-// consumes them in the same order PreToolUse events arrived — the order the
-// corresponding MCP calls arrive in.
+// stashMCPIdentity records hook-derived identity keyed by toolSuffix:entityID
+// (10 s TTL) for peekMCPIdentity, the claim-focus recovery used when a
+// WMSStatusChange carries no agent name. Appended per key rather than
+// overwriting, so two agents racing the same entity through the same tool
+// leave two entries for peekMCPIdentity's disagreement test. Calls themselves
+// are identified by tool_use_id (stashWMSIdentity), not by this key.
 func (s *Server) stashMCPIdentity(toolSuffix, entityID, sessionID, agentType string) {
 	key := toolSuffix + ":" + entityID
 	s.pendingMCPMu.Lock()
 	if s.pendingMCPIdent == nil {
 		s.pendingMCPIdent = make(map[string][]mcpIdentity)
 	}
+	now := time.Now()
+	// Nothing consumes these entries (peekMCPIdentity only reads), so expired
+	// ones are pruned here, a bounded sweep per stash.
+	pruned := 0
+	for k, v := range s.pendingMCPIdent {
+		if pruned >= 10 {
+			break
+		}
+		live := v[:0]
+		for _, e := range v {
+			if !now.After(e.ExpiresAt) {
+				live = append(live, e)
+			}
+		}
+		if len(live) == 0 {
+			delete(s.pendingMCPIdent, k)
+		} else {
+			s.pendingMCPIdent[k] = live
+		}
+		pruned++
+	}
 	s.pendingMCPIdent[key] = append(s.pendingMCPIdent[key], mcpIdentity{
 		SessionID: sessionID,
 		AgentType: agentType,
-		ExpiresAt: time.Now().Add(10 * time.Second),
+		ExpiresAt: now.Add(10 * time.Second),
 	})
 	s.pendingMCPMu.Unlock()
 }
 
 // peekMCPIdentity reads the agent_type stashed by a PreToolUse for
-// (toolSuffix, entityID) in sessionID WITHOUT consuming it. injectMCPIdentity
-// pops entries FIFO for the HTTP JSON-RPC transport; the stdio wms-mcp
-// subprocess never reaches that path, so its identity is still sitting in the
-// stash when the resulting WMSStatusChange POST arrives. A consuming read here
-// would steal an entry the HTTP path is entitled to.
+// (toolSuffix, entityID) in sessionID WITHOUT consuming it, so a retried claim
+// inside the TTL still finds its entry.
 //
 // An empty agentType with ok==true is a MEANINGFUL answer, not a miss: hook
 // payloads carry no agent_type for a lead, so "" means "the hook saw the lead".
@@ -2053,100 +2628,50 @@ func (s *Server) peekMCPIdentity(toolSuffix, entityID, sessionID string) (string
 	return found, true
 }
 
-// injectMCPIdentity looks up stashed hook identity for the tools/call and, if
-// found and unexpired, injects _meta.session_id and _meta.agent_type into the
-// params. Returns the original raw params unchanged on any parse failure.
-func (s *Server) injectMCPIdentity(raw json.RawMessage) json.RawMessage {
-	// Parse enough to get name and entity ID.
-	var p struct {
-		Name      string `json:"name"`
-		Arguments struct {
-			ID       string `json:"id"`
-			EntityID string `json:"entityID"`
-		} `json:"arguments"`
-	}
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return raw
-	}
+// teammateModelTTL bounds how long a teammate's spawn-time model alias waits
+// for the teammate to register.
+const teammateModelTTL = 30 * time.Minute
 
-	entityID := p.Arguments.ID
-	if entityID == "" {
-		entityID = p.Arguments.EntityID
-	}
-	if p.Name == "" || entityID == "" {
-		return raw
-	}
+type teammateModel struct {
+	model      string
+	recordedAt time.Time
+}
 
-	// Strip the "mcp__wms__" prefix to get the tool suffix used as the key.
-	const prefix = "mcp__wms__"
-	toolSuffix := strings.TrimPrefix(p.Name, prefix)
-	key := toolSuffix + ":" + entityID
+// teammateModelMap holds the model alias ("opus") an Agent-Teams spawn passed
+// in its Agent tool_input, keyed by the spawning session and teammate name.
+// It is the roster's fallback for a teammate whose own events have not yet
+// reported a full model id (rosterModel).
+type teammateModelMap struct {
+	mu sync.Mutex
+	m  map[string]teammateModel
+}
 
+func (m *teammateModelMap) record(sessionID, name, model string) {
+	if model == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.m == nil {
+		m.m = make(map[string]teammateModel)
+	}
 	now := time.Now()
-	s.pendingMCPMu.Lock()
-	var ident mcpIdentity
-	var ok bool
-	if s.pendingMCPIdent != nil {
-		entries := s.pendingMCPIdent[key]
-		for i, e := range entries {
-			if now.After(e.ExpiresAt) {
-				continue
-			}
-			ident = e
-			ok = true
-			s.pendingMCPIdent[key] = append(entries[:i], entries[i+1:]...)
-			if len(s.pendingMCPIdent[key]) == 0 {
-				delete(s.pendingMCPIdent, key)
-			}
-			break
+	for k, e := range m.m {
+		if now.Sub(e.recordedAt) > teammateModelTTL {
+			delete(m.m, k)
 		}
 	}
-	// Lazy TTL cleanup — bounded to avoid holding the lock too long.
-	cleaned := 0
-	for k, v := range s.pendingMCPIdent {
-		if cleaned >= 10 {
-			break
-		}
-		live := v[:0]
-		for _, e := range v {
-			if !now.After(e.ExpiresAt) {
-				live = append(live, e)
-			}
-		}
-		if len(live) == 0 {
-			delete(s.pendingMCPIdent, k)
-		} else {
-			s.pendingMCPIdent[k] = live
-		}
-		cleaned++
-	}
-	s.pendingMCPMu.Unlock()
+	m.m[sessionID+"|"+strings.TrimPrefix(name, "@")] = teammateModel{model: model, recordedAt: now}
+}
 
-	if !ok {
-		return raw
+func (m *teammateModelMap) lookup(sessionID, name string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.m[sessionID+"|"+name]
+	if !ok || time.Since(e.recordedAt) > teammateModelTTL {
+		return ""
 	}
-
-	// Unmarshal to map, inject _meta fields, re-marshal.
-	var m map[string]interface{}
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return raw
-	}
-	meta, _ := m["_meta"].(map[string]interface{})
-	if meta == nil {
-		meta = make(map[string]interface{})
-	}
-	if meta["session_id"] == nil || meta["session_id"] == "" {
-		meta["session_id"] = ident.SessionID
-	}
-	if meta["agent_type"] == nil || meta["agent_type"] == "" {
-		meta["agent_type"] = ident.AgentType
-	}
-	m["_meta"] = meta
-	out, err := json.Marshal(m)
-	if err != nil {
-		return raw
-	}
-	return json.RawMessage(out)
+	return e.model
 }
 
 // subagentEntry is one queued Agent-tool spawn: the human-given name and the
@@ -2188,6 +2713,7 @@ type subagentNameMap struct {
 	mu       sync.Mutex
 	m        map[string][]subagentEntry
 	resolved map[string]subagentEntry
+	bound    map[string]subagentEntry // session|agent_id -> entry bound by the spawn's PostToolUse
 }
 
 func subagentNameKey(sessionID, agentType string) string {
@@ -2230,11 +2756,23 @@ func (m *subagentNameMap) popWithDescription(sessionID, agentType string) (name,
 	if len(queue) == 0 {
 		return "", "", ""
 	}
-	entry := queue[0]
-	if len(queue) == 1 {
+	// Prefer the oldest unnamed entry. Inside an Agent-Teams session a named
+	// Agent call is always a teammate, which never claims its entry here, so a
+	// named entry ahead of an unnamed one is a teammate's leftover, not this
+	// spawn's. A named entry is used only when no unnamed one is queued.
+	idx := 0
+	for i, e := range queue {
+		if e.name == "@"+agentType {
+			idx = i
+			break
+		}
+	}
+	entry := queue[idx]
+	rest := append(queue[:idx:idx], queue[idx+1:]...)
+	if len(rest) == 0 {
 		delete(m.m, key)
 	} else {
-		m.m[key] = queue[1:]
+		m.m[key] = rest
 	}
 	if m.resolved == nil {
 		m.resolved = make(map[string]subagentEntry)
@@ -2244,6 +2782,89 @@ func (m *subagentNameMap) popWithDescription(sessionID, agentType string) (name,
 		return "", "", ""
 	}
 	return entry.name, entry.spawner, entry.desc
+}
+
+// discardNamed drops the oldest queued entry in sessionID whose name is
+// "@"+name, under any agent_type key. A teammate registers under its spawn
+// name without popping the entry its Agent-tool call queued; this retires it.
+func (m *subagentNameMap) discardNamed(sessionID, name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	want := "@" + name
+	prefix := sessionID + "|"
+	bestKey, bestIdx := "", -1
+	var bestAt time.Time
+	for k, q := range m.m {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		for i, e := range q {
+			if e.name == want && (bestIdx < 0 || e.recordedAt.Before(bestAt)) {
+				bestKey, bestIdx, bestAt = k, i, e.recordedAt
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return
+	}
+	q := append(m.m[bestKey][:bestIdx:bestIdx], m.m[bestKey][bestIdx+1:]...)
+	if len(q) == 0 {
+		delete(m.m, bestKey)
+	} else {
+		m.m[bestKey] = q
+	}
+}
+
+// bind moves the oldest queued entry for (sessionID, agentType) named "@"+name
+// out of the FIFO and holds it for the agent_id Claude Code reported for that
+// spawn. takeBound hands it to that agent's SubagentStart.
+func (m *subagentNameMap) bind(sessionID, agentType, name, agentID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := subagentNameKey(sessionID, agentType)
+	q := m.m[key]
+	want := "@" + name
+	for i, e := range q {
+		if e.name != want {
+			continue
+		}
+		rest := append(q[:i:i], q[i+1:]...)
+		if len(rest) == 0 {
+			delete(m.m, key)
+		} else {
+			m.m[key] = rest
+		}
+		if m.bound == nil {
+			m.bound = make(map[string]subagentEntry)
+		}
+		m.bound[subagentNameKey(sessionID, agentID)] = e
+		return
+	}
+}
+
+// takeBound returns and removes the entry bound to agentID, mirroring it into
+// resolved like popWithDescription. ok is false when nothing is bound or the
+// binding is older than subagentEntryTTL.
+func (m *subagentNameMap) takeBound(sessionID, agentType, agentID string) (name, spawner, desc string, ok bool) {
+	if agentID == "" {
+		return "", "", "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	bkey := subagentNameKey(sessionID, agentID)
+	e, found := m.bound[bkey]
+	if !found {
+		return "", "", "", false
+	}
+	delete(m.bound, bkey)
+	if time.Since(e.recordedAt) > subagentEntryTTL {
+		return "", "", "", false
+	}
+	if m.resolved == nil {
+		m.resolved = make(map[string]subagentEntry)
+	}
+	m.resolved[subagentNameKey(sessionID, agentType)] = e
+	return e.name, e.spawner, e.desc, true
 }
 
 // peek returns the sticky last-resolved name for (sessionID, agentType)
@@ -2282,6 +2903,11 @@ func (m *subagentNameMap) clearSession(sessionID string) {
 	for k := range m.resolved {
 		if strings.HasPrefix(k, prefix) {
 			delete(m.resolved, k)
+		}
+	}
+	for k := range m.bound {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.bound, k)
 		}
 	}
 }
@@ -2459,8 +3085,97 @@ func (s *Server) resolveSubagentName(event hook.HookEvent, data map[string]inter
 		if displayName == "" {
 			displayName = agentType
 		}
-		s.subagentNames.recordWithDescription(event.SessionID, agentType, displayName, event.AgentType,
-			store.SanitizeRosterDescription(hook.StrField(ti, "description", 4096)))
+		// The recorded spawner is later turned back into a roster name
+		// (agentNameFor) to find the subagent's parent row. A tmux teammate's
+		// row carries its argv-derived name, not its agent_type, so record that
+		// name; otherwise the subagent's parent link would stop resolving. One
+		// invariant, not a second path: the recorded spawner is whatever the
+		// spawner's roster row is named (a no-op in in-process mode, where
+		// agent_type already is the nickname).
+		spawner := event.AgentType
+		if src, _ := data["_agent_name_src"].(string); src == "argv" {
+			if n, _ := data["_agent_name"].(string); n != "" {
+				spawner = strings.TrimPrefix(n, "@")
+			}
+		}
+		// A team_name spawn is an Agent-Teams teammate. Its registration never
+		// pops this FIFO (an in-process teammate's SubagentStart carries its
+		// nickname as agent_type; a pane teammate is another session), so a
+		// queued entry would only outlive it and name the next same-type
+		// subagent after the teammate.
+		if hook.StrField(ti, "team_name", 64) == "" {
+			s.subagentNames.recordWithDescription(event.SessionID, agentType, displayName, spawner,
+				store.SanitizeRosterDescription(hook.StrField(ti, "description", 4096)))
+		} else if name != "" {
+			s.teammateModels.record(event.SessionID, name, hook.StrField(ti, "model", 64))
+		}
+	}
+
+	// A failed Agent call spawned nothing, so the entry its PreToolUse queued
+	// would name the next same-type spawn instead (e.g. a teammate's refused
+	// named spawn, "Teammates cannot spawn other teammates", naming the
+	// unnamed retry). Retire it under the same name it was queued with.
+	if event.HookEventName == "PostToolUseFailure" && event.ToolName == "Agent" {
+		ti := normaliseToolInput(event.ToolInput)
+		if hook.StrField(ti, "team_name", 64) == "" {
+			name := hook.StrField(ti, "name", 64)
+			if name == "" {
+				name = hook.StrField(ti, "subagent_type", 64)
+			}
+			if name == "" {
+				name = "general-purpose"
+			}
+			s.subagentNames.discardNamed(event.SessionID, name)
+		}
+	}
+
+	// The Agent call's own result says what it spawned (forwarded by the hook
+	// client as _agent_spawn_status/_agent_spawn_id). A teammate never pops this
+	// FIFO, so its entry is retired now rather than when the teammate's first
+	// event arrives, closing the window in which the lead's next same-type
+	// subagent took the teammate's name. An async subagent's SubagentStart can
+	// arrive after this result, so its entry is bound to its agent_id here and
+	// SubagentStart takes it by id instead of guessing from the queue.
+	if event.HookEventName == "PostToolUse" && event.ToolName == "Agent" {
+		ti := normaliseToolInput(event.ToolInput)
+		if hook.StrField(ti, "team_name", 64) == "" {
+			agentType := hook.StrField(ti, "subagent_type", 64)
+			if agentType == "" {
+				agentType = "general-purpose"
+			}
+			name := hook.StrField(ti, "name", 64)
+			if name == "" {
+				name = agentType
+			}
+			status, _ := data["_agent_spawn_status"].(string)
+			spawnID, _ := data["_agent_spawn_id"].(string)
+			switch {
+			case status == hook.AgentSpawnTeammate:
+				s.subagentNames.discardNamed(event.SessionID, name)
+			case status == hook.AgentSpawnAsync && spawnID != "":
+				s.regMu.Lock()
+				_, started := s.instanceRegistry[event.SessionID+"|"+spawnID]
+				s.regMu.Unlock()
+				if !started {
+					s.subagentNames.bind(event.SessionID, agentType, name, spawnID)
+				}
+			}
+		}
+	}
+
+	// An argv-derived name (tmux teammate main thread) must survive every
+	// server-side renaming below: the instanceRegistry branch (a teammate that
+	// carries its own agent_id and re-fires SubagentStart on a resume would be
+	// renamed to inst.name = its agent_type) and the (session, agent_type) FIFO
+	// peek (shared with any same-type subagent it spawns). The client sets the
+	// marker only when it applied the name, and only for an event that is the
+	// owning process's main thread, so a genuine subagent event cannot carry it.
+	// This sits after the Agent-tool FIFO push above, which must still run.
+	// Fail-safe: the marker only counts alongside a name.
+	if src, _ := data["_agent_name_src"].(string); src == "argv" {
+		if name, _ := data["_agent_name"].(string); name != "" {
+			return
+		}
 	}
 
 	if event.AgentID != "" {
@@ -2468,7 +3183,7 @@ func (s *Server) resolveSubagentName(event hook.HookEvent, data map[string]inter
 		s.regMu.Lock()
 		if inst, ok := s.instanceRegistry[instKey]; ok {
 			data["_agent_name"] = inst.name
-			heal := event.HookEventName != "SubagentStart" && (!inst.parentKnown || !inst.descKnown) &&
+			heal := event.HookEventName != "SubagentStart" && (!inst.parentKnown || !inst.descKnown || !inst.teamKnown) &&
 				inst.healAttempts < selfHealMaxAttempts && time.Since(inst.lastHealAt) >= selfHealMinSpacing
 			if heal {
 				inst.lastHealAt = time.Now()
@@ -2488,6 +3203,29 @@ func (s *Server) resolveSubagentName(event hook.HookEvent, data map[string]inter
 			return
 		}
 		s.regMu.Unlock()
+		// Not in the in-memory registry (hookd restarted, or the instance is not
+		// registered yet): the roster may already know this agent_id, and that
+		// name is the instance's own, so prefer it to a name-FIFO guess shared
+		// with every same-type subagent.
+		if s.obsStore != nil {
+			// Cached (bounded, per Server; a miss only briefly) so an instance's
+			// stream of events does not query the roster per event.
+			cacheKey := event.SessionID + "|" + event.AgentID
+			name, hit := "", false
+			if e, ok := s.agentNameCache.get(cacheKey, time.Now()); ok {
+				name, hit = e.name, e.ok
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), lineageLookupLimit)
+				n, err := s.obsStore.ResolveByAgentID(ctx, event.SessionID, event.AgentID)
+				cancel()
+				name, hit = n, err == nil && n != ""
+				s.agentNameCache.put(cacheKey, name, hit, time.Now())
+			}
+			if hit {
+				data["_agent_name"] = name
+				return
+			}
+		}
 	}
 
 	if event.AgentType != "" {
@@ -2516,14 +3254,12 @@ func (s *Server) buildRecord(data map[string]interface{}) map[string]interface{}
 	// pass any command-bearing field through the redactor. The hub redacts
 	// before relaying, so this is normally a no-op; it is the replica's own
 	// safety net against an un-redacted line arriving by any path.
-	if _, hasTag := data["tag"]; hasTag {
-		if _, hasDisplay := data["display"]; hasDisplay {
-			if str("ts") == "" {
-				data["ts"] = time.Now().UTC().Format("2006-01-02T15:04:05Z")
-			}
-			redactCommandFields(data)
-			return data
+	if s.preEnriched(data) {
+		if str("ts") == "" {
+			data["ts"] = time.Now().UTC().Format("2006-01-02T15:04:05Z")
 		}
+		redactCommandFields(data)
+		return data
 	}
 
 	ts := str("ts")
@@ -2583,6 +3319,12 @@ func (s *Server) buildRecord(data map[string]interface{}) map[string]interface{}
 	}
 	if t := str("_team"); t != "" {
 		record["team"] = t
+	}
+	if r := str("_session_root"); r != "" {
+		record["session_root"] = r
+	}
+	if id := str("_agent_id"); id != "" {
+		record["agent_id"] = id
 	}
 
 	// Choke-point redaction: scrub credentials from any command-bearing field
@@ -2725,11 +3467,16 @@ func (s *Server) handleMCPWMS(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		writeRPCResponse(w, req.ID, map[string]interface{}{"tools": mcpwms.ToolDefs})
 	case "tools/call":
-		params := s.injectMCPIdentity(req.Params)
+		params, idErr := s.injectWMSIdentity(req.Params, mailboxStashWait)
+		if idErr != nil {
+			writeRPCError(w, req.ID, idErr.Code, idErr.Message)
+			return
+		}
 		result, callErr := mcpwms.HandleToolCall(s.wmsStore, s.wmsEng, params)
 		if callErr != nil {
 			writeRPCError(w, req.ID, callErr.Code, callErr.Message)
 		} else {
+			s.focusClaimer(params)
 			writeRPCResponse(w, req.ID, result)
 		}
 	default:
@@ -2740,6 +3487,7 @@ func (s *Server) handleMCPWMS(w http.ResponseWriter, r *http.Request) {
 // handleMCPRoster accepts POST /mcp/roster with a JSON-RPC 2.0 body and
 // dispatches to the roster MCP package.
 func (s *Server) handleMCPRoster(w http.ResponseWriter, r *http.Request) {
+	defer s.lineage.flush() // registerPeer can rewrite team_name / parent_ref
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2777,9 +3525,133 @@ func (s *Server) handleMCPRoster(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		writeRPCResponse(w, req.ID, map[string]interface{}{"tools": mcproster.ToolDefs})
 	case "tools/call":
-		result, callErr := mcproster.HandleToolCall(s.obsStore, req.Params)
+		params, refused := s.injectCallerIdentity(req.Params, mailboxStashWait, mcproster.RequiresIdentity)
+		if refused != nil {
+			writeRPCError(w, req.ID, refused.Code, refused.Message)
+			return
+		}
+		result, callErr := mcproster.HandleToolCallHTTP(s.obsStore, params)
 		if callErr != nil {
 			writeRPCErrorWithReason(w, req.ID, mcproster.FormatError(callErr))
+		} else {
+			writeRPCResponse(w, req.ID, result)
+		}
+	default:
+		writeRPCError(w, req.ID, -32601, "method not found: "+req.Method)
+	}
+}
+
+// openMailbox opens the private mailbox SQLite file and wires the mailbox MCP
+// package. A failure is logged and leaves mailboxStore nil: the mailbox is
+// optional and must never stop ingest.
+func (s *Server) openMailbox() {
+	if s.cfg.ReadOnly {
+		return
+	}
+	ms, err := mailboxsqlite.New(filepath.Join(s.cfg.DataDir, "mailbox.db"),
+		mailboxsqlite.WithPurgeGrace(s.cfg.Mailbox.PurgeGraceSeconds),
+		mailboxsqlite.WithInFlightTTL(s.cfg.Mailbox.Wake.InFlightTTL))
+	if err != nil {
+		slog.Warn("mailbox store unavailable", "error", err)
+		return
+	}
+	s.mailboxStore = ms
+	purgeCtx, purgeCancel := context.WithCancel(context.Background())
+	s.mailboxPurgeStop = purgeCancel
+	s.mailboxPurgeDone = make(chan struct{})
+	go func() {
+		defer close(s.mailboxPurgeDone)
+		mailbox.RunPurger(purgeCtx, ms, mailboxPurgeInterval)
+	}()
+	mcpmailbox.SetObserver(mcpmailbox.NewObserver(
+		fmt.Sprintf("http://127.0.0.1:%d/event", s.cfg.HookServerPort), s.cfg.Host))
+	mcpmailbox.SetSessionRootResolver(s.mailboxSessionRoot)
+	s.openSubscribe()
+	s.openWake(ms)
+}
+
+// openWake builds the wake engine over the mailbox store and starts its sweep.
+func (s *Server) openWake(ms mailbox.MailboxStore) {
+	wakers := []wake.Waker{ccsock.New(), codexapp.New(s.cfg.Mailbox.Wake.CodexHome)}
+	if s.subHub != nil {
+		wakers = append(wakers, wake.NewModWaker(modChannel{s.subHub}))
+	}
+	eng := wake.New(ms, rosterDirectory{s}, s.cfg.Mailbox.Wake, wakers...)
+	s.wakeEngine = eng
+	mcpmailbox.SetWakeEngine(eng)
+	ctx, cancel := context.WithCancel(context.Background())
+	s.wakeStop = cancel
+	s.wakeDone = make(chan struct{})
+	go func() {
+		defer close(s.wakeDone)
+		eng.RunSweep(ctx)
+	}()
+}
+
+// mailboxSessionRoot maps a caller session id to its lineage root so two
+// teams' same-named agents never share a mailbox. Falls back to the session id.
+func (s *Server) mailboxSessionRoot(sessionID string) string {
+	if sessionID == "" {
+		return sessionID
+	}
+	if s.obsStore != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, root, found := s.resolveLineageRoot(ctx, sessionID, ""); found && root.SessionID != nil && *root.SessionID != "" && *root.SessionID != sessionID {
+			return *root.SessionID
+		}
+	}
+	// A tmux teammate's session has no "" roster row; the root its own events
+	// were stamped with (the same one the transport stash uses) is authoritative.
+	if r, ok := s.learnedRoots.get(sessionID, time.Now()); ok {
+		return r
+	}
+	return sessionID
+}
+
+// handleMCPMailbox accepts POST /mcp/mailbox with a JSON-RPC 2.0 body and
+// dispatches to the mailbox MCP package.
+func (s *Server) handleMCPMailbox(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.mailboxStore == nil {
+		writeRPCError(w, nil, -32000, "mailbox store not available")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodySize))
+	if err != nil {
+		http.Error(w, "read error", http.StatusBadRequest)
+		return
+	}
+	var req rpcRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeRPCError(w, nil, -32700, "parse error")
+		return
+	}
+	if req.ID == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	switch req.Method {
+	case "initialize":
+		writeRPCResponse(w, req.ID, map[string]interface{}{
+			"protocolVersion": "2024-11-05",
+			"serverInfo":      map[string]interface{}{"name": "mailbox-mcp", "version": version.Version},
+			"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
+		})
+	case "tools/list":
+		writeRPCResponse(w, req.ID, map[string]interface{}{"tools": mcpmailbox.ToolDefs})
+	case "tools/call":
+		params, idErr := s.injectMailboxIdentity(req.Params, mailboxStashWait)
+		if idErr != nil {
+			writeRPCError(w, req.ID, -32000, idErr.Error())
+			return
+		}
+		result, callErr := mcpmailbox.HandleToolCallHTTP(s.mailboxStore, params)
+		if callErr != nil {
+			writeRPCErrorWithReason(w, req.ID, mcpmailbox.FormatError(callErr))
 		} else {
 			writeRPCResponse(w, req.ID, result)
 		}
@@ -2839,7 +3711,8 @@ func (s *Server) handleMCPHealth(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		writeRPCResponse(w, req.ID, map[string]interface{}{"tools": mcphealth.ToolDefs})
 	case "tools/call":
-		result, callErr := mcphealth.HandleToolCall(s.obsStore, s.gaugeStore, s.turnStates.IsProcessing, req.Params)
+		params, _ := s.injectCallerIdentity(req.Params, mailboxStashWait, func(string, map[string]interface{}) bool { return false })
+		result, callErr := mcphealth.HandleToolCallHTTP(s.obsStore, s.gaugeStore, s.turnStates.IsProcessing, params)
 		if callErr != nil {
 			writeRPCErrorWithReason(w, req.ID, mcphealth.FormatError(callErr))
 		} else {
@@ -2870,16 +3743,49 @@ func openGaugeDB(dsn config.StoreDSN) (*sql.DB, error) {
 	return db, nil
 }
 
-// handleEventsAPI serves GET /api/events?limit=N&since=TIMESTAMP.
+// eventsScanWindow bounds how much of events.jsonl a filtered /api/events call
+// reads: the last 32 MiB (tens of thousands of records). Older history is not
+// reachable through the filter; X-Teamster-Truncated says so.
+const eventsScanWindow = 32 << 20
+
+// handleEventsAPI serves GET /api/events?limit=N&since=TIMESTAMP, optionally
+// filtered by session_root=<lineage root session id> and agent=<name>.
 // Returns recent enriched JSONL records as a JSON array, newest-first.
+//
+// With session_root, only records stamped with that lineage root (the same
+// resolved identity hookd stamps, never a bare name) are returned; agent narrows
+// to one agent of that root, compared normalised (leading "@" stripped, trimmed,
+// lowercased); the lead is agent= (present but empty), lead, or team-lead and
+// matches records whose agent_name is "". agent_id=<id> pins one instance: a
+// record stamped with an agent_id must equal it, a record without one falls back
+// to the agent= name match (agent_id alone never matches an unstamped record).
+// agent and agent_id require session_root (400).
+// Filtered calls read at most the last eventsScanWindow bytes and cap limit at
+// 500 (default 200); the response header X-Teamster-Truncated is "true" when
+// more matches exist than were returned or older history lies outside the
+// window. Unfiltered calls behave as before. Read-only, so it stays available in
+// read-only mode.
 func (s *Server) handleEventsAPI(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
+	q := r.URL.Query()
+	sessionRoot := q.Get("session_root")
+	_, hasAgent := q["agent"]
+	wantAgentID := q.Get("agent_id")
+	if (hasAgent || wantAgentID != "") && sessionRoot == "" {
+		http.Error(w, "agent and agent_id require session_root", http.StatusBadRequest)
+		return
+	}
+	filtered := sessionRoot != ""
+
 	limit := 100
-	if v := r.URL.Query().Get("limit"); v != "" {
+	if filtered {
+		limit = 200
+	}
+	if v := q.Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			limit = n
 		}
@@ -2890,29 +3796,74 @@ func (s *Server) handleEventsAPI(w http.ResponseWriter, r *http.Request) {
 
 	var sinceTime time.Time
 	hasSince := false
-	if v := r.URL.Query().Get("since"); v != "" {
+	if v := q.Get("since"); v != "" {
 		if t, err := time.Parse(time.RFC3339, v); err == nil {
 			sinceTime = t
 			hasSince = true
 		}
 	}
 
-	// Read more lines than limit to have headroom for since-filtering.
-	readCount := limit
-	if hasSince {
-		readCount = limit * 3
-		if readCount > 1500 {
-			readCount = 1500
+	var rawLines []string
+	windowCut := false
+	if filtered {
+		var skipped int
+		rawLines, windowCut, skipped = tailLines(s.cfg.LogFile, eventsScanWindow)
+		if skipped > 0 {
+			slog.Warn("/api/events: skipped oversize events.jsonl lines", "count", skipped, "cap_bytes", maxEventLineBytes)
 		}
+	} else {
+		// Read more lines than limit to have headroom for since-filtering.
+		readCount := limit
+		if hasSince {
+			readCount = limit * 3
+			if readCount > 1500 {
+				readCount = 1500
+			}
+		}
+		rawLines = s.readLastLines(readCount)
 	}
 
-	rawLines := s.readLastLines(readCount)
+	wantAgent := ""
+	if hasAgent {
+		wantAgent = eventsAgentKey(q.Get("agent"))
+	}
 
 	var records []map[string]interface{}
+	// Cheap pre-check: a record of the wanted root contains its (JSON-escaped)
+	// id verbatim, so most of the window is rejected without parsing.
+	rootNeedle := ""
+	if filtered {
+		b, _ := json.Marshal(sessionRoot)
+		rootNeedle = strings.Trim(string(b), `"`)
+	}
 	for _, line := range rawLines {
+		if filtered && !strings.Contains(line, rootNeedle) {
+			continue
+		}
 		var rec map[string]interface{}
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			continue
+		}
+		if filtered {
+			if root, _ := rec["session_root"].(string); root != sessionRoot {
+				continue
+			}
+			recID, _ := rec["agent_id"].(string)
+			switch {
+			case wantAgentID != "" && recID != "":
+				// An instance-stamped record must be that instance.
+				if recID != wantAgentID {
+					continue
+				}
+			case hasAgent:
+				// No instance id on the record (or none asked for): the name decides.
+				name, _ := rec["agent_name"].(string)
+				if eventsAgentKey(name) != wantAgent {
+					continue
+				}
+			case wantAgentID != "":
+				continue // agent_id alone never matches an unstamped record
+			}
 		}
 		if hasSince {
 			if ts, ok := rec["ts"].(string); ok {
@@ -2930,8 +3881,13 @@ func (s *Server) handleEventsAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Trim to limit after filtering.
+	truncated := windowCut
 	if len(records) > limit {
 		records = records[:limit]
+		truncated = true
+	}
+	if filtered {
+		w.Header().Set("X-Teamster-Truncated", strconv.FormatBool(truncated))
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -2939,4 +3895,76 @@ func (s *Server) handleEventsAPI(w http.ResponseWriter, r *http.Request) {
 		records = []map[string]interface{}{}
 	}
 	json.NewEncoder(w).Encode(records) //nolint:errcheck
+}
+
+// eventsAgentKey normalises an agent name for /api/events matching: trimmed,
+// leading "@" stripped, lowercased; the lead's aliases ("", "lead", "team-lead")
+// all map to "" (records of the lead carry agent_name "").
+func eventsAgentKey(name string) string {
+	k := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "@"))
+	if k == "lead" || k == "team-lead" {
+		return ""
+	}
+	return k
+}
+
+// maxEventLineBytes caps one events.jsonl line in a filtered /api/events scan:
+// a longer line is skipped (and counted), not allowed to end the scan.
+const maxEventLineBytes = 8 << 20
+
+// tailLines returns the complete lines in the last maxBytes of the file (oldest
+// first), whether older content lay outside that window, and how many lines over
+// maxEventLineBytes were skipped. A line cut by the window's start is dropped.
+func tailLines(path string, maxBytes int64) (lines []string, cut bool, skipped int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, 0
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, false, 0
+	}
+	start := int64(0)
+	if fi.Size() > maxBytes {
+		start, cut = fi.Size()-maxBytes, true
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, false, 0
+	}
+	br := bufio.NewReaderSize(f, 64*1024)
+	var cur []byte
+	oversize := false
+	first := true
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if !oversize {
+			if len(cur)+len(chunk) > maxEventLineBytes {
+				oversize, cur = true, nil
+			} else {
+				cur = append(cur, chunk...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err == nil { // a complete line; an unterminated tail is a write in flight
+			switch {
+			case first && cut:
+				// the window may start mid-line: drop it
+			case oversize:
+				skipped++
+			default:
+				if line := strings.TrimRight(string(cur), "\r\n"); line != "" {
+					lines = append(lines, line)
+				}
+			}
+			first = false
+		}
+		cur, oversize = cur[:0], false
+		if err != nil {
+			break
+		}
+	}
+	return lines, cut, skipped
 }

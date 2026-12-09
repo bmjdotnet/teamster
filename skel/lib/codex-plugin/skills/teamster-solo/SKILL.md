@@ -1,13 +1,14 @@
 ---
 name: teamster-solo
-description: Stand up a Teamster solo session — one primary agent, no team. Creates the strategic WMS Outcome directly, runs the context-tag interview with the operator, sets focus, then proceeds with work inline. Use when the operator wants Teamster's WMS bookkeeping (cost attribution, tags, the dashboard) for this session's work. Explicit invocation only — mention $teamster-solo.
+description: Stand up a Teamster solo session — one primary agent, with a team name for identity. Creates the strategic WMS Outcome directly, runs the context-tag interview with the operator, sets focus, then proceeds with work inline. Use when the operator wants Teamster's WMS bookkeeping (cost attribution, tags, the dashboard) for this session's work. Explicit invocation only — mention $teamster-solo.
 ---
 
 # Start a Teamster Solo Session
 
 Codex sessions have no Agent Teams layer, so every Codex session working
-under Teamster is inherently solo: **one primary agent, no team, no dispatch
-routing.** You do the WMS bookkeeping inline, then proceed with the work
+under Teamster is inherently solo: **one primary agent, no dispatch
+routing** — but it still declares a team name for identity (Step 1b), so
+"solo" means one agent, not anonymous. You do the WMS bookkeeping inline, then proceed with the work
 directly. (Codex's own subagents — spawned when you explicitly ask for one —
 are fine to use for bounded sub-tasks; they're ephemeral, spawn/wait/collect,
 not a persistent team, and nothing here restricts them.)
@@ -27,8 +28,6 @@ strategic Outcome's id and frames the context-tag interview.
   conversation, recent files, and the working directory, and let the operator
   correct or replace them.
 
-There is no team name to generate — solo sessions have no team.
-
 ### Verify referenced artifacts before proceeding
 
 If the brief or focus slug names specific local files, paths, or kits (e.g.
@@ -40,6 +39,69 @@ without it?) rather than silently assuming it exists or improvising its
 contents. A session that burns its first several turns acting on a kit that
 was never actually delivered is a worse outcome than a 10-second existence
 check up front.
+
+## Step 1b — Team identity
+
+Every session declares a **team name**: a short identifier that becomes the
+session's identity in ctop, the health dashboard and Grafana. Without it the
+session shows as unnamed (`?`).
+
+### Generate the name
+
+Generate a **concise, punchy team name** from the focus slug:
+
+- 1-3 words, lowercase, hyphenated, <=24 chars
+- Memorable and on-brand for the objective — a portmanteau of the slug's
+  key nouns, or something creative/amusing that evokes the work. Examples:
+  - focus "fix the wms dashboard" -> `wms-wrangler` or `dashfix`
+  - focus "implement remote install" -> `homing-pigeon` or `remoter`
+  - focus "refactor the hook client" -> `hookwright` or `fishhook`
+  - focus "add prometheus exporter" -> `promscout` or `metricsmith`
+- Avoid generic names (`teamster`, `team`, `dev`, `build`) — they collide.
+- Avoid the project's own name as the bare team name.
+
+**Cross-session reuse is fine.** If an existing `team` tag value fits the
+work (check `wms_listTags(tagKey="team")`), reuse it — two sessions sharing a
+team name signals they are part of the same effort. Don't force uniqueness
+when continuity is the right signal. Reuse for continuity; pick a
+session-distinct name when you want isolated team-level health and cost
+numbers.
+
+Record this name — you use it in the register call below and as the
+`team:<name>` tag on the strategic Outcome (Step 4c).
+
+### Register it
+
+Call the roster server's `registerPeer` to write the team name into the
+operational tables, so ctop, the health API and roster scoping show it. If
+the tool isn't directly callable, find it with Codex's tool search in
+natural-language verbs ("register this agent in the roster with a team
+name"), as in Step 2.
+
+```
+registerPeer(
+  agent_name: "",
+  runtime: "codex",
+  relationship: "lead",
+  team_name: "<team-name>"
+)
+```
+
+- `agent_name` is the empty string `""` for the lead — it is the agent's
+  display name, NOT the relationship. Passing `"lead"` creates a ghost
+  roster entry that duplicates the lead row.
+- Do NOT pass `session_id`: Codex names the session on every MCP call and
+  hookd uses that to find your existing roster row and update its
+  `team_name` in place.
+- Call it exactly once per session, as the lead. Codex subagents you spawn
+  must not call it: the lead's registration covers the whole session.
+- **Verify it landed.** Call `getRosterEntry(roster_id=<the returned
+  roster_id>)` and confirm `team_name` is non-empty; if it is empty, call
+  `registerPeer` again with `team_name`.
+- **If the roster server is unavailable** (tool not found after searching,
+  or the call errors), say so in one line to the operator and carry on:
+  skip registration, still tag the Outcome with `team:<name>`, and do not
+  block the session on it.
 
 ## Step 2 — Reach the WMS and activity tools
 
@@ -216,8 +278,9 @@ response groups keys by role — no interpretation needed:
   The engine is confirmed the only writer.
 - **`ritualManaged`** — also skips the interview like `engineManaged`, but a
   documented ritual sets these by hand — e.g. `resolution`, which Step 7's
-  close-out ritual sets via `wms_tagEntity`. Set them when the ritual calls
-  for it; do not propose them in the interview.
+  close-out ritual sets inline via
+  `wms_updateOutcomeStatus(..., resolution=...)`. Set them when the ritual
+  calls for it; do not propose them in the interview.
 
 ### 4b — Extract and propose
 
@@ -249,6 +312,21 @@ Respect `exclusive` — propose only one key per exclusion group. Apply
 `required` keys for WorkUnit dispatch time.
 
 ### 4c — Confirm and apply
+
+Include `team:<team-name>` (the name from Step 1b) in the confirmed tag set
+on the strategic Outcome. It is the WMS-layer counterpart to the
+`registerPeer` call — both must be set for the team identity to appear
+consistently. If the manifest does not list a `team` key, seed it with
+`wms_defineTag` first.
+
+**A lifecycle key in the operator's Outcome tags.** If the operator names a
+`requiredLifecycle` key (or a `scope: "workunit"` key) as an Outcome tag —
+e.g. `component:installer` — don't put it on the Outcome. Drop it from the
+Outcome tag set, carry the value forward, and add it to each WorkUnit's
+inline `tags` at creation (Step 6 checklist item 1). An `engineManaged` or
+`ritualManaged` key named this way is dropped, not carried. Tell the operator
+in one line, e.g. "`component` is a lifecycle key, so I'll put
+`component:installer` on each work unit instead of the Outcome."
 
 The operator confirms, corrects, or redirects. **When confirmed and the
 Outcome doesn't exist yet** (the "new outcome"/rework branches above): create
@@ -302,7 +380,7 @@ wrong in a solo session (it leaves your whole session's cost in the
 | | What it is | Tool | What it affects |
 |---|---|---|---|
 | **Activity focus** | A narration string in the live feed | `mcp__activity__reportActivity` / `setOverallIntent` | **Cosmetic only** — the feed display. Drives **no** attribution. |
-| **WMS focus** | The cost-bearing focus interval on a WMS entity | `mcp__wms__wms_setFocus` | **Cost attribution** — every token you spend lands on the entity your WMS focus currently points at. |
+| **WMS focus** | The cost-bearing focus interval on a WMS entity | `mcp__wms__wms_claimWorkUnit` (WU-scoped) or `mcp__wms__wms_setFocus` | **Cost attribution** — every token you spend lands on the entity your WMS focus currently points at. |
 
 Updating your `reportActivity` message does **not** move the WMS focus — they
 are separate calls against separate state. As your work moves from one entity
@@ -342,6 +420,9 @@ Before you begin a WorkUnit (or spawn a subagent for it):
    `mcp__wms__wms_createWorkUnit(outcomeID=<outcome>, ...,
    tags={<every key the manifest lists under requiredLifecycle and required,
    with valid values>})` if it doesn't exist yet (decompose, per above).
+   A lifecycle value the operator named as an Outcome tag (e.g.
+   `component:<x>`) goes here on each WorkUnit, not on the Outcome
+   (Step 4c).
    Call `wms_listTags` and follow the manifest's role groups rather than
    assuming a fixed layout: which keys sit under `requiredLifecycle` (e.g.
    `phase`, `work-type`) versus `required` (e.g. `product`) is the
@@ -360,7 +441,7 @@ Before you begin a WorkUnit (or spawn a subagent for it):
    setting on the WorkUnit (e.g., `work-type:bug` → `bug:<slug>` on the
    Outcome). Skip if the Outcome already has a work-scope slug from the
    interview.
-2. **Claim it** — `mcp__wms__wms_claimWorkUnit('<this WU id>')`. This is the
+2. **Claim it** — `mcp__wms__wms_claimWorkUnit(id=<this WU id>)`. This is the
    **preferred** path: in one call it sets status to `active` atomically and
    requests the **cost-bearing** focus interval (Step 5's table) alongside
    it — not just a `reportActivity` narration. The interval open itself is
@@ -464,9 +545,9 @@ about it, form a recommendation, then ask.
    - Not yet (leave it open)
    - Talk it through first
 4. **Apply the answer:**
-   - **Achieved** — `mcp__wms__wms_updateOutcomeStatus(<outcome>, "done")`
-     + `mcp__wms__wms_tagEntity(entityType="outcome", entityID=<outcome>,
-     tagKey="resolution", tagValue="achieved")`.
+   - **Achieved** — `mcp__wms__wms_updateOutcomeStatus(<outcome>, "done",
+     resolution="achieved")`. One call tags and closes, so no
+     missing-resolution warning fires.
    - **Abandoned** — `mcp__wms__wms_updateOutcomeStatus(<outcome>,
      "abandoned")`. No separate `resolution` tag — the status itself
      carries the meaning.

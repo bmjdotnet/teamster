@@ -24,11 +24,13 @@ var _ store.TagAdminStore = (*Store)(nil)
 // accumulating ValueCount / OR-ing Required across the rest.
 func (s *Store) TagKeys(ctx context.Context) ([]wms.TagKeySummary, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT tag_key, category, cardinality, required, description,
+		SELECT tag_key, category, cardinality, required,
+		       MAX(key_description) AS key_description,
 		       scope, exclusion_group, auto_extract, interview, facet_source,
-		       COUNT(*) AS value_count
+		       COUNT(*) AS value_count, MAX(is_seed) AS is_seed,
+		       MIN(retired) AS min_retired
 		FROM tags
-		GROUP BY tag_key, category, cardinality, required, description,
+		GROUP BY tag_key, category, cardinality, required,
 		         scope, exclusion_group, auto_extract, interview, facet_source
 		ORDER BY CASE category WHEN 'lifecycle' THEN 0 ELSE 1 END, tag_key`)
 	if err != nil {
@@ -40,16 +42,20 @@ func (s *Store) TagKeys(ctx context.Context) ([]wms.TagKeySummary, error) {
 	var order []string
 	for rows.Next() {
 		var k wms.TagKeySummary
-		var required int
+		var required, isSeed, minRetired int
 		if err := rows.Scan(&k.Key, &k.Category, &k.Cardinality, &required, &k.Description,
 			&k.Scope, &k.ExclusionGroup, &k.AutoExtract, &k.Interview, &k.FacetSource,
-			&k.ValueCount); err != nil {
+			&k.ValueCount, &isSeed, &minRetired); err != nil {
 			return nil, err
 		}
 		k.Required = required != 0
+		k.IsSeed = isSeed != 0
+		k.Retired = minRetired != 0
 		if existing, ok := seen[k.Key]; ok {
 			existing.ValueCount += k.ValueCount
 			existing.Required = existing.Required || k.Required
+			existing.IsSeed = existing.IsSeed || k.IsSeed
+			existing.Retired = existing.Retired && k.Retired
 			continue
 		}
 		kCopy := k
@@ -193,6 +199,19 @@ func (s *Store) TagBindingCount(ctx context.Context, tagKey string) (int64, erro
 	return n, err
 }
 
+// keyRetiredFlag returns the retired flag a new row of key must carry: 1 when
+// every existing row of the key is retired (a retired key), else 0. COALESCE
+// makes a key with no rows (brand-new, or deleted concurrently) read as live.
+// Every writer that INSERTs into tags must stamp its row with this, or the new
+// row silently un-retires the key (key retired == MIN(retired) = 1).
+func (s *Store) keyRetiredFlag(ctx context.Context, key string) (int, error) {
+	var r int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(MIN(retired), 0) FROM tags WHERE tag_key = ?`, key,
+	).Scan(&r)
+	return r, err
+}
+
 // AddTagValue adds a new value to an existing key, inheriting its
 // category/cardinality. Returns store.ErrNotFound when the key does not
 // exist — the caller must create it first via DefineTag.
@@ -200,20 +219,26 @@ func (s *Store) AddTagValue(ctx context.Context, key, value, description string)
 	if key == "" || value == "" {
 		return fmt.Errorf("AddTagValue: key and value are required")
 	}
-	var category, cardinality string
+	var category, cardinality, keyDescription string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT category, cardinality FROM tags WHERE tag_key = ? LIMIT 1`, key,
-	).Scan(&category, &cardinality)
+		`SELECT category, cardinality, key_description FROM tags WHERE tag_key = ? LIMIT 1`, key,
+	).Scan(&category, &cardinality, &keyDescription)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return store.NotFound("AddTagValue", "tag key", key)
 		}
 		return err
 	}
+	// A key whose every row is retired is a retired key: the new row must join it
+	// retired, or the key silently un-retires (MIN(retired) would drop to 0).
+	minRetired, err := s.keyRetiredFlag(ctx, key)
+	if err != nil {
+		return err
+	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO tags (tag_key, tag_value, is_seed, category, cardinality, description)
-		 VALUES (?, ?, 0, ?, ?, ?)`,
-		key, value, category, cardinality, description,
+		`INSERT OR IGNORE INTO tags (tag_key, tag_value, is_seed, category, cardinality, description, key_description, retired)
+		 VALUES (?, ?, 0, ?, ?, ?, ?, ?)`,
+		key, value, category, cardinality, description, keyDescription, minRetired,
 	)
 	return err
 }
@@ -226,6 +251,9 @@ func (s *Store) AddTagValue(ctx context.Context, key, value, description string)
 func (s *Store) DeleteTagKey(ctx context.Context, key string) (int64, error) {
 	if key == "" {
 		return 0, fmt.Errorf("DeleteTagKey: key is required")
+	}
+	if systemManagedKeys[key] {
+		return 0, fmt.Errorf("DeleteTagKey: %q is a system-managed key and cannot be deleted", key)
 	}
 	res, err := s.db.ExecContext(ctx, `DELETE FROM tags WHERE tag_key = ?`, key)
 	if err != nil {
@@ -254,9 +282,8 @@ func (s *Store) DeleteTagValue(ctx context.Context, key, value string) error {
 	return nil
 }
 
-// UpdateTagDescription overwrites the description shared by every value row
-// of key (the CLI's key-level `tags describe`, distinct from a per-value
-// description write). Not-found correctness: like MySQL, SQLite's
+// UpdateTagDescription overwrites the KEY's description (key_description) on
+// every row of key; per-value description is untouched. Not-found correctness: like MySQL, SQLite's
 // RowsAffected counts CHANGED rows, so writing back the same description is
 // a 0-row no-op indistinguishable from a missing key without an existence
 // check.
@@ -267,7 +294,7 @@ func (s *Store) UpdateTagDescription(ctx context.Context, key, description strin
 	if err := checkTagDescriptionLen(description); err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE tags SET description = ? WHERE tag_key = ?`, description, key)
+	res, err := s.db.ExecContext(ctx, `UPDATE tags SET key_description = ? WHERE tag_key = ?`, description, key)
 	if err != nil {
 		return err
 	}
@@ -287,10 +314,19 @@ func (s *Store) UpdateTagDescription(ctx context.Context, key, description strin
 }
 
 // SetTagRequired flips the per-key required flag across every value row of
-// key, exactly like DefineTag's Required handling.
+// key, exactly like DefineTag's Required handling. Setting required ON is
+// always allowed; CLEARING it on an engine-managed key (systemManagedKeys, the
+// same by-name set DefineTag gates on) is refused, because the classifier and
+// the done gate depend on those keys being required and the migration that sets
+// them is already applied, so a cleared flag would not come back on its own (ON
+// stays allowed so an operator can undo such a clear). Any other key, including
+// a user-defined lifecycle-category one, stays clearable on every surface.
 func (s *Store) SetTagRequired(ctx context.Context, key string, required bool) error {
 	if key == "" {
 		return fmt.Errorf("SetTagRequired: key is required")
+	}
+	if !required && systemManagedKeys[key] {
+		return fmt.Errorf("SetTagRequired: %q is an engine-managed key; the classifier's done-gate depends on it being required, so required cannot be cleared", key)
 	}
 	val := 0
 	if required {
@@ -330,8 +366,9 @@ func (s *Store) SeedTags(ctx context.Context, specs []wms.TagSpec) error {
 func (s *Store) SeedProductValues(ctx context.Context, products []string) error {
 	for _, p := range products {
 		if _, err := s.db.ExecContext(ctx,
-			`INSERT OR IGNORE INTO tags (tag_key, tag_value, is_seed, category, cardinality, description)
-			 VALUES ('product', ?, 0, 'context', 'single', '')`, p,
+			`INSERT OR IGNORE INTO tags (tag_key, tag_value, is_seed, category, cardinality, description, key_description, retired)
+			 SELECT 'product', ?, 0, 'context', 'single', '', COALESCE((SELECT MAX(key_description) FROM tags WHERE tag_key = 'product'), ''),
+			        COALESCE((SELECT MIN(retired) FROM tags WHERE tag_key = 'product'), 0)`, p,
 		); err != nil {
 			return err
 		}
@@ -343,9 +380,13 @@ func (s *Store) SeedProductValues(ctx context.Context, products []string) error 
 // (empty value, is_seed=1), ignoring one already present.
 func (s *Store) SeedIntegrationKeys(ctx context.Context, keys []store.IntegrationKey) error {
 	for _, k := range keys {
+		retired, err := s.keyRetiredFlag(ctx, k.Key)
+		if err != nil {
+			return err
+		}
 		if _, err := s.db.ExecContext(ctx,
-			`INSERT OR IGNORE INTO tags (tag_key, tag_value, is_seed, category, cardinality, description)
-			 VALUES (?, '', 1, 'context', 'single', ?)`, k.Key, k.Description,
+			`INSERT OR IGNORE INTO tags (tag_key, tag_value, is_seed, category, cardinality, description, key_description, retired)
+			 VALUES (?, '', 1, 'context', 'single', ?, ?, ?)`, k.Key, k.Description, k.Description, retired,
 		); err != nil {
 			return err
 		}

@@ -39,7 +39,7 @@ func runInstallRemote(args []string) int {
 	}
 
 	env := append(os.Environ(), "TEAMSTER_BASEDIR="+basedir)
-	argv := append([]string{"bash", scriptPath}, args...)
+	argv := installRemoteArgv(scriptPath, args)
 
 	// Replace this process with bash running the script.
 	if err := syscall.Exec(bash, argv, env); err != nil {
@@ -47,4 +47,10 @@ func runInstallRemote(args []string) int {
 		return 1
 	}
 	return 0 // unreachable after successful exec
+}
+
+// installRemoteArgv builds bash's argv. Every flag, including --target-os,
+// --remote-basedir and --emit-bundle, belongs to the script: none is interpreted here.
+func installRemoteArgv(scriptPath string, args []string) []string {
+	return append([]string{"bash", scriptPath}, args...)
 }

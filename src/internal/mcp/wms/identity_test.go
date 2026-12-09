@@ -39,36 +39,29 @@ func writeFallbackFile(t *testing.T, fakeHome, sessionID string) {
 
 const fallbackSentinel = "claude-session-from-file-SENTINEL"
 
-// TestResolveSessionID_ClaudeWithFallback: no clientInfo, no turn metadata —
-// existing behavior is unchanged, the file fallback is still used.
-func TestResolveSessionID_ClaudeWithFallback(t *testing.T) {
-	fakeHome := resetConnectionState(t)
-	writeFallbackFile(t, fakeHome, fallbackSentinel)
-	ConnectionClientName = "" // no clientInfo ever received (legacy/back-compat)
+// TestResolveSessionID_ClaudeNeverReadsSharedFile: a Claude Code connection
+// (no clientInfo, or clientInfo "claude-code") with no per-call identity lands
+// in the unknown-claude_code bucket. The shared ~/.claude/current-session-id
+// file is never read: under concurrent sessions it names whichever session
+// wrote it last (2026-11-03: a claim recorded under another session's id).
+func TestResolveSessionID_ClaudeNeverReadsSharedFile(t *testing.T) {
+	for _, client := range []string{"", claudeCodeClientName} {
+		fakeHome := resetConnectionState(t)
+		writeFallbackFile(t, fakeHome, fallbackSentinel)
+		ConnectionClientName = client
 
-	m := &Meta{}
-	resolveSessionID(m)
+		m := &Meta{}
+		resolveSessionID(m)
 
-	if m.SessionID != fallbackSentinel {
-		t.Errorf("SessionID = %q, want the fallback file value %q", m.SessionID, fallbackSentinel)
+		if m.SessionID == fallbackSentinel {
+			t.Fatalf("client %q: resolveSessionID read the shared current-session-id file", client)
+		}
+		if m.SessionID != "unknown-claude_code" {
+			t.Errorf("client %q: SessionID = %q, want unknown-claude_code", client, m.SessionID)
+		}
 	}
 	if got := runtimeTag(&Meta{}); got != "claude_code" {
 		t.Errorf("runtimeTag(&Meta{}) = %q, want claude_code", got)
-	}
-}
-
-// TestResolveSessionID_ClaudeCodeClientInfo: clientInfo.name == "claude-code"
-// (the confirmed real value) behaves the same as the no-clientInfo case.
-func TestResolveSessionID_ClaudeCodeClientInfo(t *testing.T) {
-	fakeHome := resetConnectionState(t)
-	writeFallbackFile(t, fakeHome, fallbackSentinel)
-	ConnectionClientName = "claude-code"
-
-	m := &Meta{}
-	resolveSessionID(m)
-
-	if m.SessionID != fallbackSentinel {
-		t.Errorf("SessionID = %q, want the fallback file value %q", m.SessionID, fallbackSentinel)
 	}
 }
 
@@ -155,17 +148,13 @@ func TestResolveSessionID_ExplicitMetaSessionIDTrusted(t *testing.T) {
 	}
 }
 
-// TestFallbackEligible_RuntimeEnvOverridesClientInfo: the TEAMSTER_RUNTIME=
-// codex belt-and-suspenders discriminator refuses the fallback even if
-// clientInfo contradicts it (defense in depth against protocol drift).
-func TestFallbackEligible_RuntimeEnvOverridesClientInfo(t *testing.T) {
+// TestRuntimeTag_RuntimeEnvOverridesClientInfo: TEAMSTER_RUNTIME=codex wins
+// even if clientInfo contradicts it (defense in depth against protocol drift).
+func TestRuntimeTag_RuntimeEnvOverridesClientInfo(t *testing.T) {
 	resetConnectionState(t)
 	ConnectionClientName = claudeCodeClientName
 	t.Setenv("TEAMSTER_RUNTIME", "codex")
 
-	if fallbackEligible() {
-		t.Error("fallbackEligible() = true, want false when TEAMSTER_RUNTIME=codex regardless of clientInfo")
-	}
 	if got := runtimeTag(&Meta{}); got != "codex" {
 		t.Errorf("runtimeTag(&Meta{}) = %q, want codex (env should win)", got)
 	}

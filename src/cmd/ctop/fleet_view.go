@@ -28,7 +28,16 @@ type fleetModel struct {
 	cursorKey string // fleetRow.selectionKey() under the cursor, reconciled against row reorders
 	flat      bool   // "t" toggle: true = no headers/indentation, ↳parent suffix instead
 	collapsed map[string]bool
+	// detailOpen: "d" replaces the activity log with the snapshot detail
+	// (context breakdown etc.) of the agent row under the cursor.
+	detailOpen bool
+	// mailOpen: "m" replaces the activity log with the agent's pending mail
+	// (read-only peek). Mutually exclusive with detailOpen.
+	mailOpen bool
 }
+
+// tallPane reports whether an alternate pane (detail or mail) replaces the log.
+func (a *fleetModel) tallPane() bool { return a.detailOpen || a.mailOpen }
 
 // reconcile returns the cursor index for the current row order: the row
 // matching cursorKey if it still exists, else the stored index clamped.
@@ -118,21 +127,24 @@ func fleetWantsNest(r Agent, parent *Agent) bool {
 // fleetConnector renders the plain tree-lineage prefix for a nested row.
 // cont holds one continuation flag per ancestor level (true = that
 // ancestor has more siblings below it, so its guide line "│" continues).
-// Depth beyond fleetMaxTreeDepth drops the OLDEST continuation cells —
-// the branch glyph and local structure stay intact. dashed picks the
+// Depth beyond maxDepth drops the INNER continuation cells (those
+// between the outermost maxDepth-1 ancestors and the row itself): the
+// outer guides must survive so a later sibling of an outer ancestor still
+// has its "│" drawn, and the row keeps its own branch glyph. dashed picks the
 // branch glyph style: team members (lead/teammates) render dash-less
 // ("├"/"└") regardless of nesting depth, Agent-tool spawns render dashed
 // ("├─"/"└─") — the glyph is how the view tells a durable team member
 // from an ephemeral spawn, independent of how deep either is nested.
-func fleetConnector(cont []bool, orphan, dashed bool) string {
+func fleetConnector(cont []bool, orphan, dashed bool, maxDepth int) string {
 	if orphan {
 		return "↳"
 	}
 	if len(cont) == 0 {
 		return ""
 	}
-	if len(cont) > fleetMaxTreeDepth {
-		cont = cont[len(cont)-fleetMaxTreeDepth:]
+	if len(cont) > maxDepth {
+		clamped := append([]bool{}, cont[:maxDepth-1]...)
+		cont = append(clamped, cont[len(cont)-1])
 	}
 	var b strings.Builder
 	for _, c := range cont[:len(cont)-1] {
@@ -166,6 +178,16 @@ func fleetConnector(cont []bool, orphan, dashed bool) string {
 // untouched, nested-eligible rows annotated with a " ↳parent" suffix
 // instead.
 func fleetTreeRows(rows []Agent, flat bool) []fleetRow {
+	return fleetTreeBuild(rows, flat, false)
+}
+
+// fleetTreeBuild is fleetTreeRows with an optional team-header mode. With
+// teamRoot, every top-level row is the header's direct child: it renders
+// the header connector ("├"/"└", plus "↳" for an orphaned subagent) as
+// level one of the SAME continuation-flag chain its descendants use, so a
+// non-last root's guide lands in the root's own branch column and the
+// tree is built in one pass with a single unit (a 2-cell guide cell).
+func fleetTreeBuild(rows []Agent, flat, teamRoot bool) []fleetRow {
 	byRoster := make(map[string]int, len(rows))
 	for i, r := range rows {
 		if r.RosterID != nil && *r.RosterID != "" {
@@ -225,26 +247,45 @@ func fleetTreeRows(rows []Agent, flat bool) []fleetRow {
 
 	out := make([]fleetRow, 0, len(rows))
 	emitted := make(map[int]bool, len(rows))
+	maxDepth := fleetMaxTreeDepth
+	if teamRoot {
+		maxDepth++
+	}
 	var walk func(i int, cont []bool)
 	walk = func(i int, cont []bool) {
 		if emitted[i] {
 			return
 		}
 		emitted[i] = true
-		out = append(out, fleetRow{agent: rows[i], prefix: fleetConnector(cont, orphan[i], rows[i].Relationship == "subagent")})
+		var prefix string
+		if teamRoot && len(cont) == 1 {
+			prefix = fleetConnector(cont, false, false, maxDepth)
+			if orphan[i] {
+				prefix += "↳"
+			}
+		} else {
+			prefix = fleetConnector(cont, orphan[i], rows[i].Relationship == "subagent", maxDepth)
+		}
+		out = append(out, fleetRow{agent: rows[i], prefix: prefix})
 		kids := children[i]
 		for k, ci := range kids {
 			next := append(append([]bool{}, cont...), k < len(kids)-1)
 			walk(ci, next)
 		}
 	}
-	for _, i := range roots {
-		walk(i, nil)
+	rootCont := func(more bool) []bool {
+		if teamRoot {
+			return []bool{more}
+		}
+		return nil
+	}
+	for k, i := range roots {
+		walk(i, rootCont(k < len(roots)-1))
 	}
 	for i := range rows { // cycle fallback — see doc comment
 		if !emitted[i] {
 			orphan[i] = true
-			walk(i, nil)
+			walk(i, rootCont(false))
 		}
 	}
 	return out
@@ -295,69 +336,44 @@ func fleetAgentColWidth(rows []fleetRow) int {
 // --- team forest derivation (v2) ---
 
 // fleetTeamMemberRows converts one team's v1 spawn tree into member-level
-// rows for the v2 header display: the lead is the tree's sole root
-// (operator correction 2026-07-14, superseding mockup A's flat-members
-// grammar) and picks up the header's own dash-less connector ("├"/"└");
-// every teammate and its Agent-tool spawns nest correctly beneath it via
-// fleetTreeRows' ordinary recursive connector grammar — dash-less for
-// teammates, dashed for spawns (see fleetConnector). A teammate whose
-// parent_ref doesn't resolve is promoted to a second header-level root by
-// fleetTreeRows (↳ marker) and picks up the same header connector
-// treatment as the lead — and in THAT (now rare) multi-root case, a root
-// that isn't the header's last one needs a "│ " guide re-threaded onto
-// every one of its descendants: fleetTreeRows walks each root with a
-// fresh cont=nil (line ~242), so a root's own subtree correctly encodes
-// continuation relative to itself, but has no way to know whether the
-// header has more roots coming after it. The sole/last root (the common
-// case — just the lead, no orphans) needs no such guide patch: nothing
-// follows it, so its subtree's continuation guides are already complete
-// as fleetTreeRows computed them. Every row below a header-level root
-// (regardless of depth) also gets exactly one flat leading space — a
-// single indent marking "this is nested under the lead," not a
-// per-level guide unit — so a teammate visibly sits one column right of
-// the lead's own connector instead of lining up flush with it (operator
-// correction 2026-07-14, second pass: same-column dash-less connectors
-// alone don't read as nested at a glance).
+// rows for the v2 header display. The lead is the header's child and every
+// teammate and its Agent-tool spawns nest beneath it via fleetTreeBuild's
+// team-root mode: the header connector is level one of the same
+// continuation chain as the descendants, so guides are column-continuous
+// and an outer ancestor's guide survives past the depth cap.
+//
+// Display-only fallback: a teammate with NO parent_ref (in-process
+// teammates are registered that way) is treated as a child of the lead
+// rather than a second header-level root. Subagents keep their real
+// parent, and a parent_ref that is set but unresolvable still promotes
+// the row (a "↳" orphan for subagents). The input slice is not mutated.
 func fleetTeamMemberRows(rows []Agent) []fleetRow {
-	tree := fleetTreeRows(rows, false)
-	var topIdx []int
-	for i, fr := range tree {
-		if fr.prefix == "" || fr.prefix == "↳" {
-			topIdx = append(topIdx, i)
+	return fleetTreeBuild(fleetNestNullParentTeammates(rows), false, true)
+}
+
+// fleetNestNullParentTeammates returns rows with every NULL-parent
+// teammate of the lead's own session re-parented (in a copy) to the lead. No-op when the
+// lead is absent or has no roster id to point at.
+func fleetNestNullParentTeammates(rows []Agent) []Agent {
+	var leadRef *string
+	var leadSession string
+	for _, r := range rows {
+		if fleetIsLead(r) && r.RosterID != nil && *r.RosterID != "" {
+			leadRef, leadSession = r.RosterID, r.SessionID
+			break
 		}
 	}
-	isTop := make(map[int]bool, len(topIdx))
-	for _, ti := range topIdx {
-		isTop[ti] = true
+	if leadRef == nil {
+		return rows
 	}
-	for k, ti := range topIdx {
-		last := k == len(topIdx)-1
-		conn := "├"
-		if last {
-			conn = "└"
-		}
-		if tree[ti].prefix == "↳" {
-			tree[ti].prefix = conn + "↳"
-		} else {
-			tree[ti].prefix = conn
-		}
-		if last {
-			continue
-		}
-		end := len(tree)
-		if k+1 < len(topIdx) {
-			end = topIdx[k+1]
-		}
-		for j := ti + 1; j < end; j++ {
-			tree[j].prefix = "│ " + tree[j].prefix
+	out := make([]Agent, len(rows))
+	copy(out, rows)
+	for i, r := range out {
+		if r.Relationship == "teammate" && r.SessionID == leadSession && (r.ParentRef == nil || *r.ParentRef == "") && r.RosterID != leadRef {
+			out[i].ParentRef = leadRef
 		}
 	}
-	for i := range tree {
-		if !isTop[i] {
-			tree[i].prefix = " " + tree[i].prefix
-		}
-	}
-	return tree
+	return out
 }
 
 // fleetTeamAggregates sums the header row's token totals across a team's
@@ -388,39 +404,17 @@ func maxSessionCost(rows []Agent) float64 {
 	return max
 }
 
-// fleetTeamHealthDot renders the header's aggregate health dot: the WORST
-// pressure_level among members with gauge data (critical > warning > ok),
-// filled and colored via the same healthDotStyle mapping the per-agent dot
-// uses. A team with no live member, or none with gauge data, gets the dim
-// hollow "○" — nothing trustworthy to report.
-func fleetTeamHealthDot(members []Agent) string {
-	live, hasData := false, false
-	worst := ""
-	rank := func(level string) int {
-		switch level {
-		case "critical":
-			return 2
-		case "warning":
-			return 1
-		default:
-			return 0
+// teamRuntimeState is the header glyph's state: the worst state among the
+// lead and its members (critical > warning > normal > idle), so a team is
+// grey only when every member is idle or closed.
+func (v fleetView) teamRuntimeState(fr fleetRow) runtimeState {
+	state := runtimeStateFor(fr.agent.Liveness, fr.agent.PressureLevel, v.m.agents.isInactive(fr.agent))
+	for _, a := range fr.members {
+		if st := runtimeStateFor(a.Liveness, a.PressureLevel, v.m.agents.isInactive(a)); st > state {
+			state = st
 		}
 	}
-	for _, r := range members {
-		if r.Liveness == "live" || r.Liveness == "idle" {
-			live = true
-		}
-		if r.PressureLevel != "" || r.CollectorStatus != "" {
-			hasData = true
-			if rank(r.PressureLevel) > rank(worst) {
-				worst = r.PressureLevel
-			}
-		}
-	}
-	if !live || !hasData {
-		return lipgloss.NewStyle().Foreground(tui.ColorDim).Render("○")
-	}
-	return healthDotStyle(worst).Render("◉")
+	return state
 }
 
 // fleetForestRows derives the v2 display list: one header row per session
@@ -467,17 +461,15 @@ func fleetForestRows(groups []agentGroup, collapsed map[string]bool, flat bool) 
 				label += "·" + sessionPrefix8(g.sessionID)
 			}
 			seenTeam[team]++
-			focus = sanitizeActivity(lead.CurrentFocus)
 		case len(rows) > 1:
 			label = sessionAlias("", g.sessionID, true, lead.CurrentFocus)
 		default:
-			// Bare solo session: sessionAlias's isMultiAgent=false branch
-			// gives "solo·<prefix8>" — unlike the multi-agent case, that
-			// label carries no focus text of its own, so the objective
-			// still earns its own bracket.
 			label = sessionAlias("", g.sessionID, false, lead.CurrentFocus)
-			focus = sanitizeActivity(lead.CurrentFocus)
 		}
+		// The goal column is the hub-resolved strategic outcome title only
+		// (R8) — never the free-text focus, which sessionAlias may already
+		// have folded into the label.
+		focus = sanitizeActivity(lead.SessionGoal)
 
 		out = append(out, fleetRow{
 			agent:     lead,
@@ -643,19 +635,12 @@ func fleetCostCellFor(r Agent, maxCost float64, state telemetryState, dim rowDim
 
 // fleetModelAbbrev is the Fleet view's MODEL column: strip the "claude-"
 // prefix only — no family-letter/version abbreviation — "claude-opus-4-6"
-// -> "opus-4-6", "claude-sonnet-5" -> "sonnet-5", "claude-fable-5" ->
-// "fable-5". fleetModelW (9) fits every current family name in full;
-// anything longer hard-truncates (no ellipsis — at this width an ellipsis
-// would eat a large fraction of the column), but never mid-version-number:
-// a cut that would land on a bare trailing "-" or split a multi-digit
-// number in half backs off to the last "-" boundary instead, so a name is
-// never shown with a half-finished version field (operator report:
-// "haiku-4-5" was cutting to "haiku-4-" before fleetModelW widened to fit
-// it, but the boundary-backoff guards any future family name too).
-// Empty renders "--". Wider and more readable than the old letter+version
-// abbreviation now that MODEL sits in a more prominent position (before
-// the status dot, operator request) rather than squeezed for
-// CTX-bar/ACTIVITY room.
+// -> "opus-4-6", "claude-sonnet-5" -> "sonnet-5" — and reorder Codex's
+// "gpt-6.2-astra" to the same name-first shape, "astra-6.2". fleetModelW (16)
+// fits every current name in full (longest, "codex-mini-5.1", is 14); anything longer hard-truncates (no
+// ellipsis) but never mid-version-number (see truncModel). A "[1m]" suffix
+// is dropped, the empty model and the codex-auto-review sentinel aside:
+// empty renders "--", unrecognized shapes pass through as-is.
 func fleetModelAbbrev(model string) string {
 	if model == "" {
 		return "--"
@@ -665,23 +650,14 @@ func fleetModelAbbrev(model string) string {
 		base = base[:i]
 	}
 	base = strings.TrimPrefix(base, "claude-")
-	r := []rune(base)
-	if len(r) <= fleetModelW {
-		return string(r)
+	if name, ver, ok := gptParts(base); ok {
+		return gptFit(name, ver, fleetModelW)
 	}
-	cut := r[:fleetModelW]
-	last := cut[len(cut)-1]
-	splitDigits := isDigit(last) && isDigit(r[fleetModelW])
-	if last == '-' || splitDigits {
-		if idx := strings.LastIndex(string(cut), "-"); idx > 0 {
-			cut = cut[:idx]
-		}
-	}
-	return string(cut)
+	return truncModel(base, fleetModelW)
 }
 
-// isDigit reports whether r is an ASCII digit — fleetModelAbbrev's only
-// use, kept local rather than pulling in unicode for one check.
+// isDigit reports whether r is an ASCII digit — fleetModelAbbrev's and
+// truncModel's only use, kept local rather than pulling in unicode for one check.
 func isDigit(r rune) bool {
 	return r >= '0' && r <= '9'
 }
@@ -696,8 +672,9 @@ func isDigit(r rune) bool {
 // to tell hues apart at a glance — human color perception loses saturation
 // fast near-black — so this was raised to /6 (still subtle, per operator's
 // own suggested range of /7-/6) for a visibly-tinted rather than
-// visibly-grey header row.
-const fleetHeaderTintDivisor = 6
+// visibly-grey header row. Raised again to /4 (operator request: colorize
+// the team header better) so the header reads as a distinct band.
+const fleetHeaderTintDivisor = 4
 
 // fleetHeaderTintRGB derives a team header row's background tint from the
 // same colorSrc that drives its label's foreground hash (see
@@ -731,6 +708,12 @@ func (v fleetView) KeyBindings() string {
 		"  s                cycle sort (pressure → fill → name → last-activity)\n" +
 		"  r                cycle max-age filter\n" +
 		"  t                toggle team tree / flat (↳parent) lineage\n" +
+		"  d                toggle agent detail (context breakdown) in place of the log; esc closes\n" +
+		"  PgUp / PgDn      scroll the open detail pane when it is taller than the pane\n" +
+		"  m                show the agent's pending mail (read-only, oldest first) in place of the log;\n" +
+		"                   PgUp / PgDn scroll, esc closes; viewing never marks mail delivered\n" +
+		"  f                filter the activity log to the agent under the cursor (stays on it while\n" +
+		"                   the cursor moves; f again or esc clears; esc first closes an open detail)\n" +
 		"\n" +
 		"ACTIVITY LOG (bottom) always follows live — switch to health (1) to scroll/pause/filter it"
 }
@@ -789,6 +772,77 @@ func (v fleetView) Update(msg tea.Msg) (view, tea.Cmd) {
 		v.m.fleet.collapsed[sid] = !v.m.fleet.collapsed[sid]
 		rows = v.fleetRowsFor()
 		idx = v.m.fleet.reconcile(rows)
+	case "d":
+		if idx < 0 || idx >= len(rows) || rows[idx].isHeader {
+			return v, nil
+		}
+		if v.m.fleet.detailOpen {
+			v.m.fleet.detailOpen = false
+			v.m.detail.clear()
+			return v, nil
+		}
+		v.m.fleet.closeMail(&v.m.mail)
+		v.m.fleet.detailOpen = true
+	case "m":
+		if idx < 0 || idx >= len(rows) || rows[idx].isHeader {
+			return v, nil
+		}
+		if v.m.fleet.mailOpen {
+			v.m.fleet.closeMail(&v.m.mail)
+			return v, nil
+		}
+		if v.m.fleet.detailOpen {
+			v.m.fleet.detailOpen = false
+			v.m.detail.clear()
+		}
+		v.m.fleet.mailOpen = true
+	case "pgup", "pgdown":
+		dir := 1
+		if key.String() == "pgup" {
+			dir = -1
+		}
+		if v.m.fleet.detailOpen {
+			_, logH := fleetBodyHeightsFor(v.m.height-1, len(rows), true)
+			v.m.detail.pageScroll(dir, v.m.width, logH-1)
+		} else if v.m.fleet.mailOpen {
+			_, logH := fleetBodyHeightsFor(v.m.height-1, len(rows), true)
+			v.m.mail.pageScroll(dir, v.m.width, logH-1)
+		}
+		return v, nil
+	case "f":
+		// Pin the activity log to the agent under the cursor (or unpin). The
+		// pin stays on that agent while the cursor moves: following the cursor
+		// would make the log jump on every j/k, which is exactly when you are
+		// scanning for the agent you want to read.
+		if v.m.activity.agentFilter.active {
+			v.m.activity.clearAgentFilter()
+			return v, nil
+		}
+		if idx < 0 || idx >= len(rows) || rows[idx].isHeader {
+			return v, nil
+		}
+		r := rows[idx].agent
+		pin := agentFilter{active: true, root: v.m.agents.rootSession(r), name: fleetDisplayName(r), agentID: r.AgentID}
+		v.m.activity.setAgentFilter(pin)
+		// Backfill from the hub so the log refills even right after startup;
+		// the buffer-only result is already on screen meanwhile.
+		return v, v.m.agentHistoryCmd(pin)
+	case "esc":
+		// esc closes the detail pane first (back to the, possibly filtered,
+		// log); a second esc clears the agent filter.
+		if v.m.fleet.detailOpen {
+			v.m.fleet.detailOpen = false
+			v.m.detail.clear()
+			return v, nil
+		}
+		if v.m.fleet.mailOpen {
+			v.m.fleet.closeMail(&v.m.mail)
+			return v, nil
+		}
+		if v.m.activity.agentFilter.active {
+			v.m.activity.clearAgentFilter()
+		}
+		return v, nil
 	default:
 		return v, nil
 	}
@@ -796,7 +850,47 @@ func (v fleetView) Update(msg tea.Msg) (view, tea.Cmd) {
 		idx = 0
 	}
 	v.m.fleet.setCursor(rows, idx)
-	return v, nil
+	return v, tea.Batch(v.syncDetail(rows, idx), v.syncMail(rows, idx))
+}
+
+// syncDetail points the open detail pane at the agent under the cursor and
+// returns the snapshot fetch for it; a no-op when closed or on a header row.
+func (v fleetView) syncDetail(rows []fleetRow, idx int) tea.Cmd {
+	if !v.m.fleet.detailOpen || idx < 0 || idx >= len(rows) || rows[idx].isHeader {
+		return nil
+	}
+	a := rows[idx].agent
+	if v.m.detail.selectedRow != nil && v.m.detail.selectedRow.SelectionKey() == a.SelectionKey() {
+		return nil
+	}
+	v.m.detail.selectAgent(a)
+	if v.m.detail.rosterID == "" {
+		return nil
+	}
+	return v.m.fetchSnapshotCmd(v.m.detail.rosterID)
+}
+
+// syncMail points the open mail pane at the agent under the cursor and returns
+// its fetch; a no-op when closed or on a header row.
+func (v fleetView) syncMail(rows []fleetRow, idx int) tea.Cmd {
+	if !v.m.fleet.mailOpen || idx < 0 || idx >= len(rows) || rows[idx].isHeader {
+		return nil
+	}
+	a := rows[idx].agent
+	if v.m.mail.selectedRow != nil && v.m.mail.selectedRow.SelectionKey() == a.SelectionKey() {
+		return nil
+	}
+	v.m.mail.selectAgent(a)
+	if v.m.mail.rosterID == "" {
+		return nil
+	}
+	return v.m.fetchMailCmd(v.m.mail.rosterID)
+}
+
+// closeMail shuts the mail pane and drops its data.
+func (a *fleetModel) closeMail(mm *mailModel) {
+	a.mailOpen = false
+	mm.clear()
 }
 
 // fleetVisibleRows drops the "@" ghost agent — an unnamed subagent spawn
@@ -862,20 +956,22 @@ func (v fleetView) headerBand(width int, now time.Time) string {
 // first — the dots/model/name/age/activity/economics core survives down to
 // model.View's own 40-col floor.
 type fleetColSet struct {
-	bar bool
+	bar  bool
+	mail bool
 }
 
 func fleetColumnsForWidth(w int) fleetColSet {
-	return fleetColSet{bar: w >= 80}
+	return fleetColSet{bar: w >= 80, mail: w >= 80}
 }
 
 const (
 	fleetActivityDotW = 2 // activityGlyph's glyph + its own baked-in trailing space
-	fleetModelW       = 9 // fits "opus-4-6"/"sonnet-5"/"fable-5"/"haiku-4-5" in full
+	fleetModelW       = 16 // the freed runtime-glyph column went to the model; fits every real model in full
 	fleetCtxW         = 4
 	fleetCostW        = 5
 	fleetTokW         = 5
 	fleetAgeW         = 4
+	fleetMailW        = 4 // queued-mail count: up to 3 digits plus a STOP flag
 )
 
 // fleetMinActivityW is the floor ACTIVITY is allowed to shrink to (see
@@ -899,13 +995,16 @@ type fleetLayout struct {
 // fleetFixedWidth sums every column and gap in one row EXCEPT the ACTIVITY
 // text — literally the same separators fleetAssemble concatenates, so the
 // two must be kept in sync by construction.
-func fleetFixedWidth(agentW int, bar bool) int {
-	w := 1 /* marker */ + fleetActivityDotW + 1 /* sep before MODEL */ + fleetModelW + 1 /* sep */ +
-		1 /* health dot */ + 1 /* sep */ + agentW + 2 /* sep */ +
+func fleetFixedWidth(agentW int, bar, mail bool) int {
+	w := 1 /* marker */ + fleetModelW + 1 /* sep */ +
+		fleetActivityDotW + agentW + 2 /* sep */ +
 		fleetAgeW + 2 /* sep before activity */ + 2 /* sep after activity */ +
 		fleetCtxW + 2 /* sep */ + fleetCostW + 1 /* sep */ + fleetTokW + 1 /* sep */ + fleetTokW
 	if bar {
 		w += 1 + fleetCtxBarCells // " " + bar
+	}
+	if mail {
+		w += 1 + fleetMailW // " " + mail
 	}
 	return w
 }
@@ -918,11 +1017,16 @@ func fleetFixedWidth(agentW int, bar bool) int {
 // terminal — the header/row/total renderers all still degrade gracefully
 // at 0 (padTrunc of anything to width 0 is just "").
 func fleetLayoutFor(width, agentW int, cs fleetColSet) (fleetColSet, fleetLayout) {
-	fixed := fleetFixedWidth(agentW, cs.bar)
+	fixed := fleetFixedWidth(agentW, cs.bar, cs.mail)
 	activityW := width - fixed
 	if activityW < fleetMinActivityW && cs.bar {
 		cs.bar = false
-		fixed = fleetFixedWidth(agentW, cs.bar)
+		fixed = fleetFixedWidth(agentW, cs.bar, cs.mail)
+		activityW = width - fixed
+	}
+	if activityW < fleetMinActivityW && cs.mail {
+		cs.mail = false
+		fixed = fleetFixedWidth(agentW, cs.bar, cs.mail)
 		activityW = width - fixed
 	}
 	if activityW < 0 {
@@ -934,43 +1038,26 @@ func fleetLayoutFor(width, agentW int, cs fleetColSet) (fleetColSet, fleetLayout
 // fleetAssemble joins one row's already-padded, FIXED-width cells with the
 // view's fixed gaps — shared by the column header, every data row, and the
 // TOTAL row so their columns can never drift apart. Column order: marker,
-// activity dot, a sep, MDL, health dot, AGENT, AGE, ACTIVITY text, then the
-// CTX/[bar]/$/IN/OUT economics block — MODEL sits before the health dot
-// (operator request, more prominent than squeezed after it). The sep after
-// the activity dot is a real column gap, not just activityDot's own
-// baked-in trailing space (fleetActivityDotW) — without it the glyph read
-// as jammed against MODEL. Only TWO dots — no runtime dot here (operator:
-// noise when every agent is the same runtime; dropped from this view only,
-// the AGENT view's ST column is unaffected). ACTIVITY sits in the MIDDLE of
+// MDL (the runtime glyph lives on the session header row only), AGENT (tree connector, activity dot, name — the dot
+// sits directly before the @name, its own baked-in trailing space being
+// fleetActivityDotW), AGE, MAIL, ACTIVITY text, then the CTX/[bar]/$/IN/OUT
+// economics block. ACTIVITY sits in the MIDDLE of
 // the row (operator-specified reorder) but is no longer variable-width
 // itself — callers padTrunc it to fleetLayout.activityW first (see
 // fleetLayoutFor) — so this is a plain concatenation, same as every other
 // column; nothing needs to anchor to the panel's far edge separately.
-func fleetAssemble(marker, activityDot, model, healthDot, name, age, activity, ctx, bar, cost, in, out string, cs fleetColSet) string {
+func fleetAssemble(marker, model, name, age, mail, activity, ctx, bar, cost, in, out string, cs fleetColSet) string {
 	var b strings.Builder
-	b.WriteString(marker + activityDot + " " + model + " " + healthDot + " " + name + "  " + age + "  " + activity + "  " + ctx)
+	b.WriteString(marker + model + " " + name + "  " + age)
+	if cs.mail {
+		b.WriteString(" " + mail)
+	}
+	b.WriteString("  " + activity + "  " + ctx)
 	if cs.bar {
 		b.WriteString(" " + bar)
 	}
 	b.WriteString("  " + cost + " " + in + " " + out)
 	return b.String()
-}
-
-// fleetHealthDot renders the Fleet view's health dot, keyed on
-// pressure_level (context-pressure signal) rather than liveness — the
-// AGENT view's healthDot/statusDots key on liveness, but a data bug
-// currently reports liveness=="closed" for agents that are actually alive
-// (operator report), which made every Fleet-view health dot render hollow
-// regardless of actual health. Filled "◉", colored by pressure — reuses
-// format.go's healthDotStyle (critical red, warning yellow, anything else
-// including "ok" or an agent with no pressure alert yet green), the same
-// mapping the AGENT view's own health dot already uses, just applied to a
-// different glyph. Callers show the dim hollow "○" instead of calling this
-// at all when an agent has no gauge data whatsoever (see renderAgentRow) —
-// that's a distinct "no signal" case this function itself doesn't need to
-// know about.
-func fleetHealthDot(pressureLevel string) string {
-	return healthDotStyle(pressureLevel).Render("◉")
 }
 
 // fleetCostGradientLowRGB/fleetCostGradientHighRGB are the COST column's
@@ -1038,17 +1125,14 @@ func fleetCostCell(cost, maxCost float64, isHeader bool, dim rowDim) string {
 	return prefix + text + display.RESET
 }
 
-// headerLine renders the dim bold column-label row. The two leading dot
-// columns (activity state, health) get no label — just their reserved
-// width — matching the operator's spec for this reorder.
+// headerLine renders the dim bold column-label row.
 func (v fleetView) headerLine(width int, cs fleetColSet, layout fleetLayout) string {
 	line := fleetAssemble(
 		" ",
-		strings.Repeat(" ", fleetActivityDotW),
 		padTrunc("MDL", fleetModelW),
-		" ",
-		padTrunc("AGENT", layout.agentW),
+		padTrunc("AGENT", layout.agentW+fleetActivityDotW),
 		padRight("AGE", fleetAgeW),
+		padRight("MAIL", fleetMailW),
 		padTrunc("ACTIVITY", layout.activityW),
 		padRight("CTX", fleetCtxW),
 		padTrunc("", fleetCtxBarCells),
@@ -1081,12 +1165,13 @@ func (v fleetView) renderAgentRow(fr fleetRow, isCursor bool, cs fleetColSet, la
 	// to the same color in ctop as it does in feed for the same session
 	// (GitHub #16).
 	name := fleetRowName(fr)
-	nc := display.EntityColor(name, r.SessionID)
+	nc := display.EntityColor(name, m.agents.rootSession(r))
 	if dim == dimHalve {
 		nc = halveRGB(nc)
 	}
 	dimStyle := lipgloss.NewStyle().Foreground(tui.ColorDim)
-	cell := display.RGB(nc[0], nc[1], nc[2]) + name + display.RESET
+	activityDot, activityText := m.agents.activityGlyphAndTextFor(r)
+	cell := activityDot + display.RGB(nc[0], nc[1], nc[2]) + name + display.RESET
 	if fr.prefix != "" {
 		cell = dimStyle.Render(fr.prefix) + cell
 	}
@@ -1094,11 +1179,11 @@ func (v fleetView) renderAgentRow(fr fleetRow, isCursor bool, cs fleetColSet, la
 		cell += dimStyle.Render(fr.suffix)
 	}
 	if r.Relationship == "subagent" && r.Description != "" {
-		if room := layout.agentW - lipgloss.Width(cell) - 1; room > 1 {
+		if room := layout.agentW + fleetActivityDotW - lipgloss.Width(cell) - 1; room > 1 {
 			cell += " " + dimStyle.Render(display.TruncateLine(r.Description, room))
 		}
 	}
-	nameCell := padTrunc(cell, layout.agentW)
+	nameCell := padTrunc(cell, layout.agentW+fleetActivityDotW)
 
 	fill := r.ContextFillPct
 	now := time.Now()
@@ -1125,17 +1210,6 @@ func (v fleetView) renderAgentRow(fr fleetRow, isCursor bool, cs fleetColSet, la
 	}
 	ageCell := renderDim(fleetAgeColor(ageDur, m.agents.midTurnFor(r, now)), padRight(ageText, fleetAgeW), dim)
 
-	activityDot, activityText := m.agents.activityGlyphAndTextFor(r)
-
-	// A "no gauge data at all" agent (never collected — distinct from a
-	// collected row that happens to have no active pressure alert, which
-	// is fleetHealthDot's own "ok" default) gets the dim hollow dot instead
-	// of a colored one; there is no pressure signal to color.
-	healthDotCell := lipgloss.NewStyle().Foreground(tui.ColorDim).Render("○")
-	if r.PressureLevel != "" || r.CollectorStatus != "" {
-		healthDotCell = fleetHealthDot(r.PressureLevel)
-	}
-
 	// Model text through the same entity-color hasher as agent names, so
 	// different models read as distinct colors at a glance (operator
 	// request) — "opus-4-6" and "sonnet-5" never collide the way two
@@ -1148,11 +1222,10 @@ func (v fleetView) renderAgentRow(fr fleetRow, isCursor bool, cs fleetColSet, la
 
 	line := fleetAssemble(
 		marker,
-		activityDot,
 		modelCell,
-		healthDotCell,
 		nameCell,
 		ageCell,
+		fleetMailCell(r.MailboxDepth, r.MailboxHasStop, dim),
 		padTrunc(activityText, layout.activityW),
 		ctxCell,
 		fleetCtxBarFor(fill, ctxState, dim),
@@ -1173,6 +1246,41 @@ func (v fleetView) renderAgentRow(fr fleetRow, isCursor bool, cs fleetColSet, la
 	return display.TruncateLine(line, width)
 }
 
+// fleetMailCell renders the MAIL column: blank for an empty mailbox, an
+// amber count when mail is waiting, and a bold red count with a trailing "!"
+// when a STOP is among it. Counts above 99 clamp to "99+" so the cell never
+// outgrows fleetMailW.
+func fleetMailCell(depth int, stop bool, dim rowDim) string {
+	if depth <= 0 {
+		return strings.Repeat(" ", fleetMailW)
+	}
+	text := fmt.Sprintf("%d", depth)
+	if depth > 99 {
+		text = "99+"
+	}
+	if stop {
+		text += "!"
+		return lipgloss.NewStyle().Foreground(tui.ColorError).Bold(true).Render(padRight(text, fleetMailW))
+	}
+	return renderDim(warnRGB, padRight(text, fleetMailW), dim)
+}
+
+// fleetMailTotalCell is the TOTAL row's MAIL cell: the sum, bold, in the
+// metric colour (warning red when any STOP is pending).
+func fleetMailTotalCell(total int, stop bool) string {
+	if total <= 0 {
+		return strings.Repeat(" ", fleetMailW)
+	}
+	text := fmt.Sprintf("%d", total)
+	if total > 99 {
+		text = "99+"
+	}
+	if stop {
+		return lipgloss.NewStyle().Foreground(tui.ColorError).Bold(true).Render(padRight(text+"!", fleetMailW))
+	}
+	return metricStyle.Render(padRight(text, fleetMailW))
+}
+
 // fleetEconTailWidth is the visible width of everything fleetAssemble
 // renders AFTER the ACTIVITY cell — the "  "+CTX [+" "+bar] +"  "+$+" "+
 // IN+" "+OUT block. The team header row is free-flow on its left side but
@@ -1188,15 +1296,111 @@ func fleetEconTailWidth(cs fleetColSet) int {
 	return w
 }
 
-// renderTeamHeaderRow renders one team's header line: the lead's runtime
-// icon, the team label in its EntityColor hash, the lead's (user@host) and
-// short session id (both dim), the objective in TagColor("GOAL") warm gold
-// brackets, a member count when collapsed — then blank CTX/bar cells and the
-// BOLD team cost total + token sums, aligned to the same economics columns
-// every agent row uses (see fleetEconTailWidth). CTX/AGE are per-agent
-// quantities and stay blank. No aggregate health dot — that's inferred from
-// the lead's own dot on the row beneath.
-func (v fleetView) renderTeamHeaderRow(fr fleetRow, isCursor bool, cs fleetColSet, width int) string {
+// fleetHeaderGoalFloor is the narrowest the greedy goal column may get
+// before the header sheds other columns to make room for it.
+const fleetHeaderGoalFloor = 10
+
+// fleetHeaderLabelCap / fleetHeaderUHCap bound the two content-sized header
+// columns so one pathological label or host can't starve the goal column.
+const (
+	fleetHeaderLabelCap = 20
+	fleetHeaderUHCap    = 28
+	fleetHeaderHashW    = 8
+)
+
+// fleetHeaderLayout holds the per-render column widths shared by every
+// session header, so label, age, (user@host), goal, hash and count start at
+// the same x on every header, collapsed or expanded.
+type fleetHeaderLayout struct {
+	labelW, ageW, uhW, countW int
+}
+
+func fleetHeaderUHText(a Agent) string {
+	switch {
+	case a.Username != "" && a.Host != "":
+		return "(" + a.Username + "@" + a.Host + ")"
+	case a.Host != "":
+		return "(" + a.Host + ")"
+	}
+	return ""
+}
+
+func fleetHeaderCountText(fr fleetRow) string {
+	if !fr.collapsed {
+		return ""
+	}
+	return "· " + agentCountLabel(len(fr.members))
+}
+
+// fleetHeaderAge is the team age text (earliest member session_first_seen).
+func fleetHeaderAge(fr fleetRow) string {
+	var firstSeen time.Time
+	for _, a := range append([]Agent{fr.agent}, fr.members...) {
+		if ts := parseTelemetryTs(a.SessionFirstSeen); !ts.IsZero() && (firstSeen.IsZero() || ts.Before(firstSeen)) {
+			firstSeen = ts
+		}
+	}
+	if firstSeen.IsZero() {
+		return ""
+	}
+	return relativeTime(firstSeen)
+}
+
+// fleetHeaderCols sizes the header columns from the data of EVERY header
+// row (collapsed or not — a header's members being hidden doesn't change
+// its own fields).
+func fleetHeaderCols(rows []fleetRow) fleetHeaderLayout {
+	var hl fleetHeaderLayout
+	for _, fr := range rows {
+		if !fr.isHeader {
+			continue
+		}
+		hl.labelW = max(hl.labelW, lipgloss.Width(fr.label))
+		hl.ageW = max(hl.ageW, lipgloss.Width(fleetHeaderAge(fr)))
+		hl.uhW = max(hl.uhW, lipgloss.Width(fleetHeaderUHText(fr.agent)))
+		hl.countW = max(hl.countW, lipgloss.Width(fleetHeaderCountText(fr)))
+	}
+	hl.labelW = min(hl.labelW, fleetHeaderLabelCap)
+	hl.uhW = min(hl.uhW, fleetHeaderUHCap)
+	return hl
+}
+
+// goalWidth is the greedy goal column's width at leftW (the header's width
+// left of the econ tail): everything else is fixed, goal takes the rest.
+func (hl fleetHeaderLayout) goalWidth(leftW int) int {
+	fixed := 3 /* marker, glyph, sep */ + hl.labelW + 1 + hl.ageW + 1 + hl.uhW + 1 + 1 + fleetHeaderHashW
+	if hl.countW > 0 {
+		fixed += 1 + hl.countW
+	}
+	return leftW - fixed
+}
+
+// fit sheds columns on a narrow terminal until the goal column reaches its
+// floor: the collapsed-count cell first, then (user@host), then the label.
+func (hl fleetHeaderLayout) fit(leftW int) fleetHeaderLayout {
+	if hl.goalWidth(leftW) < fleetHeaderGoalFloor {
+		hl.countW = 0
+	}
+	if hl.goalWidth(leftW) < fleetHeaderGoalFloor {
+		hl.uhW = max(0, hl.uhW-(fleetHeaderGoalFloor-hl.goalWidth(leftW)))
+	}
+	if hl.goalWidth(leftW) < fleetHeaderGoalFloor {
+		hl.labelW = max(4, hl.labelW-(fleetHeaderGoalFloor-hl.goalWidth(leftW)))
+	}
+	return hl
+}
+
+// renderTeamHeaderRow renders one team's header line as aligned columns:
+// the lead's runtime glyph (state-coloured, worst member wins), the team
+// label in its EntityColor hash, the team age, the lead's (user@host) with
+// dim punctuation and user and host each in their own EntityColor(x,""),
+// the greedy GOAL column (the session's strategic outcome title, supplied
+// by the hub in session_goal; ellipsised), the short session id (dim),
+// the collapsed-count cell, then blank CTX/bar cells and the BOLD team cost
+// total + token sums, aligned to the same economics columns every agent row
+// uses (see fleetEconTailWidth). Column widths come from hl so every header
+// lines up. The glyph carries the team's worst member state.
+func (v fleetView) renderTeamHeaderRow(fr fleetRow, isCursor bool, cs fleetColSet, hl fleetHeaderLayout, width int) string {
 	marker := " "
 	if isCursor {
 		marker = lipgloss.NewStyle().Bold(true).Foreground(tui.ColorAccent).Render("▸")
@@ -1209,26 +1413,42 @@ func (v fleetView) renderTeamHeaderRow(fr fleetRow, isCursor bool, cs fleetColSe
 	lc := display.EntityColor(colorSrc, "")
 	dimStyle := lipgloss.NewStyle().Foreground(tui.ColorDim)
 
-	left := marker + runtimeDot(fr.agent.Runtime) + " " +
-		lipgloss.NewStyle().Bold(true).Render(display.RGB(lc[0], lc[1], lc[2])+fr.label+display.RESET)
-
-	// (user@host) — degrades gracefully when username isn't known (older or
-	// remote sessions that never captured it): host alone, or omitted
-	// entirely when neither is known.
-	switch {
-	case fr.agent.Username != "" && fr.agent.Host != "":
-		left += " " + dimStyle.Render("("+fr.agent.Username+"@"+fr.agent.Host+")")
-	case fr.agent.Host != "":
-		left += " " + dimStyle.Render("("+fr.agent.Host+")")
+	leftW := width - fleetEconTailWidth(cs)
+	if leftW < 1 {
+		leftW = 1
 	}
-	left += " " + dimStyle.Render(sessionPrefix8(fr.sessionID))
+	hl = hl.fit(leftW)
+	goalW := max(0, hl.goalWidth(leftW))
 
+	now := time.Now()
+	state := v.teamRuntimeState(fr)
+
+	left := marker + renderRuntimeGlyph(fr.agent.Runtime, state, now) + " " +
+		padTrunc(lipgloss.NewStyle().Bold(true).Render(display.RGB(lc[0], lc[1], lc[2])+fr.label+display.RESET), hl.labelW)
+
+	ageCell := ""
+	if age := fleetHeaderAge(fr); age != "" {
+		ac := fleetAgeColor(0, false)
+		ageCell = display.RGB(ac[0], ac[1], ac[2]) + age + display.RESET
+	}
+	left += " " + padRight(ageCell, hl.ageW)
+
+	left += " " + padTrunc(fleetHeaderUHCell(fr.agent, dimStyle), hl.uhW)
+
+	goal := ""
 	if fr.focus != "" {
 		gc := display.TagColor("GOAL")
-		left += " " + display.RGB(gc[0], gc[1], gc[2]) + "[" + fr.focus + "]" + display.RESET
+		goal = display.RGB(gc[0], gc[1], gc[2]) + fr.focus + display.RESET
 	}
-	if fr.collapsed {
-		left += " " + dimStyle.Render("· "+agentCountLabel(len(fr.members)))
+	left += " " + padTrunc(goal, goalW)
+
+	left += " " + dimStyle.Render(sessionPrefix8(fr.sessionID))
+	if hl.countW > 0 {
+		cell := ""
+		if t := fleetHeaderCountText(fr); t != "" {
+			cell = dimStyle.Render(t)
+		}
+		left += " " + padTrunc(cell, hl.countW)
 	}
 
 	in, out := fleetTeamAggregates(fr.members)
@@ -1245,13 +1465,26 @@ func (v fleetView) renderTeamHeaderRow(fr fleetRow, isCursor bool, cs fleetColSe
 		" " + metricStyle.Render(padRight(humanizeTokens(in), fleetTokW)) +
 		" " + metricStyle.Render(padRight(humanizeTokens(out), fleetTokW)))
 
-	leftW := width - fleetEconTailWidth(cs)
-	if leftW < 1 {
-		leftW = 1
-	}
 	line := padTrunc(left, leftW) + tail.String()
 	line = applyRowTint(line, fleetHeaderTintRGB(colorSrc), width)
 	return display.TruncateLine(line, width)
+}
+
+// fleetHeaderUHCell renders "(user@host)": dim parens and "@", user and
+// host each in the shared colour hash with an empty salt (a user or host is
+// a global identity, not session-scoped).
+func fleetHeaderUHCell(a Agent, dimStyle lipgloss.Style) string {
+	col := func(name string) string {
+		c := display.EntityColor(name, "")
+		return display.RGB(c[0], c[1], c[2]) + name + display.RESET
+	}
+	switch {
+	case a.Username != "" && a.Host != "":
+		return dimStyle.Render("(") + col(a.Username) + dimStyle.Render("@") + col(a.Host) + dimStyle.Render(")")
+	case a.Host != "":
+		return dimStyle.Render("(") + col(a.Host) + dimStyle.Render(")")
+	}
+	return ""
 }
 
 // totalRow renders the bold aggregate footer: summed cost/in/out plus the
@@ -1260,18 +1493,21 @@ func (v fleetView) totalRow(cs fleetColSet, layout fleetLayout, width int) strin
 	rows := fleetVisibleRows(v.m.agents.rows)
 	var cost float64
 	var in, out int64
+	var totMail int
+	var totStop bool
 	for _, r := range rows {
+		totMail += r.MailboxDepth
+		totStop = totStop || r.MailboxHasStop
 		cost += r.SessionCostUSD
 		in += r.TokensInTotal
 		out += r.TokensOutTotal
 	}
 	line := fleetAssemble(
 		" ",
-		strings.Repeat(" ", fleetActivityDotW),
 		padTrunc("", fleetModelW),
-		" ",
-		padTrunc("TOTAL", layout.agentW),
+		padTrunc("TOTAL", layout.agentW+fleetActivityDotW),
 		padRight("", fleetAgeW),
+		fleetMailTotalCell(totMail, totStop),
 		padTrunc(agentCountLabel(len(rows)), layout.activityW),
 		padRight("", fleetCtxW),
 		padTrunc("", fleetCtxBarCells),
@@ -1300,6 +1536,30 @@ const (
 // needs — band + column header + one line per row + TOTAL — capped at
 // fleetGridMaxFrac of height, then capped further so the log never drops
 // below fleetLogMinH while there's room to spare.
+// fleetDetailMinH is the height the detail pane tries to keep (title band,
+// summary lines and a full context breakdown) when open.
+const fleetDetailMinH = 26
+
+// fleetBodyHeightsFor is fleetBodyHeights with the detail pane's minimum
+// height applied when it is open — the one place both View and the PgUp/PgDn
+// handler get the pane's geometry from.
+func fleetBodyHeightsFor(height, rowCount int, detailOpen bool) (gridH, logH int) {
+	gridH, logH = fleetBodyHeights(height, rowCount)
+	if detailOpen {
+		if gridH > height-fleetDetailMinH {
+			gridH = height - fleetDetailMinH
+		}
+		if gridH < 4 {
+			gridH = 4
+		}
+		logH = height - gridH
+		if logH < 0 {
+			logH = 0
+		}
+	}
+	return gridH, logH
+}
+
 func fleetBodyHeights(height, rowCount int) (gridH, logH int) {
 	natural := rowCount + 3 // band + column header + TOTAL
 	if max := int(float64(height)*fleetGridMaxFrac + 0.5); natural > max {
@@ -1335,10 +1595,11 @@ func (v fleetView) View(width, height int) string {
 	rows := v.fleetRowsFor()
 	cs := fleetColumnsForWidth(width)
 	agentW := fleetAgentColWidth(rows)
+	hl := fleetHeaderCols(rows)
 	cs, layout := fleetLayoutFor(width, agentW, cs)
 	cursor := m.fleet.reconcile(rows)
 
-	gridH, logH := fleetBodyHeights(height, len(rows))
+	gridH, logH := fleetBodyHeightsFor(height, len(rows), m.fleet.tallPane())
 
 	out := make([]string, 0, gridH)
 	out = append(out, v.headerBand(width, now))
@@ -1365,7 +1626,7 @@ func (v fleetView) View(width, height int) string {
 		}
 		for i := start; i < end; i++ {
 			if rows[i].isHeader {
-				out = append(out, v.renderTeamHeaderRow(rows[i], i == cursor, cs, width))
+				out = append(out, v.renderTeamHeaderRow(rows[i], i == cursor, cs, hl, width))
 			} else {
 				out = append(out, v.renderAgentRow(rows[i], i == cursor, cs, layout, width))
 			}
@@ -1385,6 +1646,19 @@ func (v fleetView) View(width, height int) string {
 	}
 	grid := strings.Join(out, "\n")
 	log := m.activity.View(width, logH, false, m.colorize)
+	if m.fleet.detailOpen {
+		if r := m.detail.selectedRow; r != nil {
+			m.detail.nick = display.EntityColor(fleetDisplayName(*r), m.agents.rootSession(*r))
+			m.detail.hasNick = true
+		}
+		log = m.detail.View(width, logH, true, m.colorize)
+	}
+	if m.fleet.mailOpen {
+		if r := m.mail.selectedRow; r != nil {
+			m.mail.salt = m.agents.rootSession(*r)
+		}
+		log = m.mail.View(width, logH, true, m.colorize)
+	}
 	// JoinVertical (same technique health_view.go's multi-panel join
 	// relies on) pads the log's own blank filler lines (activityModel.View
 	// leaves them "", relying on its caller for exact-width) out to match

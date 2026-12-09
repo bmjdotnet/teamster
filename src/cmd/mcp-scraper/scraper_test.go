@@ -15,6 +15,8 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+
+	"github.com/bmjdotnet/teamster/internal/store/testguard"
 )
 
 // fakeLedgerStore is an in-memory ledgerStore for unit tests that don't need
@@ -431,7 +433,7 @@ func TestInsertFailureCountsAsFailedAndInvariantHolds(t *testing.T) {
 	}
 }
 
-// --- Integration tests, MySQL-backed, gated on TEAMSTER_TEST_MYSQL_DSN ---
+// --- Integration tests, MySQL-backed, gated on TEAMSTER_TEST_MYSQL_DSN via testguard ---
 // (BRIEF-COMMON.md rule 4: server-level DSN, mysql:// URL form). These prove
 // what a fake store cannot: that uq_source_pos actually rejects a replay at
 // the DB layer, and that recoverGeneration's query returns a generation that
@@ -439,10 +441,7 @@ func TestInsertFailureCountsAsFailedAndInvariantHolds(t *testing.T) {
 
 func setupIntegrationDB(t *testing.T) *sql.DB {
 	t.Helper()
-	dsn := os.Getenv("TEAMSTER_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("TEAMSTER_TEST_MYSQL_DSN not set; skipping MySQL-backed integration test")
-	}
+	dsn := testguard.RequireDSN(t)
 
 	rootDriverDSN, err := driverDSNForDatabase(dsn, "")
 	if err != nil {

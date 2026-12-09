@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/bmjdotnet/teamster/internal/display"
 	"github.com/bmjdotnet/teamster/internal/tui"
@@ -326,7 +328,7 @@ func livenessBadge(liveness string) string {
 // per the style guide's glyph-spacing polish — jammed-together dots were
 // hard to read) makes the column 3 visible cells, not 2.
 func statusDots(liveness, runtime, pressureLevel string, inactive, midTurn bool, now time.Time) string {
-	return healthDot(liveness, pressureLevel, inactive, midTurn, now) + " " + runtimeDot(runtime)
+	return healthDot(liveness, pressureLevel, inactive, midTurn, now) + " " + runtimeGlyph(runtime, liveness, pressureLevel, inactive, now)
 }
 
 // healthDotStyle is the health dot's color for an alive, active row, keyed
@@ -352,8 +354,7 @@ func healthDotStyle(pressureLevel string) lipgloss.Style {
 // healthDot renders the STATUS column's health glyph — the AgentAF filled/
 // hollow pair (operator-specified): "◉" (FISHEYE) is the filled "healthy
 // signal present" shape, "○" (WHITE CIRCLE) is hollow "no reliable signal"
-// — paired against runtimeDot's own "○" so the ST column reads as two
-// visually distinct shapes, not the same glyph recolored twice.
+// — a shape distinct from the runtime brand glyph beside it.
 //   - closed: dim hollow "○" — the agent is gone, nothing left to report.
 //   - alive (live/idle) and not inactive: pressure-colored "◉"
 //     (healthDotStyle) — critical additionally FLASHES between "◉" and "○"
@@ -379,29 +380,107 @@ func healthDot(liveness, pressureLevel string, inactive, midTurn bool, now time.
 	return healthDotStyle(pressureLevel).Render(glyph)
 }
 
-// runtimeDot renders the STATUS column's second glyph: "○" (WHITE CIRCLE,
-// hollow) for the common claude_code case — paired against healthDot's
-// filled "◉" so the two ST glyphs read as visually distinct shapes, the
-// runtime signal deliberately lighter-weight than the health one. codex
-// keeps its own "◆" (a third runtime needs its own shape, not this pair).
-// claudeOrangeRGB approximates Anthropic's brand coral/orange for the
-// claude_code runtime glyph — not sourced from an exact brand asset (none
-// available at render time), a reasonable placeholder pending a design pass.
-var claudeOrangeRGB = lipgloss.Color("#da7756")
+// claudeOrangeRGB approximates Anthropic's brand coral/orange; codexBlueRGB
+// is a medium blue that stays readable on a dark background (Grafana's
+// #181b1f). Both feed runtimeDot, the single runtime brand glyph shared by
+// the team header, the Fleet agent rows and the AGENT view's ST column.
+var (
+	claudeOrangeRGB = lipgloss.Color("#da7756")
+	codexBlueRGB    = lipgloss.Color("#4f8cff")
+)
 
-func runtimeDot(runtime string) string {
+const (
+	claudeGlyph  = "✻"
+	codexGlyph   = "⬢"
+	unknownGlyph = "∙"
+)
+
+// runtimeState is the runtime glyph's colour state. Higher outranks lower
+// when a team header aggregates its members.
+type runtimeState int
+
+const (
+	rtIdle    runtimeState = iota // grey: closed, quiet (liveness not live) or inactive
+	rtNormal                      // brand colour
+	rtWarn                        // steady amber: pressure_level warning
+	rtProblem                     // blinking red: pressure_level critical
+)
+
+// runtimeStateFor derives the glyph state from signals the row really has:
+// a closed agent is simply finished (grey, never a problem, whatever its
+// last pressure was); otherwise pressure_level critical is the one hard
+// problem signal (server-side hysteresis, see healthDotStyle) and warning
+// the softer one; a non-live roster liveness (idle/stale/unbound) or the
+// existing isInactive check reads as idle grey; anything else is normal.
+func runtimeStateFor(liveness, pressureLevel string, inactive bool) runtimeState {
+	switch {
+	case liveness == "closed":
+		return rtIdle
+	case pressureLevel == "critical":
+		return rtProblem
+	case pressureLevel == "warning":
+		return rtWarn
+	case inactive || (liveness != "" && liveness != "live"):
+		return rtIdle
+	}
+	return rtNormal
+}
+
+func runtimeGlyphChar(runtime string) string {
 	switch runtime {
 	case "claude_code":
-		// "✦" (U+2726 BLACK FOUR POINTED STAR) — a small sparkle glyph
-		// evoking Claude's own mark; no exact UTF match confirmed against
-		// the AgentAF reference screenshot, so treated as a placeholder
-		// (operator: "for now... could work") rather than a verified icon.
-		return lipgloss.NewStyle().Foreground(claudeOrangeRGB).Render("✦")
+		return claudeGlyph
 	case "codex":
-		return lipgloss.NewStyle().Foreground(tui.ColorPurple).Render("◆")
-	default:
-		return lipgloss.NewStyle().Foreground(tui.ColorDim).Render("·")
+		return codexGlyph
 	}
+	return unknownGlyph
+}
+
+func runtimeBrandColor(runtime string) lipgloss.Color {
+	switch runtime {
+	case "claude_code":
+		return claudeOrangeRGB
+	case "codex":
+		return codexBlueRGB
+	}
+	return tui.ColorDim
+}
+
+// renderRuntimeGlyph draws the runtime brand glyph in the colour of state:
+// brand colour normally, dim grey idle, amber warning, and red alternating
+// with a blank cell (same now.Second()%2==1 clock as activityGlyph) for a
+// problem. The glyph is one cell wide in every state.
+func renderRuntimeGlyph(runtime string, st runtimeState, now time.Time) string {
+	g := runtimeGlyphChar(runtime)
+	c := runtimeBrandColor(runtime)
+	switch st {
+	case rtIdle:
+		c = tui.ColorDim
+	case rtWarn:
+		c = tui.ColorWarn
+	case rtProblem:
+		c = tui.ColorError
+		if now.Second()%2 == 1 {
+			g = " "
+		}
+	}
+	return lipgloss.NewStyle().Foreground(c).Render(g)
+}
+
+// runtimeGlyph is the per-agent runtime glyph shared by Fleet rows and the
+// AGENT view's ST column.
+func runtimeGlyph(runtime, liveness, pressureLevel string, inactive bool, now time.Time) string {
+	return renderRuntimeGlyph(runtime, runtimeStateFor(liveness, pressureLevel, inactive), now)
+}
+
+// runtimeDot renders the plain brand glyph (normal state): "✻" (U+273B, the
+// mark Claude Code itself uses) in orange for claude_code, "⬢" (U+2B22 BLACK
+// HEXAGON, evoking the OpenAI knot) in blue for codex, a dim "∙" (U+2219; the
+// ASCII-adjacent "·" is East-Asian ambiguous, width 2) for anything else. All
+// are one terminal cell wide under both narrow and East-Asian ambiguous-width
+// handling (see TestRuntimeGlyphsAreSingleCell).
+func runtimeDot(runtime string) string {
+	return renderRuntimeGlyph(runtime, rtNormal, time.Time{})
 }
 
 // humanizeTokens formats a token count with k/M suffixes, matching
@@ -497,7 +576,93 @@ func parseRFC3339(s string) time.Time {
 // modelShort strips the leading "claude-" prefix but keeps any "[1m]"
 // long-context suffix, which is signal (§2.3).
 func modelShort(model string) string {
-	return strings.TrimPrefix(model, "claude-")
+	base, suffix := model, ""
+	if idx := strings.Index(base, "[1m]"); idx >= 0 {
+		base, suffix = base[:idx], base[idx:]
+	}
+	return modelBase(base) + suffix
+}
+
+var gptModelRe = regexp.MustCompile(`^gpt-(\d+(?:\.\d+)*)-(.+)$`)
+
+// gptParts splits "gpt-6.2-astra" into name "astra" and version "6.2". ok is
+// false for any shape that is not gpt-<version>-<name> (including bare
+// "gpt-5.1").
+func gptParts(base string) (name, ver string, ok bool) {
+	m := gptModelRe.FindStringSubmatch(base)
+	if m == nil {
+		return "", "", false
+	}
+	return m[2], m[1], true
+}
+
+// gptNameFirst reorders "gpt-6.2-astra" to "astra-6.2" so Codex models read
+// name-then-version like the claude- stripped ones.
+func gptNameFirst(base string) (string, bool) {
+	name, ver, ok := gptParts(base)
+	if !ok {
+		return "", false
+	}
+	return name + "-" + ver, true
+}
+
+// gptFit renders a gpt-<ver>-<name> model name-first within w cells while
+// always keeping the version: a multi-word name sheds leading words whole and
+// is prefixed "~" ("codex-max-5.1" -> "~max-5.1", so it can't pass for
+// gpt-5.1-max), and a single word that still does not fit is cut and marked
+// with "~" ("astra-6.2" at 8 cells -> "ast~-6.2"). Distinct ids stay
+// distinct and nothing is silently cut.
+func gptFit(name, ver string, w int) string {
+	words := strings.Split(name, "-")
+	mark := ""
+	for len(words) > 1 {
+		if cand := mark + strings.Join(words, "-") + "-" + ver; len([]rune(cand)) <= w {
+			return cand
+		}
+		words = words[1:]
+		mark = "~"
+	}
+	word := []rune(words[0])
+	if len(mark)+len(word)+1+len(ver) <= w {
+		return mark + string(word) + "-" + ver
+	}
+	keep := w - len(mark) - len(ver) - 2
+	if keep < 1 {
+		keep = 1
+	}
+	if keep > len(word) {
+		keep = len(word)
+	}
+	return mark + string(word[:keep]) + "~-" + ver
+}
+
+// modelBase is the display form of a model id with no "[1m]" suffix:
+// "claude-" stripped, gpt-<ver>-<name> reordered to <name>-<ver>.
+func modelBase(base string) string {
+	base = strings.TrimPrefix(base, "claude-")
+	if nf, ok := gptNameFirst(base); ok {
+		return nf
+	}
+	return base
+}
+
+// truncModel hard-cuts a model label to w cells without ever leaving a
+// half-finished version: a cut landing on a bare "-" or ".", or splitting a
+// number, backs off to the last "-" boundary.
+func truncModel(s string, w int) string {
+	r := []rune(s)
+	if len(r) <= w {
+		return s
+	}
+	cut := r[:w]
+	last := cut[len(cut)-1]
+	next := r[w]
+	if last == '-' || last == '.' || (isDigit(last) && (isDigit(next) || next == '.')) {
+		if idx := strings.LastIndex(string(cut), "-"); idx > 0 {
+			cut = cut[:idx]
+		}
+	}
+	return string(cut)
 }
 
 // modelAbbrev renders the agents grid's narrow MODEL column: a single
@@ -513,6 +678,9 @@ func modelAbbrev(model string) string {
 		base = base[:idx]
 	}
 	base = strings.TrimPrefix(base, "claude-")
+	if name, ver, ok := gptParts(base); ok {
+		return gptFit(name, ver, 8)
+	}
 
 	var letter, rest string
 	switch {
@@ -545,6 +713,19 @@ func runtimeShort(runtime string) string {
 	}
 }
 
+// truncCells truncates s to at most width terminal CELLS with a trailing
+// ellipsis, ANSI-aware. Unlike display.TruncateLine (which counts runes),
+// a double-width rune (emoji, CJK) counts as two cells, so the result never
+// overflows width. A wide rune that would straddle the cut is dropped and
+// the shortfall padded with a space so the cell count stays exact.
+func truncCells(s string, width int) string {
+	out := ansi.Truncate(s, width, "…")
+	if w := lipgloss.Width(out); w < width {
+		out += strings.Repeat(" ", width-w)
+	}
+	return out
+}
+
 // padTrunc left-aligns s to width visible cells, truncating with an ellipsis
 // via display.TruncateLine semantics if it's longer.
 func padTrunc(s string, width int) string {
@@ -556,7 +737,7 @@ func padTrunc(s string, width int) string {
 		// rather than slicing through them) — required here since callers
 		// pass already-colored strings (badges, fill bars, entity-colored
 		// names). truncatePlain would corrupt an embedded escape sequence.
-		return display.TruncateLine(s, width)
+		return truncCells(s, width)
 	}
 	return s + strings.Repeat(" ", width-lipgloss.Width(s))
 }
@@ -571,7 +752,7 @@ func padRight(s string, width int) string {
 	}
 	w := lipgloss.Width(s)
 	if w > width {
-		return display.TruncateLine(s, width)
+		return truncCells(s, width)
 	}
 	return strings.Repeat(" ", width-w) + s
 }

@@ -31,26 +31,79 @@ func TestHookSpec_Render_OmitsMatcherWhenEmpty(t *testing.T) {
 
 func TestTeamsterHookSpecs(t *testing.T) {
 	specs := TeamsterHookSpecs("/home/testuser/teamster", DefaultHookTimeoutSec)
-	if len(specs) != 3 {
-		t.Fatalf("expected 3 hook specs, got %d", len(specs))
+	if len(specs) != 5 {
+		t.Fatalf("expected 5 hook specs, got %d", len(specs))
 	}
-	wantEvents := map[string]bool{"SessionStart": false, "PreToolUse": false, "PostToolUse": false}
+	wantMatcher := map[string]string{
+		"SessionStart": ".*", "PreToolUse": ".*", "PostToolUse": ".*",
+		"UserPromptSubmit": "", "Stop": "",
+	}
+	seen := map[string]bool{}
 	for _, s := range specs {
-		if _, ok := wantEvents[s.Event]; !ok {
+		want, ok := wantMatcher[s.Event]
+		if !ok {
 			t.Errorf("unexpected event %q", s.Event)
+			continue
 		}
-		wantEvents[s.Event] = true
+		seen[s.Event] = true
 		if s.Command != "python3 /home/testuser/teamster/lib/hook/codex-hook.py" {
 			t.Errorf("event %s: command = %q, want the python3-prefixed codex-hook.py invocation", s.Event, s.Command)
 		}
-		if s.Matcher != ".*" {
-			t.Errorf("event %s: matcher = %q, want \".*\"", s.Event, s.Matcher)
+		if s.Matcher != want {
+			t.Errorf("event %s: matcher = %q, want %q", s.Event, s.Matcher, want)
 		}
 	}
-	for event, seen := range wantEvents {
-		if !seen {
+	for event := range wantMatcher {
+		if !seen[event] {
 			t.Errorf("missing hook spec for event %q", event)
 		}
+	}
+}
+
+// The pre-existing three events must keep their trust hashes byte for byte
+// (adding UserPromptSubmit/Stop must not invalidate trust for them); the new
+// two are pinned too. Values for the first three equal the golden table in
+// test_remote_codex_setup.py for the same inputs.
+func TestTeamsterHookSpecs_TrustHashesPinned(t *testing.T) {
+	want := map[string]string{
+		"SessionStart":     "sha256:1aeb3b44dedca33df18e848f4e29f57a4053f3f817f5abb9116adaff2d288552",
+		"PreToolUse":       "sha256:d3402508ee53768e4b03235f006d34162cf1adda6037b192122b577c8d5d514a",
+		"PostToolUse":      "sha256:f6a546c4a7fb5b53abb60851b71f7c1c58d481f7b7a94f8093249cb7e0e29c11",
+		"UserPromptSubmit": "sha256:063a0c49c0c7a0fe25fc1c2e6a244d0f64118e79f559e56a790c0a1dc0eddbb8",
+		"Stop":             "sha256:a0888350ab42ab6dd1090991c09d64ac1e2723f163a7ee5fc46cabdae5500a56",
+	}
+	for _, s := range TeamsterHookSpecs("/home/alice/teamster", 10) {
+		got, err := TrustedHash(s.definition())
+		if err != nil {
+			t.Fatalf("TrustedHash(%s): %v", s.Event, err)
+		}
+		if got != want[s.Event] {
+			t.Errorf("%s: trust hash = %s, want %s", s.Event, got, want[s.Event])
+		}
+	}
+}
+
+func TestWriteHooks_FiveEventsWithTrustBlocks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("PATH", t.TempDir())
+	if _, err := WriteHooks(path, TeamsterHookSpecs("/x", DefaultHookTimeoutSec)); err != nil {
+		t.Fatalf("WriteHooks: %v", err)
+	}
+	data, _ := os.ReadFile(path)
+	content := string(data)
+	for _, ev := range []string{"UserPromptSubmit", "Stop"} {
+		block := "[[hooks." + ev + "]]\n[[hooks." + ev + ".hooks]]\ntype = \"command\"\n"
+		if !strings.Contains(content, block) {
+			t.Errorf("%s: expected registration with no matcher line, got:\n%s", ev, content)
+		}
+	}
+	for _, snake := range []string{"session_start", "pre_tool_use", "post_tool_use", "user_prompt_submit", "stop"} {
+		if !strings.Contains(content, ":"+snake+":0:0") {
+			t.Errorf("missing trust state key for %s", snake)
+		}
+	}
+	if n := strings.Count(content, "trusted_hash ="); n != 5 {
+		t.Errorf("trusted_hash count = %d, want 5", n)
 	}
 }
 
