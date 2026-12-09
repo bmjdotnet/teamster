@@ -91,15 +91,15 @@ class _Case(unittest.TestCase):
     def _run(self, event: dict, solo_env: bool = False, url: str | None = None) -> str:
         env = {k: v for k, v in os.environ.items()
                if k not in ("TEAMSTER_SOLO", "TEAMSTER_HOOK_SERVER_URL")}
-        env.update(HOME=self.home, TEAMSTER_DEDUP_DIR=self.dedup,
+        env.update(HOME=self.home, USERPROFILE=self.home, TEAMSTER_DEDUP_DIR=self.dedup,
                    TEAMSTER_BASEDIR=os.path.join(self.home, "teamster"))
         if solo_env:
             env["TEAMSTER_SOLO"] = "1"
         u = self.hookd.url if url is None else url
         if u:
             env["TEAMSTER_HOOK_SERVER_URL"] = u
-        out = subprocess.run([sys.executable, _HOOK], input=json.dumps(event),
-                             capture_output=True, text=True, env=env, timeout=20).stdout
+        out = subprocess.run([sys.executable, _HOOK], input=json.dumps(event).encode("utf-8"),
+                             capture_output=True, env=env, timeout=20).stdout.decode("utf-8")
         if not out:
             return ""
         return json.loads(out)["hookSpecificOutput"]["additionalContext"]

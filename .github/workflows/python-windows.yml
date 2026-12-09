@@ -22,8 +22,6 @@ jobs:
   unittest:
     name: ${{ matrix.os }} / py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    # Temporary: Windows failures are advisory until the first run is triaged.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:

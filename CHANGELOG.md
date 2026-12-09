@@ -59,8 +59,10 @@ v0.3.2 was never released (no tag or release); this release follows v0.3.1, and 
 - Dashboards show short names for GPT and Codex models, as they do for Anthropic models.
 - ctop agent rows lead with the model; the runtime glyph is on the session header.
 - CI and local release checks run the Python suite through one shared runner, `scripts/test-python.sh`, under a throwaway venv.
+- Windows legs of the Python test workflow now fail the build; they were advisory.
 
 ### Fixed
+- Fixed remote Codex setup aborting when `~/.codex/AGENTS.md` is not UTF-8 (for example UTF-16 from PowerShell): UTF-16 is converted to UTF-8 (original kept as a .bak), line endings and any UTF-8 BOM are kept, and an unreadable encoding is skipped with a warning in the setup summary.
 - Fixed hubs trusting forged `session_root`, `team` and `agent_id` fields in `/event` payloads.
 - Fixed terminal escape sequences in hub-supplied strings reaching ctop, `feed`, the web dashboard and Grafana.
 - Fixed mailbox and WMS callers being able to choose their own identity.
