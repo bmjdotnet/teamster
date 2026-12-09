@@ -766,6 +766,40 @@ _AGENTS_BLOCK_RE = re.compile(
     r"\n?" + re.escape(AGENTS_BEGIN) + r".*?" + re.escape(AGENTS_END) + r"\n?", re.DOTALL)
 
 
+def _read_text_bom_aware(path: str):
+    """Reads a text file as bytes and decodes it by BOM: UTF-16 LE/BE (what
+    Windows PowerShell 5.1's `>` / Out-File write), UTF-8 with BOM, else
+    UTF-8. Returns (text, (codec, bom)) with universal newlines; the pair is
+    what _write_text_encoded needs to round-trip the file. Raises
+    UnicodeDecodeError for anything else (e.g. cp1252) so the caller can warn
+    and leave the file alone."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    for bom, codec in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"),
+                       (b"\xef\xbb\xbf", "utf-8")):
+        if raw.startswith(bom):
+            raw = raw[len(bom):]
+            break
+    else:
+        bom, codec = b"", "utf-8"
+    text = raw.decode(codec)
+    return text.replace("\r\n", "\n").replace("\r", "\n"), (codec, bom)
+
+
+def _write_text_encoded(path: str, content: str, enc) -> None:
+    """Writes LF text back in the encoding (and BOM) the file was read in, so
+    merging never silently re-encodes an operator-owned file: their editor or
+    shell keeps working with it, and the only change is Teamster's block."""
+    codec, bom = enc
+    with open(path, "wb") as f:
+        f.write(bom + content.encode(codec))
+
+
+def _warn_not_utf8(path: str) -> None:
+    print(f"WARNING: {path} is not UTF-8 or a BOM-marked Unicode file; Teamster "
+          f"section not merged. Re-save it as UTF-8 and re-run setup", file=sys.stderr)
+
+
 def merge_codex_agents_md(teamster_dir: str, codex_home: str) -> None:
     protocol_path = os.path.join(teamster_dir, "lib", "codex-plugin", "agents-protocol.md")
     with open(protocol_path, encoding="utf-8") as f:
@@ -779,9 +813,13 @@ def merge_codex_agents_md(teamster_dir: str, codex_home: str) -> None:
         using_override = True
 
     existing = ""
+    encoding = ("utf-8", b"")
     if os.path.exists(target):
-        with open(target, encoding="utf-8") as f:
-            existing = f.read()
+        try:
+            existing, encoding = _read_text_bom_aware(target)
+        except UnicodeDecodeError:
+            _warn_not_utf8(target)
+            return
 
     block = AGENTS_BEGIN + "\n" + protocol.rstrip("\n") + "\n" + AGENTS_END + "\n"
     if _AGENTS_BLOCK_RE.search(existing):
@@ -806,8 +844,7 @@ def merge_codex_agents_md(teamster_dir: str, codex_home: str) -> None:
 
     os.makedirs(os.path.dirname(target), exist_ok=True)
     backup(target)
-    with open(target, "w", encoding="utf-8", newline="\n") as f:
-        f.write(content)
+    _write_text_encoded(target, content, encoding)
 
 
 # ---------------------------------------------------------------------------
@@ -874,17 +911,19 @@ def unmerge_codex_agents_md(teamster_dir: str, codex_home: str) -> str:
     for name in ("AGENTS.override.md", "AGENTS.md"):
         target = os.path.join(codex_home, name)
         try:
-            with open(target, encoding="utf-8") as f:
-                existing = f.read()
+            existing, encoding = _read_text_bom_aware(target)
         except FileNotFoundError:
+            continue
+        except UnicodeDecodeError:
+            _warn_not_utf8(target)
+            status = "partial"
             continue
         updated = _AGENTS_BLOCK_RE.sub("\n", existing)
         if updated == existing and protocol and protocol in existing:
             updated = existing.replace(protocol, "")
         if updated != existing:
             backup(target)
-            with open(target, "w", encoding="utf-8", newline="\n") as f:
-                f.write(updated)
+            _write_text_encoded(target, updated, encoding)
         if CODEX_AGENTS_MARKER in updated:
             print(f"WARNING: {target} still contains the Teamster section "
                   f"'{CODEX_AGENTS_MARKER}'; its text differs from the staged copy, "

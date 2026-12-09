@@ -807,8 +807,130 @@ class TestMergeCodexAgentsMd(TempDirCase):
         self.assertIn(rcs.CODEX_AGENTS_MARKER, _read(override_path))
 
 
+class TestAgentsMdEncodings(TempDirCase):
+    """AGENTS.md is operator-owned and, on Windows, often not UTF-8: PowerShell
+    5.1 `>` writes UTF-16 LE with a BOM and Notepad "ANSI" writes cp1252. A
+    BOM-marked file is merged and keeps its encoding; anything else is warned
+    about and left byte-identical. Neither may abort the install."""
+
+    TEXT = "# notes \u2014 caf\u00e9\n"
+
+    def _staged(self):
+        tdir = self.path("teamster")
+        os.makedirs(os.path.join(tdir, "lib", "codex-plugin"))
+        with open(os.path.join(tdir, "lib", "codex-plugin", "agents-protocol.md"),
+                  "w", encoding="utf-8", newline="\n") as f:
+            f.write("## Getting Started with Teamster (Codex)\nprotocol body\n")
+        codex_home = self.path("codex-home")
+        os.makedirs(codex_home)
+        return tdir, codex_home, os.path.join(codex_home, "AGENTS.md")
+
+    def _put(self, path, raw):
+        with open(path, "wb") as f:
+            f.write(raw)
+
+    def _cases(self):
+        text = self.TEXT.replace("\n", "\r\n")
+        return {
+            "utf-16-le-bom": (b"\xff\xfe" + text.encode("utf-16-le"), ("utf-16-le", b"\xff\xfe")),
+            "utf-16-be-bom": (b"\xfe\xff" + text.encode("utf-16-be"), ("utf-16-be", b"\xfe\xff")),
+            "utf-8-bom": (b"\xef\xbb\xbf" + text.encode("utf-8"), ("utf-8", b"\xef\xbb\xbf")),
+        }
+
+    def test_bom_files_merge_and_keep_their_encoding(self):
+        for name, (raw, (codec, bom)) in self._cases().items():
+            with self.subTest(name):
+                shutil.rmtree(self._tmp, ignore_errors=True)
+                os.makedirs(self._tmp)
+                tdir, codex_home, path = self._staged()
+                self._put(path, raw)
+                rcs.merge_codex_agents_md(tdir, codex_home)
+                with open(path, "rb") as f:
+                    out = f.read()
+                self.assertEqual(out[:len(bom)], bom)
+                decoded = out[len(bom):].decode(codec)
+                self.assertIn("caf\u00e9", decoded)
+                self.assertIn(rcs.AGENTS_BEGIN, decoded)
+                self.assertIn("protocol body", decoded)
+                self.assertNotIn("\x00", decoded)
+                rcs.merge_codex_agents_md(tdir, codex_home)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), out)
+
+    def test_cp1252_is_warned_and_left_byte_identical(self):
+        tdir, codex_home, path = self._staged()
+        raw = self.TEXT.encode("cp1252")
+        self._put(path, raw)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rcs.merge_codex_agents_md(tdir, codex_home)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), raw)
+        self.assertIn(path, err.getvalue())
+        self.assertIn("Re-save it as UTF-8", err.getvalue())
+        self.assertEqual([f for f in os.listdir(codex_home) if f.startswith("AGENTS.md.")], [])
+
+    def test_unmerge_bom_files_removes_block_and_keeps_encoding(self):
+        for name, (raw, (codec, bom)) in self._cases().items():
+            with self.subTest(name):
+                shutil.rmtree(self._tmp, ignore_errors=True)
+                os.makedirs(self._tmp)
+                tdir, codex_home, path = self._staged()
+                self._put(path, raw)
+                rcs.merge_codex_agents_md(tdir, codex_home)
+                self.assertEqual(rcs.unmerge_codex_agents_md(tdir, codex_home), "removed")
+                with open(path, "rb") as f:
+                    out = f.read()
+                self.assertEqual(out[:len(bom)], bom)
+                decoded = out[len(bom):].decode(codec)
+                self.assertNotIn(rcs.AGENTS_BEGIN, decoded)
+                self.assertIn("caf\u00e9", decoded)
+
+    def test_unmerge_cp1252_warns_and_leaves_file(self):
+        tdir, codex_home, path = self._staged()
+        raw = self.TEXT.encode("cp1252")
+        self._put(path, raw)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status = rcs.unmerge_codex_agents_md(tdir, codex_home)
+        self.assertEqual(status, "partial")
+        self.assertIn("Re-save it as UTF-8", err.getvalue())
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), raw)
+
+    def test_install_completes_and_writes_hooks_despite_non_utf8_agents_md(self):
+        for name, raw in (("cp1252", self.TEXT.encode("cp1252")),
+                          ("utf-16", self.TEXT.encode("utf-16"))):
+            with self.subTest(name):
+                shutil.rmtree(self._tmp, ignore_errors=True)
+                os.makedirs(self._tmp)
+                tdir, codex_home, path = self._staged()
+                self._put(path, raw)
+                argv = ["remote-codex-setup.py", "--server", "hub:9125", "--teamster-dir", tdir]
+                proc = mock.Mock(stdout=b"codex-cli 0.174.0", stderr=b"")
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.dict(os.environ, {"CODEX_HOME": codex_home}), \
+                        mock.patch.object(rcs, "resolve_codex", return_value="codex"), \
+                        mock.patch.object(rcs.subprocess, "run", return_value=proc), \
+                        mock.patch.object(rcs, "hooks_list", return_value=None), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = rcs.main()
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertIn("CODEX_STATUS=wired", out.getvalue())
+                self.assertIn("[[hooks.Stop]]", _read(os.path.join(codex_home, "config.toml")))
+                if name == "cp1252":
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), raw)
+                    self.assertIn("Re-save it as UTF-8", err.getvalue())
+                else:
+                    with open(path, "rb") as f:
+                        self.assertIn(rcs.AGENTS_BEGIN, f.read().decode("utf-16"))
+
+
 # ---------------------------------------------------------------------------
 # CODEX_HOME resolution
+
 # ---------------------------------------------------------------------------
 
 class TestDefaultConfigPath(unittest.TestCase):
