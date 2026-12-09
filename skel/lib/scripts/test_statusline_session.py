@@ -16,6 +16,7 @@ SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "teamster-stat
 CURL_STUB = """#!/bin/sh
 cat >> "{root}/posts.jsonl"
 echo >> "{root}/posts.jsonl"
+touch "{root}/curl.done"
 exit 0
 """
 
@@ -42,14 +43,21 @@ class StatuslineSession(unittest.TestCase):
             "TEAMSTER_HOOK_SERVER_URL": "http://127.0.0.1:1/event",
         }
 
-    def run_statusline(self, payload):
+    def run_statusline(self, payload, expect_post=True):
+        """Run the statusline and return what the stub curl recorded. The send is
+        backgrounded on purpose, so with expect_post the stub's last step, the
+        curl.done marker, is what says it has finished writing: the file can be
+        non-empty while the stub is still mid-write, and cleanup would race it."""
         subprocess.run(["bash", SCRIPT], input=json.dumps(payload), text=True,
                        env=self.env, capture_output=True, timeout=10)
+        if expect_post:
+            marker = os.path.join(self.root, "curl.done")
+            deadline = time.time() + 10
+            while not os.path.exists(marker):
+                if time.time() > deadline:
+                    self.fail("the stub curl never finished posting (no curl.done within 10 s)")
+                time.sleep(0.02)
         path = os.path.join(self.root, "posts.jsonl")
-        for _ in range(50):
-            if os.path.exists(path) and os.path.getsize(path) > 0:
-                break
-            time.sleep(0.05)
         if not os.path.exists(path):
             return []
         with open(path) as f:
@@ -62,7 +70,7 @@ class StatuslineSession(unittest.TestCase):
         self.assertEqual({p.get("session_id") for p in posts}, {"sess-own"})
 
     def test_no_payload_session_posts_nothing(self):
-        posts = self.run_statusline({"context_window": {"used_percentage": 12}})
+        posts = self.run_statusline({"context_window": {"used_percentage": 12}}, expect_post=False)
         time.sleep(0.5)
         path = os.path.join(self.root, "posts.jsonl")
         self.assertFalse(os.path.exists(path) and os.path.getsize(path) > 0,
