@@ -837,25 +837,56 @@ class TestAgentsMdEncodings(TempDirCase):
             "utf-8-bom": (b"\xef\xbb\xbf" + text.encode("utf-8"), ("utf-8", b"\xef\xbb\xbf")),
         }
 
-    def test_bom_files_merge_and_keep_their_encoding(self):
+    def test_bom_files_merge(self):
+        # UTF-16 is converted to UTF-8 with BOM (Codex ignores UTF-16); UTF-8
+        # and UTF-8-BOM keep their encoding exactly.
         for name, (raw, (codec, bom)) in self._cases().items():
             with self.subTest(name):
                 shutil.rmtree(self._tmp, ignore_errors=True)
                 os.makedirs(self._tmp)
                 tdir, codex_home, path = self._staged()
                 self._put(path, raw)
-                rcs.merge_codex_agents_md(tdir, codex_home)
+                out_io = io.StringIO()
+                with contextlib.redirect_stdout(out_io):
+                    rcs.merge_codex_agents_md(tdir, codex_home)
                 with open(path, "rb") as f:
                     out = f.read()
-                self.assertEqual(out[:len(bom)], bom)
-                decoded = out[len(bom):].decode(codec)
+                if codec.startswith("utf-16"):
+                    self.assertEqual(out[:3], b"\xef\xbb\xbf")
+                    self.assertIn("NOTE:", out_io.getvalue())
+                    self.assertIn("was UTF-16", out_io.getvalue())
+                    baks = [f for f in os.listdir(codex_home) if f.endswith(".bak")]
+                    self.assertEqual(len(baks), 1)
+                    self.assertIn(baks[0], out_io.getvalue())
+                    with open(os.path.join(codex_home, baks[0]), "rb") as f:
+                        self.assertEqual(f.read(), raw)
+                    decoded = out.decode("utf-8-sig")
+                else:
+                    self.assertEqual(out[:len(bom)], bom)
+                    self.assertNotIn("NOTE:", out_io.getvalue())
+                    decoded = out[len(bom):].decode(codec)
                 self.assertIn("caf\u00e9", decoded)
                 self.assertIn(rcs.AGENTS_BEGIN, decoded)
                 self.assertIn("protocol body", decoded)
                 self.assertNotIn("\x00", decoded)
-                rcs.merge_codex_agents_md(tdir, codex_home)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rcs.merge_codex_agents_md(tdir, codex_home)
                 with open(path, "rb") as f:
                     self.assertEqual(f.read(), out)
+
+    def test_utf16_file_already_carrying_the_block_is_still_converted(self):
+        tdir, codex_home, path = self._staged()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rcs.merge_codex_agents_md(tdir, codex_home)
+        with open(path, encoding="utf-8") as f:
+            merged = f.read()
+        self._put(path, merged.encode("utf-16"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rcs.merge_codex_agents_md(tdir, codex_home)
+        with open(path, "rb") as f:
+            out = f.read()
+        self.assertEqual(out[:3], b"\xef\xbb\xbf")
+        self.assertEqual(out.decode("utf-8-sig").count(rcs.AGENTS_BEGIN), 1)
 
     def test_cp1252_is_warned_and_left_byte_identical(self):
         tdir, codex_home, path = self._staged()
@@ -870,21 +901,65 @@ class TestAgentsMdEncodings(TempDirCase):
         self.assertIn("Re-save it as UTF-8", err.getvalue())
         self.assertEqual([f for f in os.listdir(codex_home) if f.startswith("AGENTS.md.")], [])
 
-    def test_unmerge_bom_files_removes_block_and_keeps_encoding(self):
+    def test_unmerge_removes_block_and_keeps_encoding(self):
+        # After merge, UTF-16 inputs are UTF-8-BOM; UTF-8 inputs are unchanged.
         for name, (raw, (codec, bom)) in self._cases().items():
             with self.subTest(name):
                 shutil.rmtree(self._tmp, ignore_errors=True)
                 os.makedirs(self._tmp)
                 tdir, codex_home, path = self._staged()
                 self._put(path, raw)
-                rcs.merge_codex_agents_md(tdir, codex_home)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rcs.merge_codex_agents_md(tdir, codex_home)
+                with open(path, "rb") as f:
+                    merged = f.read()
                 self.assertEqual(rcs.unmerge_codex_agents_md(tdir, codex_home), "removed")
                 with open(path, "rb") as f:
                     out = f.read()
-                self.assertEqual(out[:len(bom)], bom)
-                decoded = out[len(bom):].decode(codec)
+                self.assertEqual(out[:3], merged[:3])
+                decoded = out.decode("utf-8-sig")
                 self.assertNotIn(rcs.AGENTS_BEGIN, decoded)
                 self.assertIn("caf\u00e9", decoded)
+
+    def test_unmerge_leaves_a_utf16_file_in_utf16(self):
+        # Removing our block from a file Codex cannot read changes nothing for
+        # Codex, so the operator's encoding is preserved.
+        tdir, codex_home, path = self._staged()
+        block = rcs.AGENTS_BEGIN + "\nprotocol body\n" + rcs.AGENTS_END + "\n"
+        raw = ("operator \u2014 notes\r\n" + block).encode("utf-16")
+        self._put(path, raw)
+        self.assertEqual(rcs.unmerge_codex_agents_md(tdir, codex_home), "removed")
+        with open(path, "rb") as f:
+            out = f.read()
+        self.assertEqual(out[:2], b"\xff\xfe")
+        self.assertNotIn(rcs.AGENTS_BEGIN, out.decode("utf-16"))
+        self.assertIn("operator \u2014 notes", out.decode("utf-16"))
+
+    def test_crlf_line_endings_are_preserved(self):
+        for name, enc in (("utf-8", "utf-8"), ("utf-8-bom", "utf-8-sig"), ("utf-16", "utf-16")):
+            with self.subTest(name):
+                shutil.rmtree(self._tmp, ignore_errors=True)
+                os.makedirs(self._tmp)
+                tdir, codex_home, path = self._staged()
+                self._put(path, "line one\r\nline two\r\n".encode(enc))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rcs.merge_codex_agents_md(tdir, codex_home)
+                with open(path, "rb") as f:
+                    data = f.read().decode("utf-8-sig" if name != "utf-16" else "utf-8-sig")
+                self.assertNotRegex(data, r"(?<!\r)\n")
+                self.assertIn(rcs.AGENTS_BEGIN + "\r\n", data)
+                self.assertEqual(rcs.unmerge_codex_agents_md(tdir, codex_home), "removed")
+                with open(path, "rb") as f:
+                    data = f.read().decode("utf-8-sig")
+                self.assertNotRegex(data, r"(?<!\r)\n")
+                self.assertIn("line one\r\nline two\r\n", data)
+
+    def test_lf_file_stays_lf(self):
+        tdir, codex_home, path = self._staged()
+        self._put(path, b"line one\nline two\n")
+        rcs.merge_codex_agents_md(tdir, codex_home)
+        with open(path, "rb") as f:
+            self.assertNotIn(b"\r", f.read())
 
     def test_unmerge_cp1252_warns_and_leaves_file(self):
         tdir, codex_home, path = self._staged()
@@ -897,6 +972,38 @@ class TestAgentsMdEncodings(TempDirCase):
         self.assertIn("Re-save it as UTF-8", err.getvalue())
         with open(path, "rb") as f:
             self.assertEqual(f.read(), raw)
+
+    def test_skip_is_reported_in_the_final_status_output(self):
+        tdir, codex_home, path = self._staged()
+        self._put(path, self.TEXT.encode("cp1252"))
+        argv = ["remote-codex-setup.py", "--server", "hub:9125", "--teamster-dir", tdir]
+        proc = mock.Mock(stdout=b"codex-cli 0.174.0", stderr=b"")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": codex_home}), \
+                mock.patch.object(rcs, "resolve_codex", return_value="codex"), \
+                mock.patch.object(rcs.subprocess, "run", return_value=proc), \
+                mock.patch.object(rcs, "hooks_list", return_value=None), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rcs.main(), 0)
+        lines = out.getvalue().splitlines()
+        self.assertIn("CODEX_AGENTS_MD=skipped-not-utf8", lines)
+        self.assertTrue(any(l.startswith("WARNING: AGENTS.md was NOT merged") for l in lines))
+        self.assertLess(lines.index("CODEX_AGENTS_MD=skipped-not-utf8"), lines.index("CODEX_STATUS=wired"))
+
+    def test_clean_install_has_no_skip_line(self):
+        tdir, codex_home, path = self._staged()
+        argv = ["remote-codex-setup.py", "--server", "hub:9125", "--teamster-dir", tdir]
+        proc = mock.Mock(stdout=b"codex-cli 0.174.0", stderr=b"")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": codex_home}), \
+                mock.patch.object(rcs, "resolve_codex", return_value="codex"), \
+                mock.patch.object(rcs.subprocess, "run", return_value=proc), \
+                mock.patch.object(rcs, "hooks_list", return_value=None), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rcs.main(), 0)
+        self.assertNotIn("CODEX_AGENTS_MD", out.getvalue())
 
     def test_install_completes_and_writes_hooks_despite_non_utf8_agents_md(self):
         for name, raw in (("cp1252", self.TEXT.encode("cp1252")),
@@ -925,7 +1032,10 @@ class TestAgentsMdEncodings(TempDirCase):
                     self.assertIn("Re-save it as UTF-8", err.getvalue())
                 else:
                     with open(path, "rb") as f:
-                        self.assertIn(rcs.AGENTS_BEGIN, f.read().decode("utf-16"))
+                        data = f.read()
+                    self.assertEqual(data[:3], b"\xef\xbb\xbf")
+                    self.assertIn(rcs.AGENTS_BEGIN, data.decode("utf-8-sig"))
+                    self.assertIn("was UTF-16", out.getvalue())
 
 
 # ---------------------------------------------------------------------------

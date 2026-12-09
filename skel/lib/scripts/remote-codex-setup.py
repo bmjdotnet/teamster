@@ -769,8 +769,9 @@ _AGENTS_BLOCK_RE = re.compile(
 def _read_text_bom_aware(path: str):
     """Reads a text file as bytes and decodes it by BOM: UTF-16 LE/BE (what
     Windows PowerShell 5.1's `>` / Out-File write), UTF-8 with BOM, else
-    UTF-8. Returns (text, (codec, bom)) with universal newlines; the pair is
-    what _write_text_encoded needs to round-trip the file. Raises
+    UTF-8. Returns (text, (codec, bom, newline)) with LF-normalised text; the
+    triple (including the dominant line ending) is what _write_text_encoded
+    needs to round-trip the file. Raises
     UnicodeDecodeError for anything else (e.g. cp1252) so the caller can warn
     and leave the file alone."""
     with open(path, "rb") as f:
@@ -783,24 +784,32 @@ def _read_text_bom_aware(path: str):
     else:
         bom, codec = b"", "utf-8"
     text = raw.decode(codec)
-    return text.replace("\r\n", "\n").replace("\r", "\n"), (codec, bom)
+    crlf = text.count("\r\n")
+    lone_lf = text.count("\n") - crlf
+    newline = "\r\n" if crlf > lone_lf else "\n"
+    return text.replace("\r\n", "\n").replace("\r", "\n"), (codec, bom, newline)
 
 
 def _write_text_encoded(path: str, content: str, enc) -> None:
     """Writes LF text back in the encoding (and BOM) the file was read in, so
     merging never silently re-encodes an operator-owned file: their editor or
-    shell keeps working with it, and the only change is Teamster's block."""
-    codec, bom = enc
+    shell keeps working with it, and the only change is Teamster's block. The
+    dominant line ending (CRLF vs LF) is kept too."""
+    codec, bom, newline = enc
     with open(path, "wb") as f:
-        f.write(bom + content.encode(codec))
+        f.write(bom + content.replace("\n", newline).encode(codec))
 
 
 def _warn_not_utf8(path: str) -> None:
-    print(f"WARNING: {path} is not UTF-8 or a BOM-marked Unicode file; Teamster "
-          f"section not merged. Re-save it as UTF-8 and re-run setup", file=sys.stderr)
+    print(f"WARNING: {path} is not UTF-8 or a BOM-marked Unicode file (Codex cannot "
+          f"read it either); Teamster section not merged. Re-save it as UTF-8 and re-run setup", file=sys.stderr)
 
 
-def merge_codex_agents_md(teamster_dir: str, codex_home: str) -> None:
+AGENTS_OK = "ok"
+AGENTS_SKIPPED_NOT_UTF8 = "skipped-not-utf8"
+
+
+def merge_codex_agents_md(teamster_dir: str, codex_home: str) -> str:
     protocol_path = os.path.join(teamster_dir, "lib", "codex-plugin", "agents-protocol.md")
     with open(protocol_path, encoding="utf-8") as f:
         protocol = f.read()
@@ -813,13 +822,19 @@ def merge_codex_agents_md(teamster_dir: str, codex_home: str) -> None:
         using_override = True
 
     existing = ""
-    encoding = ("utf-8", b"")
+    encoding = ("utf-8", b"", "\n")
     if os.path.exists(target):
         try:
             existing, encoding = _read_text_bom_aware(target)
         except UnicodeDecodeError:
             _warn_not_utf8(target)
-            return
+            return AGENTS_SKIPPED_NOT_UTF8
+    was_utf16 = encoding[0].startswith("utf-16")
+    if was_utf16:
+        # Codex silently ignores a UTF-16 AGENTS.md, so merging into it in
+        # place would leave the protocol invisible. UTF-8 with BOM is read by
+        # Codex and still decoded correctly by Windows PowerShell 5.1.
+        encoding = ("utf-8", b"\xef\xbb\xbf", encoding[2])
 
     block = AGENTS_BEGIN + "\n" + protocol.rstrip("\n") + "\n" + AGENTS_END + "\n"
     if _AGENTS_BLOCK_RE.search(existing):
@@ -830,12 +845,12 @@ def merge_codex_agents_md(teamster_dir: str, codex_home: str) -> None:
     elif CODEX_AGENTS_MARKER in existing:
         print(f"WARNING: {target} has a Teamster section from an older kit; left unchanged. "
               f"To update it, delete that section and re-run setup", file=sys.stderr)
-        return
+        return AGENTS_OK
     else:
         content = existing.rstrip("\n") + "\n" if existing else ""
         content += block
-    if content == existing:
-        return
+    if content == existing and not was_utf16:
+        return AGENTS_OK
 
     if using_override:
         print(f"Note: {override_path} exists and fully overrides AGENTS.md on this "
@@ -843,8 +858,12 @@ def merge_codex_agents_md(teamster_dir: str, codex_home: str) -> None:
               f"actually takes effect.")
 
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    backup(target)
+    backup_path = backup(target)
     _write_text_encoded(target, content, encoding)
+    if was_utf16:
+        print(f"NOTE: {target} was UTF-16, which Codex cannot read; converted to "
+              f"UTF-8 (previous copy: {backup_path})")
+    return AGENTS_OK
 
 
 # ---------------------------------------------------------------------------
@@ -1063,7 +1082,7 @@ def main() -> int:
         else:
             print(f"WARNING: {skills_src} not found — skipping Codex skills install", file=sys.stderr)
 
-        merge_codex_agents_md(teamster_dir, codex_home)
+        agents_status = merge_codex_agents_md(teamster_dir, codex_home)
 
         specs = teamster_hook_specs(teamster_dir, args.python3, args.hook_launcher_windows)
         write_hooks(config_path, specs, codex_path)
@@ -1072,6 +1091,11 @@ def main() -> int:
         return 1
 
     print(f"Codex wiring complete (codex {version})")
+    if agents_status == AGENTS_SKIPPED_NOT_UTF8:
+        print("WARNING: AGENTS.md was NOT merged (it is not UTF-8, so Codex cannot read it "
+              "either); Codex will not see Teamster's protocol until you re-save it as UTF-8 "
+              "and re-run setup")
+        print(f"CODEX_AGENTS_MD={AGENTS_SKIPPED_NOT_UTF8}")
     print("CODEX_STATUS=wired")
     return 0
 
