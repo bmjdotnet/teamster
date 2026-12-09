@@ -59,6 +59,7 @@ v0.3.2 was never released (no tag or release); this release follows v0.3.1, and 
 - Dashboards show short names for GPT and Codex models, as they do for Anthropic models.
 - ctop agent rows lead with the model; the runtime glyph is on the session header.
 - CI and local release checks run the Python suite through one shared runner, `scripts/test-python.sh`, under a throwaway venv.
+- Windows legs of the Python test workflow now fail the build; they were advisory.
 
 ### Fixed
 - Fixed hubs trusting forged `session_root`, `team` and `agent_id` fields in `/event` payloads.

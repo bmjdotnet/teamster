@@ -989,12 +989,11 @@ class PostTest(unittest.TestCase):
         self.assertEqual(len(self.cap.contexts), 2)  # retried, not skipped as quiet
 
     def test_overlapping_pass_skips(self):
-        import fcntl
         self.subagent_transcript()
         sd = os.path.join(self.data, "scraper-breakdown")
         os.makedirs(sd)
         with open(os.path.join(sd, ".lock"), "a") as held:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(ts._lock_file(held))
             self.scraper().poll()
         self.assertEqual(self.cap.contexts, [])
         self.scraper().poll()

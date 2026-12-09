@@ -113,6 +113,8 @@ class _ScraperCase(unittest.TestCase):
         self.home = tempfile.mkdtemp()
         self._orig_home = os.environ.get("HOME")
         os.environ["HOME"] = self.home
+        self._orig_userprofile = os.environ.get("USERPROFILE")
+        os.environ["USERPROFILE"] = self.home
         # Per-process caches in the module must not leak across tests.
         token_scraper._agentname_cache.clear()
         token_scraper._directive_cache.clear()
@@ -125,6 +127,10 @@ class _ScraperCase(unittest.TestCase):
             os.environ.pop("HOME", None)
         else:
             os.environ["HOME"] = self._orig_home
+        if self._orig_userprofile is None:
+            os.environ.pop("USERPROFILE", None)
+        else:
+            os.environ["USERPROFILE"] = self._orig_userprofile
 
     def _write_settings_model(self, model: str) -> None:
         d = os.path.join(self.home, ".claude")

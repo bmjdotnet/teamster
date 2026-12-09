@@ -104,7 +104,7 @@ class ConfigDirTest(unittest.TestCase):
                 f.write("{}")
             home_claude = os.path.join(home, ".claude")
             os.makedirs(os.path.join(home_claude, "teams"))
-            with mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", home)):
+            with mock.patch("os.path.expanduser", side_effect=lambda p: home + p[1:] if p.startswith("~") else p):
                 with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": cfg}):
                     self.assertTrue(teamster._has_team())
                 env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
