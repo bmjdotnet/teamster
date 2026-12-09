@@ -176,7 +176,7 @@ class TestWriteMcpServers(TempDirCase):
 
     def test_rerun_is_idempotent_and_preserves_operator_content(self):
         config_path = self.path("config.toml")
-        with open(config_path, "w") as f:
+        with open(config_path, "w", encoding="utf-8", newline="\n") as f:
             f.write("# my own notes\n")
         rcs.write_mcp_servers(config_path, "hub.example.com:9125")
         first = _read(config_path)
@@ -236,7 +236,7 @@ class TestWriteOtelConfig(TempDirCase):
 
     def test_unmarked_collision_leaves_foreign_otel_untouched(self):
         config_path = self.path("config.toml")
-        with open(config_path, "w") as f:
+        with open(config_path, "w", encoding="utf-8", newline="\n") as f:
             f.write("[otel]\nenvironment = \"operator-defined\"\n")
         changed = rcs.write_otel_config(config_path, "production", "http://hub:4329/")
         self.assertFalse(changed)
@@ -335,8 +335,8 @@ HOOK = re.compile(r'\[\[hooks\.(\w+)\.hooks\]\]\ntype = "command"\ncommand = "((
 STATE = re.compile(r'\[hooks\.state\."([^"]+)"\]\ntrusted_hash = "([^"]+)"')
 def listing():
     text = open(cfg, encoding="utf-8").read()
-    state = dict(STATE.findall(text))
-    is_win = os.environ.get("FAKE_WINDOWS") == "1"
+    state = {json.loads('"%s"' % k): v for k, v in STATE.findall(text)}
+    is_win = os.environ.get("FAKE_WINDOWS") == "1" or os.name == "nt"
     hooks = []
     for event, cmd, cw in HOOK.findall(text):
         cmd = json.loads('"%s"' % cmd)
@@ -368,35 +368,47 @@ def _fake_codex(directory):
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("#!" + sys.executable + "\n" + FAKE_CODEX_BODY)
     os.chmod(path, 0o755)
+    if os.name == "nt":
+        # Windows cannot execute a shebang script; front it with a .cmd shim,
+        # the same shape as npm's codex.cmd, which codex_argv runs via cmd /c.
+        shim = path + ".cmd"
+        with open(shim, "w", encoding="utf-8", newline="\r\n") as f:
+            f.write('@"%s" "%s" %%*\n' % (sys.executable, path))
+        return shim
     return path
 
 
 class TestHookSpecs(unittest.TestCase):
     def test_command_has_no_env_prefix_and_names_python_and_hook(self):
-        specs = rcs.teamster_hook_specs("/home/alice/teamster", "/usr/bin/python3")
+        with mock.patch.object(rcs, "_is_windows", return_value=False):
+            specs = rcs.teamster_hook_specs("/home/alice/teamster", "/usr/bin/python3")
         self.assertEqual(len(specs), 5)
+        hook = os.path.join("/home/alice/teamster", "lib", "hook", "codex-hook.py")
         for spec in specs:
-            self.assertEqual(spec["command"], "/usr/bin/python3 /home/alice/teamster/lib/hook/codex-hook.py")
+            self.assertEqual(spec["command"], "/usr/bin/python3 " + shlex.quote(hook))
             self.assertNotIn("/usr/bin/env", spec["command"])
             self.assertNotIn("TEAMSTER_", spec["command"])
             self.assertEqual(spec["command_windows"], "")
 
     def test_default_python_is_this_interpreter(self):
         specs = rcs.teamster_hook_specs("/x")
-        self.assertTrue(specs[0]["command"].startswith(shlex.quote(sys.executable)))
+        self.assertTrue(specs[0]["command"].startswith(rcs._join_command([sys.executable])))
 
     def test_posix_paths_with_spaces_are_shell_quoted(self):
-        specs = rcs.teamster_hook_specs("/path with space/teamster", "/usr/bin/python3")
-        self.assertEqual(
-            specs[0]["command"],
-            "/usr/bin/python3 '/path with space/teamster/lib/hook/codex-hook.py'")
+        with mock.patch.object(rcs, "_is_windows", return_value=False):
+            specs = rcs.teamster_hook_specs("/path with space/teamster", "/usr/bin/python3")
+        hook = os.path.join("/path with space/teamster", "lib", "hook", "codex-hook.py")
+        self.assertEqual(specs[0]["command"], "/usr/bin/python3 " + shlex.quote(hook))
 
     def test_explicit_windows_launcher_is_emitted(self):
         launcher = r"C:\tm\bin\codex-hook.cmd"
         specs = rcs.teamster_hook_specs("/x", "/usr/bin/python3", launcher)
         for spec in specs:
             self.assertEqual(spec["command_windows"], launcher)
-            self.assertEqual(rcs.effective_command(spec), spec["command"])
+            with mock.patch.object(rcs, "_is_windows", return_value=False):
+                self.assertEqual(rcs.effective_command(spec), spec["command"])
+            with mock.patch.object(rcs, "_is_windows", return_value=True):
+                self.assertEqual(rcs.effective_command(spec), launcher)
 
     def test_windows_defaults_launcher_under_teamster_dir(self):
         with mock.patch.object(rcs, "_is_windows", return_value=True):
@@ -447,7 +459,7 @@ class TestWriteHooks(TempDirCase):
         config_path = self.path("config.toml")
         specs = self._specs()
         rcs.write_hooks(config_path, specs)
-        self.assertIn(rcs.trusted_hash("Stop", "", specs[-1]["command"], 10), _read(config_path))
+        self.assertIn(rcs.trusted_hash("Stop", "", rcs.effective_command(specs[-1]), 10), _read(config_path))
 
     def test_windows_hash_covers_command_windows_not_command(self):
         launcher = r"C:\tm\bin\codex-hook.cmd"
@@ -496,7 +508,7 @@ class TestWriteHooksFromCodex(TempDirCase):
         self.assertTrue(rcs.write_hooks(self.config_path, self.specs, self.codex))
         content = _read(self.config_path)
         for event, snake in (("SessionStart", "session_start"), ("Stop", "stop")):
-            self.assertIn(f'[hooks.state."{self.config_path}:{snake}:1:0"]', content)
+            self.assertIn(f'[hooks.state.{rcs._quote_toml_string(f"{self.config_path}:{snake}:1:0")}]', content)
             self.assertIn(f'trusted_hash = "sha256:fake-{event}"', content)
         self.assertNotIn(":0:0", content)
         self.assertEqual(content.count("trusted_hash ="), 5)
@@ -531,7 +543,8 @@ class TestWriteHooksFromCodex(TempDirCase):
                 mock.patch.object(rcs, "hooks_list", lambda p: real(p, 1.0)), \
                 contextlib.redirect_stderr(stderr):
             rcs.write_hooks(self.config_path, self.specs, self.codex)
-        self.assertIn(rcs.trusted_hash("Stop", "", self.specs[-1]["command"], 10), _read(self.config_path))
+        self.assertIn(rcs.trusted_hash("Stop", "", rcs.effective_command(self.specs[-1]), 10),
+                      _read(self.config_path))
         self.assertIn("locally computed", stderr.getvalue())
 
     def test_hooks_list_timeout_returns_none(self):
@@ -558,7 +571,7 @@ class TestWriteHooksFromCodex(TempDirCase):
             rcs.write_hooks(self.config_path, self.specs, self.codex)
         content = _read(self.config_path)
         self.assertIn("lists 4 of 5", stderr.getvalue())
-        self.assertIn(rcs.trusted_hash("Stop", "", self.specs[-1]["command"], 10), content)
+        self.assertIn(rcs.trusted_hash("Stop", "", rcs.effective_command(self.specs[-1]), 10), content)
         self.assertIn('trusted_hash = "sha256:fake-SessionStart"', content)
 
 
@@ -657,7 +670,7 @@ class TestInstallSkills(TempDirCase):
     def test_copies_skill_directories(self):
         src = self.path("skills-src")
         os.makedirs(os.path.join(src, "teamster-status"))
-        with open(os.path.join(src, "teamster-status", "SKILL.md"), "w") as f:
+        with open(os.path.join(src, "teamster-status", "SKILL.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write("---\nname: teamster-status\n---\nbody\n")
         codex_home = self.path("codex-home")
         installed = rcs.install_skills(src, codex_home)
@@ -667,14 +680,14 @@ class TestInstallSkills(TempDirCase):
     def test_overwrites_stale_copy(self):
         src = self.path("skills-src")
         os.makedirs(os.path.join(src, "start"))
-        with open(os.path.join(src, "start", "SKILL.md"), "w") as f:
+        with open(os.path.join(src, "start", "SKILL.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write("v2\n")
         codex_home = self.path("codex-home")
         stale_dir = os.path.join(codex_home, "skills", "start")
         os.makedirs(stale_dir)
-        with open(os.path.join(stale_dir, "SKILL.md"), "w") as f:
+        with open(os.path.join(stale_dir, "SKILL.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write("v1-stale\n")
-        with open(os.path.join(stale_dir, "orphan.txt"), "w") as f:
+        with open(os.path.join(stale_dir, "orphan.txt"), "w", encoding="utf-8", newline="\n") as f:
             f.write("should be removed\n")
 
         rcs.install_skills(src, codex_home)
@@ -692,9 +705,9 @@ class TestMergeCodexAgentsMd(TempDirCase):
         plugin_dir = os.path.join(teamster_dir, "lib", "codex-plugin")
         os.makedirs(plugin_dir)
         real = os.path.join(_HERE, "..", "codex-plugin", "agents-protocol.md")
-        with open(real) as f:
+        with open(real, encoding="utf-8") as f:
             text = f.read()
-        with open(os.path.join(plugin_dir, "agents-protocol.md"), "w") as f:
+        with open(os.path.join(plugin_dir, "agents-protocol.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         return teamster_dir
 
@@ -713,7 +726,7 @@ class TestMergeCodexAgentsMd(TempDirCase):
         os.makedirs(codex_home)
         original = "# My own Codex notes\n"
         path = os.path.join(codex_home, "AGENTS.md")
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(original)
 
         rcs.merge_codex_agents_md(teamster_dir, codex_home)
@@ -739,7 +752,7 @@ class TestMergeCodexAgentsMd(TempDirCase):
 
     def test_legacy_exact_text_is_wrapped_in_place(self):
         teamster_dir, codex_home, protocol, path = self._protocol_and_path()
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write("operator head\n" + protocol + "operator tail\n")
         rcs.merge_codex_agents_md(teamster_dir, codex_home)
         content = _read(path)
@@ -750,7 +763,7 @@ class TestMergeCodexAgentsMd(TempDirCase):
     def test_legacy_mismatch_left_unchanged_with_warning(self):
         teamster_dir, codex_home, protocol, path = self._protocol_and_path()
         legacy = rcs.CODEX_AGENTS_MARKER + "\nOLD text\n"
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(legacy)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -771,7 +784,7 @@ class TestMergeCodexAgentsMd(TempDirCase):
         rcs.merge_codex_agents_md(teamster_dir, codex_home)
         self.assertEqual(_read(path), first)
         self.assertEqual([f for f in os.listdir(codex_home) if f.startswith("AGENTS.md.")], [])
-        with open(os.path.join(teamster_dir, "lib", "codex-plugin", "agents-protocol.md"), "w") as f:
+        with open(os.path.join(teamster_dir, "lib", "codex-plugin", "agents-protocol.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write(rcs.CODEX_AGENTS_MARKER + "\nNEWER text\n")
         rcs.merge_codex_agents_md(teamster_dir, codex_home)
         content = _read(path)
@@ -784,9 +797,9 @@ class TestMergeCodexAgentsMd(TempDirCase):
         os.makedirs(codex_home)
         agents_path = os.path.join(codex_home, "AGENTS.md")
         override_path = os.path.join(codex_home, "AGENTS.override.md")
-        with open(agents_path, "w") as f:
+        with open(agents_path, "w", encoding="utf-8", newline="\n") as f:
             f.write("# base — should not be touched\n")
-        with open(override_path, "w") as f:
+        with open(override_path, "w", encoding="utf-8", newline="\n") as f:
             f.write("# operator override\n")
 
         rcs.merge_codex_agents_md(teamster_dir, codex_home)
@@ -794,8 +807,240 @@ class TestMergeCodexAgentsMd(TempDirCase):
         self.assertIn(rcs.CODEX_AGENTS_MARKER, _read(override_path))
 
 
+class TestAgentsMdEncodings(TempDirCase):
+    """AGENTS.md is operator-owned and, on Windows, often not UTF-8: PowerShell
+    5.1 `>` writes UTF-16 LE with a BOM and Notepad "ANSI" writes cp1252. A
+    BOM-marked file is merged and keeps its encoding; anything else is warned
+    about and left byte-identical. Neither may abort the install."""
+
+    TEXT = "# notes \u2014 caf\u00e9\n"
+
+    def _staged(self):
+        tdir = self.path("teamster")
+        os.makedirs(os.path.join(tdir, "lib", "codex-plugin"))
+        with open(os.path.join(tdir, "lib", "codex-plugin", "agents-protocol.md"),
+                  "w", encoding="utf-8", newline="\n") as f:
+            f.write("## Getting Started with Teamster (Codex)\nprotocol body\n")
+        codex_home = self.path("codex-home")
+        os.makedirs(codex_home)
+        return tdir, codex_home, os.path.join(codex_home, "AGENTS.md")
+
+    def _put(self, path, raw):
+        with open(path, "wb") as f:
+            f.write(raw)
+
+    def _cases(self):
+        text = self.TEXT.replace("\n", "\r\n")
+        return {
+            "utf-16-le-bom": (b"\xff\xfe" + text.encode("utf-16-le"), ("utf-16-le", b"\xff\xfe")),
+            "utf-16-be-bom": (b"\xfe\xff" + text.encode("utf-16-be"), ("utf-16-be", b"\xfe\xff")),
+            "utf-8-bom": (b"\xef\xbb\xbf" + text.encode("utf-8"), ("utf-8", b"\xef\xbb\xbf")),
+        }
+
+    def test_bom_files_merge(self):
+        # UTF-16 is converted to UTF-8 with BOM (Codex ignores UTF-16); UTF-8
+        # and UTF-8-BOM keep their encoding exactly.
+        for name, (raw, (codec, bom)) in self._cases().items():
+            with self.subTest(name):
+                shutil.rmtree(self._tmp, ignore_errors=True)
+                os.makedirs(self._tmp)
+                tdir, codex_home, path = self._staged()
+                self._put(path, raw)
+                out_io = io.StringIO()
+                with contextlib.redirect_stdout(out_io):
+                    rcs.merge_codex_agents_md(tdir, codex_home)
+                with open(path, "rb") as f:
+                    out = f.read()
+                if codec.startswith("utf-16"):
+                    self.assertEqual(out[:3], b"\xef\xbb\xbf")
+                    self.assertIn("NOTE:", out_io.getvalue())
+                    self.assertIn("was UTF-16", out_io.getvalue())
+                    baks = [f for f in os.listdir(codex_home) if f.endswith(".bak")]
+                    self.assertEqual(len(baks), 1)
+                    self.assertIn(baks[0], out_io.getvalue())
+                    with open(os.path.join(codex_home, baks[0]), "rb") as f:
+                        self.assertEqual(f.read(), raw)
+                    decoded = out.decode("utf-8-sig")
+                else:
+                    self.assertEqual(out[:len(bom)], bom)
+                    self.assertNotIn("NOTE:", out_io.getvalue())
+                    decoded = out[len(bom):].decode(codec)
+                self.assertIn("caf\u00e9", decoded)
+                self.assertIn(rcs.AGENTS_BEGIN, decoded)
+                self.assertIn("protocol body", decoded)
+                self.assertNotIn("\x00", decoded)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rcs.merge_codex_agents_md(tdir, codex_home)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), out)
+
+    def test_utf16_file_already_carrying_the_block_is_still_converted(self):
+        tdir, codex_home, path = self._staged()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rcs.merge_codex_agents_md(tdir, codex_home)
+        with open(path, encoding="utf-8") as f:
+            merged = f.read()
+        self._put(path, merged.encode("utf-16"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rcs.merge_codex_agents_md(tdir, codex_home)
+        with open(path, "rb") as f:
+            out = f.read()
+        self.assertEqual(out[:3], b"\xef\xbb\xbf")
+        self.assertEqual(out.decode("utf-8-sig").count(rcs.AGENTS_BEGIN), 1)
+
+    def test_cp1252_is_warned_and_left_byte_identical(self):
+        tdir, codex_home, path = self._staged()
+        raw = self.TEXT.encode("cp1252")
+        self._put(path, raw)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rcs.merge_codex_agents_md(tdir, codex_home)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), raw)
+        self.assertIn(path, err.getvalue())
+        self.assertIn("Re-save it as UTF-8", err.getvalue())
+        self.assertEqual([f for f in os.listdir(codex_home) if f.startswith("AGENTS.md.")], [])
+
+    def test_unmerge_removes_block_and_keeps_encoding(self):
+        # After merge, UTF-16 inputs are UTF-8-BOM; UTF-8 inputs are unchanged.
+        for name, (raw, (codec, bom)) in self._cases().items():
+            with self.subTest(name):
+                shutil.rmtree(self._tmp, ignore_errors=True)
+                os.makedirs(self._tmp)
+                tdir, codex_home, path = self._staged()
+                self._put(path, raw)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rcs.merge_codex_agents_md(tdir, codex_home)
+                with open(path, "rb") as f:
+                    merged = f.read()
+                self.assertEqual(rcs.unmerge_codex_agents_md(tdir, codex_home), "removed")
+                with open(path, "rb") as f:
+                    out = f.read()
+                self.assertEqual(out[:3], merged[:3])
+                decoded = out.decode("utf-8-sig")
+                self.assertNotIn(rcs.AGENTS_BEGIN, decoded)
+                self.assertIn("caf\u00e9", decoded)
+
+    def test_unmerge_leaves_a_utf16_file_in_utf16(self):
+        # Removing our block from a file Codex cannot read changes nothing for
+        # Codex, so the operator's encoding is preserved.
+        tdir, codex_home, path = self._staged()
+        block = rcs.AGENTS_BEGIN + "\nprotocol body\n" + rcs.AGENTS_END + "\n"
+        raw = ("operator \u2014 notes\r\n" + block).encode("utf-16")
+        self._put(path, raw)
+        self.assertEqual(rcs.unmerge_codex_agents_md(tdir, codex_home), "removed")
+        with open(path, "rb") as f:
+            out = f.read()
+        self.assertEqual(out[:2], b"\xff\xfe")
+        self.assertNotIn(rcs.AGENTS_BEGIN, out.decode("utf-16"))
+        self.assertIn("operator \u2014 notes", out.decode("utf-16"))
+
+    def test_crlf_line_endings_are_preserved(self):
+        for name, enc in (("utf-8", "utf-8"), ("utf-8-bom", "utf-8-sig"), ("utf-16", "utf-16")):
+            with self.subTest(name):
+                shutil.rmtree(self._tmp, ignore_errors=True)
+                os.makedirs(self._tmp)
+                tdir, codex_home, path = self._staged()
+                self._put(path, "line one\r\nline two\r\n".encode(enc))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rcs.merge_codex_agents_md(tdir, codex_home)
+                with open(path, "rb") as f:
+                    data = f.read().decode("utf-8-sig" if name != "utf-16" else "utf-8-sig")
+                self.assertNotRegex(data, r"(?<!\r)\n")
+                self.assertIn(rcs.AGENTS_BEGIN + "\r\n", data)
+                self.assertEqual(rcs.unmerge_codex_agents_md(tdir, codex_home), "removed")
+                with open(path, "rb") as f:
+                    data = f.read().decode("utf-8-sig")
+                self.assertNotRegex(data, r"(?<!\r)\n")
+                self.assertIn("line one\r\nline two\r\n", data)
+
+    def test_lf_file_stays_lf(self):
+        tdir, codex_home, path = self._staged()
+        self._put(path, b"line one\nline two\n")
+        rcs.merge_codex_agents_md(tdir, codex_home)
+        with open(path, "rb") as f:
+            self.assertNotIn(b"\r", f.read())
+
+    def test_unmerge_cp1252_warns_and_leaves_file(self):
+        tdir, codex_home, path = self._staged()
+        raw = self.TEXT.encode("cp1252")
+        self._put(path, raw)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status = rcs.unmerge_codex_agents_md(tdir, codex_home)
+        self.assertEqual(status, "partial")
+        self.assertIn("Re-save it as UTF-8", err.getvalue())
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), raw)
+
+    def test_skip_is_reported_in_the_final_status_output(self):
+        tdir, codex_home, path = self._staged()
+        self._put(path, self.TEXT.encode("cp1252"))
+        argv = ["remote-codex-setup.py", "--server", "hub:9125", "--teamster-dir", tdir]
+        proc = mock.Mock(stdout=b"codex-cli 0.174.0", stderr=b"")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": codex_home}), \
+                mock.patch.object(rcs, "resolve_codex", return_value="codex"), \
+                mock.patch.object(rcs.subprocess, "run", return_value=proc), \
+                mock.patch.object(rcs, "hooks_list", return_value=None), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rcs.main(), 0)
+        lines = out.getvalue().splitlines()
+        self.assertIn("CODEX_AGENTS_MD=skipped-not-utf8", lines)
+        self.assertTrue(any(l.startswith("WARNING: AGENTS.md was NOT merged") for l in lines))
+        self.assertLess(lines.index("CODEX_AGENTS_MD=skipped-not-utf8"), lines.index("CODEX_STATUS=wired"))
+
+    def test_clean_install_has_no_skip_line(self):
+        tdir, codex_home, path = self._staged()
+        argv = ["remote-codex-setup.py", "--server", "hub:9125", "--teamster-dir", tdir]
+        proc = mock.Mock(stdout=b"codex-cli 0.174.0", stderr=b"")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": codex_home}), \
+                mock.patch.object(rcs, "resolve_codex", return_value="codex"), \
+                mock.patch.object(rcs.subprocess, "run", return_value=proc), \
+                mock.patch.object(rcs, "hooks_list", return_value=None), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rcs.main(), 0)
+        self.assertNotIn("CODEX_AGENTS_MD", out.getvalue())
+
+    def test_install_completes_and_writes_hooks_despite_non_utf8_agents_md(self):
+        for name, raw in (("cp1252", self.TEXT.encode("cp1252")),
+                          ("utf-16", self.TEXT.encode("utf-16"))):
+            with self.subTest(name):
+                shutil.rmtree(self._tmp, ignore_errors=True)
+                os.makedirs(self._tmp)
+                tdir, codex_home, path = self._staged()
+                self._put(path, raw)
+                argv = ["remote-codex-setup.py", "--server", "hub:9125", "--teamster-dir", tdir]
+                proc = mock.Mock(stdout=b"codex-cli 0.174.0", stderr=b"")
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.dict(os.environ, {"CODEX_HOME": codex_home}), \
+                        mock.patch.object(rcs, "resolve_codex", return_value="codex"), \
+                        mock.patch.object(rcs.subprocess, "run", return_value=proc), \
+                        mock.patch.object(rcs, "hooks_list", return_value=None), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = rcs.main()
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertIn("CODEX_STATUS=wired", out.getvalue())
+                self.assertIn("[[hooks.Stop]]", _read(os.path.join(codex_home, "config.toml")))
+                if name == "cp1252":
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), raw)
+                    self.assertIn("Re-save it as UTF-8", err.getvalue())
+                else:
+                    with open(path, "rb") as f:
+                        data = f.read()
+                    self.assertEqual(data[:3], b"\xef\xbb\xbf")
+                    self.assertIn(rcs.AGENTS_BEGIN, data.decode("utf-8-sig"))
+                    self.assertIn("was UTF-16", out.getvalue())
+
+
 # ---------------------------------------------------------------------------
 # CODEX_HOME resolution
+
 # ---------------------------------------------------------------------------
 
 class TestDefaultConfigPath(unittest.TestCase):
@@ -803,7 +1048,7 @@ class TestDefaultConfigPath(unittest.TestCase):
         old = os.environ.get("CODEX_HOME")
         try:
             os.environ["CODEX_HOME"] = "/opt/codexhome"
-            self.assertEqual(rcs.default_config_path("/home/x"), "/opt/codexhome/config.toml")
+            self.assertEqual(rcs.default_config_path("/home/x"), os.path.join("/opt/codexhome", "config.toml"))
         finally:
             if old is None:
                 os.environ.pop("CODEX_HOME", None)
@@ -813,7 +1058,7 @@ class TestDefaultConfigPath(unittest.TestCase):
     def test_defaults_to_dot_codex_under_home(self):
         old = os.environ.pop("CODEX_HOME", None)
         try:
-            self.assertEqual(rcs.default_config_path("/home/x"), "/home/x/.codex/config.toml")
+            self.assertEqual(rcs.default_config_path("/home/x"), os.path.join("/home/x", ".codex", "config.toml"))
         finally:
             if old is not None:
                 os.environ["CODEX_HOME"] = old
@@ -932,15 +1177,15 @@ class TestUninstall(TempDirCase):
         codex_home = os.path.join(home, ".codex")
         tdir = self.path("teamster")
         os.makedirs(os.path.join(tdir, "lib", "codex-plugin", "skills", "teamster-status"))
-        with open(os.path.join(tdir, "lib", "codex-plugin", "skills", "teamster-status", "SKILL.md"), "w") as f:
+        with open(os.path.join(tdir, "lib", "codex-plugin", "skills", "teamster-status", "SKILL.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write("skill")
-        with open(os.path.join(tdir, "lib", "codex-plugin", "agents-protocol.md"), "w") as f:
+        with open(os.path.join(tdir, "lib", "codex-plugin", "agents-protocol.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write("## Getting Started with Teamster (Codex)\nprotocol body\n")
         os.makedirs(codex_home)
         config = os.path.join(codex_home, "config.toml")
-        with open(config, "w") as f:
+        with open(config, "w", encoding="utf-8", newline="\n") as f:
             f.write('model = "x"\n[mcp_servers.mine]\nurl = "http://mine"\n')
-        with open(os.path.join(codex_home, "AGENTS.md"), "w") as f:
+        with open(os.path.join(codex_home, "AGENTS.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write("operator notes\n")
         specs = rcs.teamster_hook_specs(tdir, "/usr/bin/python3")
         with mock.patch.object(rcs, "run_doctor_gate", return_value=rcs.DoctorResult(rcs.DOCTOR_OK, "")):
@@ -985,7 +1230,7 @@ class TestUninstall(TempDirCase):
 
     def test_version_skewed_delimited_block_removed(self):
         home, codex_home, tdir, _ = self._install()
-        with open(os.path.join(tdir, "lib", "codex-plugin", "agents-protocol.md"), "w") as f:
+        with open(os.path.join(tdir, "lib", "codex-plugin", "agents-protocol.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write("## Getting Started with Teamster (Codex)\nNEW staged text\n")
         rc, out = self._uninstall(home, tdir)
         self.assertIn("CODEX_STATUS=removed", out)
