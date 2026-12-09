@@ -12,6 +12,7 @@ import (
 )
 
 func (s *Store) CreateRosterEntry(ctx context.Context, entry store.RosterEntry) error {
+	entry.TeamName = store.NormalizeTeamName("CreateRosterEntry", derefSession(entry.SessionID), entry.TeamName)
 	if entry.RosterID == "" {
 		return fmt.Errorf("CreateRosterEntry: roster_id is required")
 	}
@@ -75,7 +76,7 @@ func (s *Store) BindRosterSession(ctx context.Context, rosterID, sessionID strin
 func (s *Store) GetRosterEntry(ctx context.Context, rosterID string) (store.RosterEntry, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT roster_id, session_id, agent_name, host, runtime, model,
-		       relationship, team_name, bus_team, parent_ref, agent_id, description, created_at, bound_at, updated_at
+		       relationship, team_name, bus_team, parent_ref, agent_id, description, backend, created_at, bound_at, updated_at
 		FROM agent_roster WHERE roster_id = ?`, rosterID)
 	var e store.RosterEntry
 	if err := scanRosterEntry(row, &e); err != nil {
@@ -103,11 +104,15 @@ func (s *Store) ResolveRosterID(ctx context.Context, sessionID, agentName string
 
 func (s *Store) ListRosterEntries(ctx context.Context, filter store.RosterFilter) ([]store.RosterEntry, error) {
 	q := `SELECT roster_id, session_id, agent_name, host, runtime, model,
-	             relationship, team_name, bus_team, parent_ref, agent_id, description, created_at, bound_at, updated_at
+	             relationship, team_name, bus_team, parent_ref, agent_id, description, backend, created_at, bound_at, updated_at
 	      FROM agent_roster`
 	var where []string
 	var args []any
 
+	if filter.SessionID != "" {
+		where = append(where, "session_id = ?")
+		args = append(args, filter.SessionID)
+	}
 	if filter.Host != "" {
 		where = append(where, "host = ?")
 		args = append(args, filter.Host)
@@ -153,8 +158,16 @@ func (s *Store) ListRosterEntries(ctx context.Context, filter store.RosterFilter
 // SweepStaleRoster deletes roster entries whose updated_at is older than
 // cutoff. Mirrors gauge.mysql.Store.SweepOffline.
 func (s *Store) SweepStaleRoster(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM agent_roster WHERE updated_at < ?`, cutoff.UTC())
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM agent_roster
+		WHERE updated_at < ?
+		  AND session_id IS NOT NULL
+		  AND NOT EXISTS (
+		      SELECT 1 FROM sessions s
+		      WHERE s.session_id = agent_roster.session_id
+		        AND s.agent_name = agent_roster.agent_name
+		        AND s.status <> 'closed')`,
+		cutoff.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("SweepStaleRoster: %w", err)
 	}
@@ -162,7 +175,54 @@ func (s *Store) SweepStaleRoster(ctx context.Context, cutoff time.Time) (int64, 
 	return n, nil
 }
 
+// SetRosterTeamName overwrites only the team_name of one roster row.
+func (s *Store) SetRosterTeamName(ctx context.Context, rosterID, teamName string) error {
+	if err := store.RejectAutoTeamName("SetRosterTeamName", teamName); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE agent_roster SET team_name = ?, updated_at = ? WHERE roster_id = ?`,
+		teamName, time.Now().UTC(), rosterID)
+	if err != nil {
+		return fmt.Errorf("SetRosterTeamName: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return store.NotFound("SetRosterTeamName", "roster", rosterID)
+	}
+	return nil
+}
+
+// TouchRoster advances updated_at for the roster row keyed (sessionID,
+// agentName). See store.RosterStore.TouchRoster.
+func (s *Store) TouchRoster(ctx context.Context, sessionID, agentName string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE agent_roster SET updated_at = ? WHERE session_id = ? AND agent_name = ?`,
+		time.Now().UTC(), sessionID, agentName)
+	if err != nil {
+		return fmt.Errorf("TouchRoster: %w", err)
+	}
+	return nil
+}
+
+// SetRosterModel records model on the roster row for (sessionID, agentName)
+// under the same guard as UpsertRosterEntry. See store.RosterStore.SetRosterModel.
+func (s *Store) SetRosterModel(ctx context.Context, sessionID, agentName, model string) error {
+	if model == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE agent_roster SET model = ?, updated_at = ?
+		 WHERE session_id = ? AND agent_name = ? AND model <> ?
+		   AND NOT (INSTR(model, '-') > 0 AND INSTR(?, '-') = 0)`,
+		model, time.Now().UTC(), sessionID, agentName, model, model)
+	if err != nil {
+		return fmt.Errorf("SetRosterModel: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) UpsertRosterEntry(ctx context.Context, entry store.RosterEntry) error {
+	entry.TeamName = store.NormalizeTeamName("UpsertRosterEntry", derefSession(entry.SessionID), entry.TeamName)
 	if entry.RosterID == "" {
 		return fmt.Errorf("UpsertRosterEntry: roster_id is required")
 	}
@@ -176,22 +236,26 @@ func (s *Store) UpsertRosterEntry(ctx context.Context, entry store.RosterEntry) 
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO agent_roster (
 			roster_id, session_id, agent_name, host, runtime, model,
-			relationship, team_name, bus_team, parent_ref, agent_id, description, created_at, bound_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			relationship, team_name, bus_team, parent_ref, agent_id, description, backend, created_at, bound_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			host = VALUES(host),
-			runtime = VALUES(runtime),
-			model = VALUES(model),
+			runtime = IF(runtime = 'codex', runtime, VALUES(runtime)),
+			model = CASE
+				WHEN VALUES(model) = '' THEN model
+				WHEN INSTR(model, '-') > 0 AND INSTR(VALUES(model), '-') = 0 THEN model
+				ELSE VALUES(model) END,
 			relationship = VALUES(relationship),
 			team_name = COALESCE(NULLIF(VALUES(team_name), ''), team_name),
 			bus_team = VALUES(bus_team),
 			parent_ref = COALESCE(NULLIF(VALUES(parent_ref), ''), parent_ref),
 			agent_id = COALESCE(NULLIF(VALUES(agent_id), ''), agent_id),
 			description = COALESCE(NULLIF(VALUES(description), ''), description),
+			backend = COALESCE(NULLIF(VALUES(backend), ''), backend),
 			updated_at = VALUES(updated_at)`,
 		entry.RosterID, entry.SessionID, entry.AgentName, entry.Host,
 		entry.Runtime, entry.Model, entry.Relationship, entry.TeamName,
-		entry.BusTeam, entry.ParentRef, entry.AgentID, store.SanitizeRosterDescription(entry.Description), entry.CreatedAt.UTC(), nullableTime(entry.BoundAt), now)
+		entry.BusTeam, entry.ParentRef, entry.AgentID, store.SanitizeRosterDescription(entry.Description), entry.Backend, entry.CreatedAt.UTC(), nullableTime(entry.BoundAt), now)
 	if err != nil {
 		return fmt.Errorf("UpsertRosterEntry: %w", err)
 	}
@@ -404,7 +468,7 @@ func scanRosterEntry(row rosterScanner, e *store.RosterEntry) error {
 	var boundAt sql.NullTime
 	err := row.Scan(
 		&e.RosterID, &sessionID, &e.AgentName, &e.Host, &e.Runtime, &e.Model,
-		&e.Relationship, &e.TeamName, &e.BusTeam, &parentRef, &e.AgentID, &e.Description, &e.CreatedAt, &boundAt, &e.UpdatedAt)
+		&e.Relationship, &e.TeamName, &e.BusTeam, &parentRef, &e.AgentID, &e.Description, &e.Backend, &e.CreatedAt, &boundAt, &e.UpdatedAt)
 	if err != nil {
 		return err
 	}
@@ -422,4 +486,86 @@ func scanRosterEntry(row rosterScanner, e *store.RosterEntry) error {
 
 func scanRosterRow(rows *sql.Rows, e *store.RosterEntry) error {
 	return scanRosterEntry(rows, e)
+}
+
+func derefSession(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// AdoptRosterAgentName: see store.RosterStore.AdoptRosterAgentName.
+func (s *Store) AdoptRosterAgentName(ctx context.Context, sessionID, fromName, toName, agentID string) (bool, error) {
+	if sessionID == "" || agentID == "" || fromName == toName {
+		return false, fmt.Errorf("AdoptRosterAgentName: session, agent_id and distinct names are required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("AdoptRosterAgentName: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var owner string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT agent_id FROM agent_roster WHERE session_id = ? AND agent_name = ?`,
+		sessionID, fromName).Scan(&owner); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, store.NotFound("AdoptRosterAgentName", "roster", sessionID+"/"+fromName)
+		}
+		return false, fmt.Errorf("AdoptRosterAgentName: %w", err)
+	}
+	if owner != agentID {
+		return false, store.NotFound("AdoptRosterAgentName", "roster", sessionID+"/"+fromName)
+	}
+	var one int
+	err = tx.QueryRowContext(ctx,
+		`SELECT 1 FROM agent_roster WHERE session_id = ? AND agent_name = ?`,
+		sessionID, toName).Scan(&one)
+	exists := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("AdoptRosterAgentName: %w", err)
+	}
+	now := time.Now().UTC()
+	if exists {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE agent_roster SET agent_id = '', updated_at = ? WHERE session_id = ? AND agent_name = ?`,
+			now, sessionID, fromName); err != nil {
+			return false, fmt.Errorf("AdoptRosterAgentName: %w", err)
+		}
+		var ledger int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM token_ledger WHERE session_id = ? AND agent_name = ?`,
+			sessionID, fromName).Scan(&ledger); err != nil {
+			return false, fmt.Errorf("AdoptRosterAgentName: %w", err)
+		}
+		if ledger == 0 {
+			for _, q := range []string{
+				`DELETE FROM sessions WHERE session_id = ? AND agent_name = ?`,
+				`DELETE FROM agent_roster WHERE session_id = ? AND agent_name = ?`,
+			} {
+				if _, err := tx.ExecContext(ctx, q, sessionID, fromName); err != nil {
+					return false, fmt.Errorf("AdoptRosterAgentName: %w", err)
+				}
+			}
+		}
+		return false, tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE agent_roster SET agent_name = ?, updated_at = ? WHERE session_id = ? AND agent_name = ?`,
+		toName, now, sessionID, fromName); err != nil {
+		return false, fmt.Errorf("AdoptRosterAgentName: %w", err)
+	}
+	var sess int
+	serr := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM sessions WHERE session_id = ? AND agent_name = ?`, sessionID, toName).Scan(&sess)
+	if errors.Is(serr, sql.ErrNoRows) {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sessions SET agent_name = ? WHERE session_id = ? AND agent_name = ?`,
+			toName, sessionID, fromName); err != nil {
+			return false, fmt.Errorf("AdoptRosterAgentName: %w", err)
+		}
+	} else if serr != nil {
+		return false, fmt.Errorf("AdoptRosterAgentName: %w", serr)
+	}
+	return true, tx.Commit()
 }

@@ -205,8 +205,8 @@ func (s *scraper) poll(ctx context.Context) error {
 }
 
 // processSubagents walks the subagents/ directory that sits next to a matched
-// main session file and ingests each agent-<id>.jsonl, stamping agent_name from
-// the sibling agent-<id>.meta.json ("agentType"). Subagent transcript lines
+// main session file and ingests each agent-<id>.jsonl with its agent_id and the
+// sidecar agentType hint (hookd resolves the name; see sidecarAgentHint). Subagent transcript lines
 // carry their own top-level uuids, distinct from the main file's, so they create
 // new token_ledger rows attributed to the teammate that produced them — no
 // double-count. This runs regardless of SCRAPER_SESSION_GLOB: it derives the
@@ -223,7 +223,7 @@ func (s *scraper) processSubagents(ctx context.Context, mainPath string) {
 		if ctx.Err() != nil {
 			return
 		}
-		agentName := s.agentNameFor(sub)
+		agentName := s.sidecarAgentHint(sub)
 		agentID := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(sub), "agent-"), ".jsonl")
 		if err := s.processFile(ctx, sub, agentName, agentID); err != nil {
 			slog.Error("process subagent file error", "path", sub, "error", err)
@@ -231,15 +231,16 @@ func (s *scraper) processSubagents(ctx context.Context, mainPath string) {
 	}
 }
 
-// agentNameFor reads the agentType from the sibling agent-<id>.meta.json for a
-// subagent jsonl file and returns it canonicalized to the "@"-prefixed form the
-// hook side uses everywhere (metrics, focus intervals, teamster_session_active).
-// This MUST match server.go's agentNameFor so token_ledger.agent_name and
-// wms_intervals.agent_name (kind='focus') agree — the allocator joins on agent_name, so
-// a format mismatch ("PizzaOven" vs "@PizzaOven") silently routes everything to
-// the unallocated bucket. Returns "" if the meta is missing/unreadable, in which
-// case hookd resolves agent_name as for a main file.
-func (s *scraper) agentNameFor(subPath string) string {
+// sidecarAgentHint reads the raw agentType from the sibling agent-<id>.meta.json
+// for a subagent jsonl file, as "@Name". It is a hint, not the agent's identity:
+// the row also carries the agent_id, and hookd's telemetry ingest
+// (internal/server/telemetry.go) keys the ledger by the roster name registered
+// for that agent_id (e.g. a numbered "@Explore-5"), using this hint only when
+// the roster has no row for it. internal/transcript applies the same rule to
+// focus threads, so the allocator's agent_name join still lines up. Returns ""
+// if the meta is missing/unreadable, in which case hookd resolves agent_name as
+// for a main file.
+func (s *scraper) sidecarAgentHint(subPath string) string {
 	metaPath := strings.TrimSuffix(subPath, ".jsonl") + ".meta.json"
 	data, err := os.ReadFile(metaPath)
 	if err != nil {

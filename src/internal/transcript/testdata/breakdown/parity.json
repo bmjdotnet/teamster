@@ -1,0 +1,1125 @@
+{
+ "compacted.jsonl.gz": {
+  "requests": [
+   {
+    "id": "c903749f-ce0f-4f7c-b530-af9bfb1f95ac",
+    "exact": 872873,
+    "missing_blobs": 0,
+    "messages": 1125,
+    "chars": {
+     "assistant_text": 215889,
+     "builtin_tools": 78716,
+     "injected_system": 127966,
+     "mcp_tools": 3621,
+     "memory_reminders": 222841,
+     "system_prompt": 16639,
+     "thinking": 742812,
+     "tool_additions": 1898,
+     "tool_calls": 516832,
+     "tool_results": 374869,
+     "user_input": 280241
+    }
+   },
+   {
+    "id": "c41955d0-f314-41c0-a342-8c7c7a6cf071",
+    "exact": 873594,
+    "missing_blobs": 0,
+    "messages": 1128,
+    "chars": {
+     "assistant_text": 216251,
+     "builtin_tools": 78716,
+     "injected_system": 128015,
+     "mcp_tools": 3621,
+     "memory_reminders": 222841,
+     "system_prompt": 16639,
+     "thinking": 744676,
+     "tool_additions": 1898,
+     "tool_calls": 517166,
+     "tool_results": 374891,
+     "user_input": 280241
+    }
+   },
+   {
+    "id": "d3f1d5ff-53af-4efc-b0c8-70d172ceaa6c",
+    "exact": 874073,
+    "missing_blobs": 0,
+    "messages": 1131,
+    "chars": {
+     "assistant_text": 216251,
+     "builtin_tools": 78716,
+     "injected_system": 128064,
+     "mcp_tools": 3621,
+     "memory_reminders": 222841,
+     "system_prompt": 16639,
+     "thinking": 744676,
+     "tool_additions": 1898,
+     "tool_calls": 517583,
+     "tool_results": 375350,
+     "user_input": 280241
+    }
+   },
+   {
+    "id": "a1b1c377-c810-4aed-8fdc-e8e055cefa62",
+    "exact": 875947,
+    "missing_blobs": 0,
+    "messages": 1133,
+    "chars": {
+     "assistant_text": 218534,
+     "builtin_tools": 78716,
+     "injected_system": 128064,
+     "mcp_tools": 3621,
+     "memory_reminders": 222841,
+     "system_prompt": 16639,
+     "thinking": 744676,
+     "tool_additions": 1898,
+     "tool_calls": 517583,
+     "tool_results": 375350,
+     "user_input": 283057
+    }
+   },
+   {
+    "id": "3bb5ec14-3f84-47e0-9154-2951e79e7f7b",
+    "exact": 88579,
+    "missing_blobs": 0,
+    "messages": 5,
+    "chars": {
+     "assistant_text": 501,
+     "builtin_tools": 78716,
+     "injected_system": 62841,
+     "mcp_tools": 3621,
+     "memory_reminders": 61881,
+     "system_prompt": 16639,
+     "thinking": 2704,
+     "tool_additions": 1898,
+     "user_input": 14733
+    }
+   },
+   {
+    "id": "dcb6162a-6d77-4663-af15-3d14ce8c762c",
+    "exact": 96184,
+    "missing_blobs": 0,
+    "messages": 11,
+    "chars": {
+     "assistant_text": 501,
+     "builtin_tools": 86099,
+     "injected_system": 63507,
+     "mcp_tools": 7262,
+     "memory_reminders": 61881,
+     "system_prompt": 16639,
+     "thinking": 10560,
+     "tool_additions": 1898,
+     "tool_calls": 538,
+     "tool_results": 1899,
+     "user_input": 14757
+    }
+   },
+   {
+    "id": "03d30b25-dd0d-4784-a418-9047b1f2d177",
+    "exact": 96840,
+    "missing_blobs": 0,
+    "messages": 17,
+    "chars": {
+     "assistant_text": 501,
+     "builtin_tools": 86099,
+     "injected_system": 63605,
+     "mcp_tools": 7262,
+     "memory_reminders": 61881,
+     "system_prompt": 16639,
+     "thinking": 15604,
+     "tool_additions": 1898,
+     "tool_calls": 7107,
+     "tool_results": 2318,
+     "user_input": 14757
+    }
+   },
+   {
+    "id": "8fd930bf-9e6e-489e-be53-fa241a7618ce",
+    "exact": 101233,
+    "missing_blobs": 0,
+    "messages": 20,
+    "chars": {
+     "assistant_text": 716,
+     "builtin_tools": 86099,
+     "injected_system": 63958,
+     "mcp_tools": 7262,
+     "memory_reminders": 61881,
+     "system_prompt": 16639,
+     "thinking": 17792,
+     "tool_additions": 1898,
+     "tool_calls": 7477,
+     "tool_results": 2674,
+     "user_input": 14757
+    }
+   }
+  ],
+  "envelope_last": {
+   "source": "transcript",
+   "method": "transcript-v1",
+   "measured_at": "2026-11-10T13:37:25.151Z",
+   "window": 200000,
+   "total_tokens": 101233,
+   "total_basis": "usage",
+   "chars_per_token": 2.81,
+   "accuracy_pct": 0.76,
+   "cc_version": "2.1.321",
+   "categories": [
+    {
+     "name": "system_prompt",
+     "tokens": 6169,
+     "kind": "used"
+    },
+    {
+     "name": "builtin_tools",
+     "tokens": 31919,
+     "kind": "used"
+    },
+    {
+     "name": "mcp_tools",
+     "tokens": 2692,
+     "kind": "used"
+    },
+    {
+     "name": "memory_reminders",
+     "tokens": 22941,
+     "kind": "used"
+    },
+    {
+     "name": "injected_system",
+     "tokens": 23711,
+     "kind": "used"
+    },
+    {
+     "name": "user_input",
+     "tokens": 5371,
+     "kind": "used"
+    },
+    {
+     "name": "assistant_text",
+     "tokens": 276,
+     "kind": "used"
+    },
+    {
+     "name": "thinking",
+     "tokens": 2544,
+     "kind": "used"
+    },
+    {
+     "name": "tool_calls",
+     "tokens": 3742,
+     "kind": "used"
+    },
+    {
+     "name": "tool_results",
+     "tokens": 1164,
+     "kind": "used"
+    },
+    {
+     "name": "tool_additions",
+     "tokens": 704,
+     "kind": "used"
+    },
+    {
+     "name": "free",
+     "tokens": 98767,
+     "kind": "free"
+    }
+   ]
+  },
+  "messages_split_last": [
+   {
+    "name": "memory_reminders",
+    "tokens": 3795,
+    "kind": "used"
+   },
+   {
+    "name": "injected_system",
+    "tokens": 3922,
+    "kind": "used"
+   },
+   {
+    "name": "user_input",
+    "tokens": 889,
+    "kind": "used"
+   },
+   {
+    "name": "assistant_text",
+    "tokens": 46,
+    "kind": "used"
+   },
+   {
+    "name": "thinking",
+    "tokens": 421,
+    "kind": "used"
+   },
+   {
+    "name": "tool_calls",
+    "tokens": 619,
+    "kind": "used"
+   },
+   {
+    "name": "tool_results",
+    "tokens": 192,
+    "kind": "used"
+   },
+   {
+    "name": "tool_additions",
+    "tokens": 116,
+    "kind": "used"
+   }
+  ]
+ },
+ "image.jsonl.gz": {
+  "requests": [
+   {
+    "id": "83fcbdb3-57b6-47db-921f-d9dfbafe5033",
+    "exact": 81489,
+    "missing_blobs": 0,
+    "messages": 2,
+    "chars": {
+     "builtin_tools": 60658,
+     "injected_system": 28167,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "tool_additions": 2032,
+     "user_input": 1114
+    }
+   },
+   {
+    "id": "2dfbaed1-8b03-43db-a277-d8d9e02a9669",
+    "exact": 87269,
+    "missing_blobs": 0,
+    "messages": 5,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39219,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "tool_additions": 2032,
+     "tool_calls": 316,
+     "tool_results": 552,
+     "user_input": 1114
+    }
+   },
+   {
+    "id": "4ad4debb-a007-438a-b530-7605201d3828",
+    "exact": 94192,
+    "missing_blobs": 0,
+    "messages": 7,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39219,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "tool_additions": 2032,
+     "tool_calls": 886,
+     "tool_results": 7056,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "4222f21d-64cb-4bc5-8787-5d33e689536a",
+    "exact": 108065,
+    "missing_blobs": 0,
+    "messages": 9,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39219,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "tool_additions": 2032,
+     "tool_calls": 1367,
+     "tool_results": 34681,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "519fb3aa-0a7c-4c29-bbc2-a48b1285a208",
+    "exact": 116827,
+    "missing_blobs": 0,
+    "messages": 11,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39219,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 1148,
+     "tool_additions": 2032,
+     "tool_calls": 2147,
+     "tool_results": 52867,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "875d772d-7007-4052-ae6a-5812c7e137e7",
+    "exact": 120821,
+    "missing_blobs": 0,
+    "messages": 13,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39219,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 2800,
+     "tool_additions": 2032,
+     "tool_calls": 2742,
+     "tool_results": 60375,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "cb19a996-9216-4ef0-8dcc-352100c5b638",
+    "exact": 123472,
+    "missing_blobs": 0,
+    "messages": 15,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39219,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 3928,
+     "tool_additions": 2032,
+     "tool_calls": 3210,
+     "tool_results": 66037,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "d0193d8e-33ea-409c-bbaa-2405c168a8de",
+    "exact": 128781,
+    "missing_blobs": 0,
+    "messages": 17,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39219,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 19004,
+     "tool_additions": 2032,
+     "tool_calls": 3691,
+     "tool_results": 68271,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "114dcae3-59e3-48b2-9ec6-82ca808f6d10",
+    "exact": 136504,
+    "missing_blobs": 0,
+    "messages": 19,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39219,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 36232,
+     "tool_additions": 2032,
+     "tool_calls": 6230,
+     "tool_results": 70482,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "ca3337b9-8781-4638-8724-97bf7808a0c2",
+    "exact": 149474,
+    "missing_blobs": 0,
+    "messages": 22,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39333,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 37404,
+     "tool_additions": 2032,
+     "tool_calls": 36691,
+     "tool_results": 70720,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "d4d38996-9013-4d1b-8634-785049217839",
+    "exact": 150936,
+    "missing_blobs": 0,
+    "messages": 25,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39703,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 38996,
+     "tool_additions": 2032,
+     "tool_calls": 37784,
+     "tool_results": 71739,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "13ffd780-cf2b-44fe-ab08-f1430f4abccc",
+    "exact": 153805,
+    "missing_blobs": 0,
+    "messages": 27,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39703,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 40208,
+     "tool_additions": 2032,
+     "tool_calls": 38195,
+     "tool_results": 77417,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "f9c30bef-5ef7-42d1-b3ed-95a7f3814592",
+    "exact": 155353,
+    "missing_blobs": 0,
+    "messages": 29,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39703,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 41420,
+     "tool_additions": 2032,
+     "tool_calls": 41882,
+     "tool_results": 77499,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "3cbcab6c-af2b-4ce0-b659-31aec9b3de29",
+    "exact": 158566,
+    "missing_blobs": 0,
+    "messages": 32,
+    "chars": {
+     "builtin_tools": 60666,
+     "injected_system": 39862,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 42360,
+     "tool_additions": 2032,
+     "tool_calls": 48928,
+     "tool_results": 77895,
+     "user_input": 1221
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "eccc77fc-4056-4d42-8d50-73d3b02f7bb9",
+    "exact": 159462,
+    "missing_blobs": 0,
+    "messages": 34,
+    "chars": {
+     "assistant_text": 2068,
+     "builtin_tools": 60666,
+     "injected_system": 39862,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 42360,
+     "tool_additions": 2032,
+     "tool_calls": 48928,
+     "tool_results": 77895,
+     "user_input": 1525
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "33ed2804-e631-4aba-b51a-d62dae5c84b0",
+    "exact": 160072,
+    "missing_blobs": 0,
+    "messages": 36,
+    "chars": {
+     "assistant_text": 2068,
+     "builtin_tools": 60666,
+     "injected_system": 39862,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 42360,
+     "tool_additions": 2032,
+     "tool_calls": 49153,
+     "tool_results": 78958,
+     "user_input": 1525
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "56ebd4bc-f340-4feb-8163-233afc27609f",
+    "exact": 161113,
+    "missing_blobs": 0,
+    "messages": 38,
+    "chars": {
+     "assistant_text": 2068,
+     "builtin_tools": 60666,
+     "injected_system": 39862,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 43836,
+     "tool_additions": 2032,
+     "tool_calls": 51206,
+     "tool_results": 79046,
+     "user_input": 1525
+    },
+    "tokens": {
+     "images": 3888
+    }
+   },
+   {
+    "id": "79e87d88-f221-475f-9d4a-fd9065c14bfb",
+    "exact": 162647,
+    "missing_blobs": 0,
+    "messages": 40,
+    "chars": {
+     "assistant_text": 2068,
+     "builtin_tools": 60666,
+     "injected_system": 39862,
+     "mcp_tools": 4656,
+     "memory_reminders": 118248,
+     "system_prompt": 10290,
+     "thinking": 43836,
+     "tool_additions": 2032,
+     "tool_calls": 54266,
+     "tool_results": 79449,
+     "user_input": 1525
+    },
+    "tokens": {
+     "images": 3888
+    }
+   }
+  ],
+  "envelope_last": {
+   "source": "transcript",
+   "method": "transcript-v1",
+   "measured_at": "2026-11-23T02:10:58.513Z",
+   "window": 200000,
+   "total_tokens": 162647,
+   "total_basis": "usage",
+   "chars_per_token": 2.62,
+   "accuracy_pct": 0.93,
+   "cc_version": "2.1.330",
+   "categories": [
+    {
+     "name": "system_prompt",
+     "tokens": 3864,
+     "kind": "used"
+    },
+    {
+     "name": "builtin_tools",
+     "tokens": 22779,
+     "kind": "used"
+    },
+    {
+     "name": "mcp_tools",
+     "tokens": 1748,
+     "kind": "used"
+    },
+    {
+     "name": "memory_reminders",
+     "tokens": 44400,
+     "kind": "used"
+    },
+    {
+     "name": "injected_system",
+     "tokens": 14968,
+     "kind": "used"
+    },
+    {
+     "name": "user_input",
+     "tokens": 562,
+     "kind": "used"
+    },
+    {
+     "name": "assistant_text",
+     "tokens": 806,
+     "kind": "used"
+    },
+    {
+     "name": "thinking",
+     "tokens": 6349,
+     "kind": "used"
+    },
+    {
+     "name": "tool_calls",
+     "tokens": 27508,
+     "kind": "used"
+    },
+    {
+     "name": "tool_results",
+     "tokens": 35020,
+     "kind": "used"
+    },
+    {
+     "name": "tool_additions",
+     "tokens": 763,
+     "kind": "used"
+    },
+    {
+     "name": "images",
+     "tokens": 3880,
+     "kind": "used"
+    },
+    {
+     "name": "free",
+     "tokens": 37353,
+     "kind": "free"
+    }
+   ]
+  },
+  "messages_split_last": [
+   {
+    "name": "memory_reminders",
+    "tokens": 3307,
+    "kind": "used"
+   },
+   {
+    "name": "injected_system",
+    "tokens": 1115,
+    "kind": "used"
+   },
+   {
+    "name": "user_input",
+    "tokens": 42,
+    "kind": "used"
+   },
+   {
+    "name": "assistant_text",
+    "tokens": 60,
+    "kind": "used"
+   },
+   {
+    "name": "thinking",
+    "tokens": 473,
+    "kind": "used"
+   },
+   {
+    "name": "tool_calls",
+    "tokens": 2049,
+    "kind": "used"
+   },
+   {
+    "name": "tool_results",
+    "tokens": 2608,
+    "kind": "used"
+   },
+   {
+    "name": "tool_additions",
+    "tokens": 57,
+    "kind": "used"
+   },
+   {
+    "name": "images",
+    "tokens": 289,
+    "kind": "used"
+   }
+  ]
+ },
+ "lead.jsonl.gz": {
+  "requests": [
+   {
+    "id": "dbdd91f9-cb78-4d0a-b269-77935dca92f1",
+    "exact": 43347,
+    "missing_blobs": 0,
+    "messages": 2,
+    "chars": {
+     "builtin_tools": 80015,
+     "injected_system": 17685,
+     "memory_reminders": 10255,
+     "system_prompt": 16145,
+     "user_input": 290
+    }
+   },
+   {
+    "id": "34f3cd41-312f-46d0-b967-8e05bb511162",
+    "exact": 44260,
+    "missing_blobs": 0,
+    "messages": 5,
+    "chars": {
+     "builtin_tools": 80015,
+     "injected_system": 17734,
+     "memory_reminders": 10255,
+     "system_prompt": 16145,
+     "thinking": 1752,
+     "tool_calls": 703,
+     "tool_results": 586,
+     "user_input": 290
+    }
+   },
+   {
+    "id": "ca60a43a-d039-4224-9f46-1d26895ce586",
+    "exact": 44732,
+    "missing_blobs": 0,
+    "messages": 7,
+    "chars": {
+     "assistant_text": 399,
+     "builtin_tools": 80015,
+     "injected_system": 17734,
+     "memory_reminders": 10255,
+     "system_prompt": 16145,
+     "thinking": 3004,
+     "tool_calls": 703,
+     "tool_results": 586,
+     "user_input": 990
+    }
+   },
+   {
+    "id": "cbdf5c7b-d5f0-4122-a62d-7cf8afb3b7b3",
+    "exact": 45114,
+    "missing_blobs": 0,
+    "messages": 9,
+    "chars": {
+     "assistant_text": 551,
+     "builtin_tools": 80015,
+     "injected_system": 17734,
+     "memory_reminders": 10255,
+     "system_prompt": 16145,
+     "thinking": 3976,
+     "tool_calls": 703,
+     "tool_results": 586,
+     "user_input": 1822
+    }
+   },
+   {
+    "id": "3421e672-2b02-45ab-b2e0-f43f7f2fb3ee",
+    "exact": 45406,
+    "missing_blobs": 0,
+    "messages": 11,
+    "chars": {
+     "assistant_text": 662,
+     "builtin_tools": 80015,
+     "injected_system": 17734,
+     "memory_reminders": 10255,
+     "system_prompt": 16145,
+     "thinking": 4900,
+     "tool_calls": 703,
+     "tool_results": 586,
+     "user_input": 2519
+    }
+   },
+   {
+    "id": "c58e6ccc-7490-46b3-b5fd-199d30a032ad",
+    "exact": 45741,
+    "missing_blobs": 0,
+    "messages": 13,
+    "chars": {
+     "assistant_text": 848,
+     "builtin_tools": 80015,
+     "injected_system": 17734,
+     "memory_reminders": 10255,
+     "system_prompt": 16145,
+     "thinking": 4900,
+     "tool_calls": 703,
+     "tool_results": 586,
+     "user_input": 3296
+    }
+   }
+  ],
+  "envelope_last": {
+   "source": "transcript",
+   "method": "transcript-v1",
+   "measured_at": "2026-11-22T18:07:30.474Z",
+   "window": 200000,
+   "total_tokens": 45741,
+   "total_basis": "usage",
+   "chars_per_token": 2.93,
+   "accuracy_pct": 0.26,
+   "cc_version": "2.1.330",
+   "categories": [
+    {
+     "name": "system_prompt",
+     "tokens": 5603,
+     "kind": "used"
+    },
+    {
+     "name": "builtin_tools",
+     "tokens": 27771,
+     "kind": "used"
+    },
+    {
+     "name": "memory_reminders",
+     "tokens": 3559,
+     "kind": "used"
+    },
+    {
+     "name": "injected_system",
+     "tokens": 6155,
+     "kind": "used"
+    },
+    {
+     "name": "user_input",
+     "tokens": 1123,
+     "kind": "used"
+    },
+    {
+     "name": "assistant_text",
+     "tokens": 306,
+     "kind": "used"
+    },
+    {
+     "name": "thinking",
+     "tokens": 656,
+     "kind": "used"
+    },
+    {
+     "name": "tool_calls",
+     "tokens": 329,
+     "kind": "used"
+    },
+    {
+     "name": "tool_results",
+     "tokens": 239,
+     "kind": "used"
+    },
+    {
+     "name": "free",
+     "tokens": 154259,
+     "kind": "free"
+    }
+   ]
+  },
+  "messages_split_last": [
+   {
+    "name": "memory_reminders",
+    "tokens": 2878,
+    "kind": "used"
+   },
+   {
+    "name": "injected_system",
+    "tokens": 4977,
+    "kind": "used"
+   },
+   {
+    "name": "user_input",
+    "tokens": 908,
+    "kind": "used"
+   },
+   {
+    "name": "assistant_text",
+    "tokens": 247,
+    "kind": "used"
+   },
+   {
+    "name": "thinking",
+    "tokens": 531,
+    "kind": "used"
+   },
+   {
+    "name": "tool_calls",
+    "tokens": 266,
+    "kind": "used"
+   },
+   {
+    "name": "tool_results",
+    "tokens": 193,
+    "kind": "used"
+   }
+  ]
+ },
+ "subagent.jsonl.gz": {
+  "requests": [
+   {
+    "id": "a13d5c91-38f2-4a49-a722-e36a68375867",
+    "exact": 33727,
+    "missing_blobs": 0,
+    "messages": 2,
+    "chars": {
+     "builtin_tools": 62291,
+     "injected_system": 11595,
+     "memory_reminders": 9619,
+     "system_prompt": 12715,
+     "user_input": 385
+    }
+   },
+   {
+    "id": "5d6d673f-a7fd-48ea-b7ca-0de3a94da7ae",
+    "exact": 36003,
+    "missing_blobs": 0,
+    "messages": 5,
+    "chars": {
+     "builtin_tools": 62291,
+     "injected_system": 17567,
+     "memory_reminders": 9619,
+     "system_prompt": 12715,
+     "thinking": 1292,
+     "tool_calls": 103,
+     "tool_results": 31,
+     "user_input": 385
+    }
+   },
+   {
+    "id": "75756bdc-1803-4441-bca6-462336045aff",
+    "exact": 39018,
+    "missing_blobs": 0,
+    "messages": 8,
+    "chars": {
+     "builtin_tools": 62291,
+     "injected_system": 17616,
+     "memory_reminders": 9619,
+     "system_prompt": 12715,
+     "thinking": 1292,
+     "tool_calls": 199,
+     "tool_results": 84,
+     "user_input": 397
+    }
+   },
+   {
+    "id": "91bc7a20-c81a-4f23-82fa-150a0caf49b5",
+    "exact": 39275,
+    "missing_blobs": 0,
+    "messages": 11,
+    "chars": {
+     "builtin_tools": 62291,
+     "injected_system": 17665,
+     "memory_reminders": 9619,
+     "system_prompt": 12715,
+     "thinking": 1292,
+     "tool_calls": 326,
+     "tool_results": 407,
+     "user_input": 397
+    }
+   }
+  ],
+  "envelope_last": {
+   "source": "transcript",
+   "method": "transcript-v1",
+   "measured_at": "2026-11-22T18:07:27.426Z",
+   "window": 200000,
+   "total_tokens": 39275,
+   "total_basis": "usage",
+   "chars_per_token": 2.78,
+   "accuracy_pct": 4.26,
+   "cc_version": "2.1.330",
+   "categories": [
+    {
+     "name": "system_prompt",
+     "tokens": 4798,
+     "kind": "used"
+    },
+    {
+     "name": "builtin_tools",
+     "tokens": 23502,
+     "kind": "used"
+    },
+    {
+     "name": "memory_reminders",
+     "tokens": 3629,
+     "kind": "used"
+    },
+    {
+     "name": "injected_system",
+     "tokens": 6665,
+     "kind": "used"
+    },
+    {
+     "name": "user_input",
+     "tokens": 147,
+     "kind": "used"
+    },
+    {
+     "name": "thinking",
+     "tokens": 188,
+     "kind": "used"
+    },
+    {
+     "name": "tool_calls",
+     "tokens": 166,
+     "kind": "used"
+    },
+    {
+     "name": "tool_results",
+     "tokens": 180,
+     "kind": "used"
+    },
+    {
+     "name": "free",
+     "tokens": 160725,
+     "kind": "free"
+    }
+   ]
+  },
+  "messages_split_last": [
+   {
+    "name": "memory_reminders",
+    "tokens": 3307,
+    "kind": "used"
+   },
+   {
+    "name": "injected_system",
+    "tokens": 6073,
+    "kind": "used"
+   },
+   {
+    "name": "user_input",
+    "tokens": 134,
+    "kind": "used"
+   },
+   {
+    "name": "thinking",
+    "tokens": 171,
+    "kind": "used"
+   },
+   {
+    "name": "tool_calls",
+    "tokens": 151,
+    "kind": "used"
+   },
+   {
+    "name": "tool_results",
+    "tokens": 164,
+    "kind": "used"
+   }
+  ]
+ }
+}

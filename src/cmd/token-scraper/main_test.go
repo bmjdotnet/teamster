@@ -7,15 +7,15 @@ import (
 	"testing"
 )
 
-// TestAgentNameFor covers the scraper-side resolution of a subagent transcript's
+// TestSidecarAgentHint covers the scraper-side resolution of a subagent transcript's
 // agent name from its sibling agent-<id>.meta.json. The result must be the
 // canonical "@<agentType>" form used everywhere on the hook side (metrics, focus
 // intervals, token_ledger), because the allocator joins on agent_name and a
 // "PizzaOven" vs "@PizzaOven" mismatch silently routes cost to unallocated.
 //
-// When the meta is missing, malformed, or carries no agentType, agentNameFor
+// When the meta is missing, malformed, or carries no agentType, sidecarAgentHint
 // returns "" so hookd resolves the row as it would a main-transcript (lead) row.
-func TestAgentNameFor(t *testing.T) {
+func TestSidecarAgentHint(t *testing.T) {
 	dir := t.TempDir()
 	s := &scraper{}
 
@@ -63,8 +63,8 @@ func TestAgentNameFor(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := s.agentNameFor(tt.file); got != tt.want {
-				t.Fatalf("agentNameFor(%s) = %q, want %q", tt.file, got, tt.want)
+			if got := s.sidecarAgentHint(tt.file); got != tt.want {
+				t.Fatalf("sidecarAgentHint(%s) = %q, want %q", tt.file, got, tt.want)
 			}
 		})
 	}

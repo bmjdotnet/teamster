@@ -165,3 +165,26 @@ func TestGetModelFromTranscript_LargeFileOnlyReadsTail(t *testing.T) {
 		t.Fatalf("got %q, want claude-fable-5[1m]", got)
 	}
 }
+
+// TestProcessEvent_SubagentStart_NoChildModelDropsParents: with neither a
+// child transcript nor a sidecar, SubagentStart must not carry the parent's
+// model, which hookd would record on the child's roster row.
+func TestProcessEvent_SubagentStart_NoChildModelDropsParents(t *testing.T) {
+	sessionDir := t.TempDir()
+	parentTranscript := filepath.Join(sessionDir, "session1.jsonl")
+	if err := os.WriteFile(parentTranscript, []byte(assistantLine("claude-opus-4-6[1m]")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	event := HookEvent{
+		HookEventName:  "SubagentStart",
+		SessionID:      "session1",
+		AgentID:        "a1",
+		TranscriptPath: parentTranscript,
+	}
+	rawData := map[string]interface{}{}
+	ProcessEvent(event, rawData, unreachableServerURL(t), t.TempDir(), false)
+
+	if got, ok := rawData["_model"]; ok {
+		t.Fatalf("_model = %v, want absent (parent's model must not stand in for the child's)", got)
+	}
+}

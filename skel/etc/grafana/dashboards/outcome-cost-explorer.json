@@ -37,7 +37,7 @@
         "type": "mysql",
         "uid": "teamster-mysql"
       },
-      "description": "Fully rolled-up cost: this outcome's own spend plus every workunit, child outcome, and rework underneath it.",
+      "description": "Total spend booked directly to outcomes and their workunits in the period, from outcome_cost_rollup. Each dollar is counted once, so this is additive and ties to the attributed total. It deliberately excludes child-outcome and rework roll-ups, which would count a descendant's spend again under every ancestor. For one outcome's inclusive figure see the inclusive_cost column in Outcome Summary. See skel/doc/specs/semantic-conventions.md section 4.9 (outcome cost tables: additive vs per-anchor).",
       "fieldConfig": {
         "defaults": {
           "unit": "currencyUSD",
@@ -73,10 +73,10 @@
           },
           "format": "table",
           "refId": "A",
-          "rawSql": "SELECT ROUND(SUM(cost_usd), 2) AS value\nFROM outcome_true_cost_rollup tcr\nWHERE tcr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  AND (('${filter_value:raw}' = 'All' OR '${filter_value:raw}' = '\\$__all' OR '${filter_value:raw}' = '') OR EXISTS (SELECT 1 FROM entity_tags ef JOIN tags tf ON tf.id = ef.tag_id WHERE ef.entity_type = 'outcome' AND ef.entity_id = tcr.outcome_id AND tf.tag_key = '${filter_key:raw}' AND tf.tag_value = '${filter_value:raw}'))"
+          "rawSql": "SELECT ROUND(SUM(ocr.cost_usd), 2) AS value\nFROM outcome_cost_rollup ocr\nWHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  AND (('${filter_value:raw}' = 'All' OR '${filter_value:raw}' = '\\$__all' OR '${filter_value:raw}' = '') OR EXISTS (SELECT 1 FROM entity_tags ef JOIN tags tf ON tf.id = ef.tag_id WHERE ef.entity_type = 'outcome' AND ef.entity_id = ocr.outcome_id AND tf.tag_key = '${filter_key:raw}' AND tf.tag_value = '${filter_value:raw}'))"
         }
       ],
-      "title": "Outcome Cost",
+      "title": "Outcome Cost (own spend)",
       "type": "stat"
     },
     {
@@ -118,18 +118,19 @@
           },
           "format": "table",
           "refId": "A",
-          "rawSql": "SELECT COUNT(DISTINCT tcr.outcome_id) AS value\nFROM outcome_true_cost_rollup tcr\nWHERE tcr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  AND (('${filter_value:raw}' = 'All' OR '${filter_value:raw}' = '\\$__all' OR '${filter_value:raw}' = '') OR EXISTS (SELECT 1 FROM entity_tags ef JOIN tags tf ON tf.id = ef.tag_id WHERE ef.entity_type = 'outcome' AND ef.entity_id = tcr.outcome_id AND tf.tag_key = '${filter_key:raw}' AND tf.tag_value = '${filter_value:raw}'))"
+          "rawSql": "SELECT COUNT(DISTINCT ocr.outcome_id) AS value\nFROM outcome_cost_rollup ocr\nWHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  AND (('${filter_value:raw}' = 'All' OR '${filter_value:raw}' = '\\$__all' OR '${filter_value:raw}' = '') OR EXISTS (SELECT 1 FROM entity_tags ef JOIN tags tf ON tf.id = ef.tag_id WHERE ef.entity_type = 'outcome' AND ef.entity_id = ocr.outcome_id AND tf.tag_key = '${filter_key:raw}' AND tf.tag_value = '${filter_value:raw}'))"
         }
       ],
-      "title": "Outcomes with Cost",
-      "type": "stat"
+      "title": "Outcomes with Own Spend",
+      "type": "stat",
+      "description": "Outcomes that directly (or via their own workunits) have attributed spend in the period. Ancestors whose only cost is rolled up from descendants are not counted. See skel/doc/specs/semantic-conventions.md section 4.9 (outcome cost tables: additive vs per-anchor)."
     },
     {
       "datasource": {
         "type": "mysql",
         "uid": "teamster-mysql"
       },
-      "description": "Total rolled-up cost per outcome, binned by the Aggregation selector. Each series is one outcome's full cost — direct, workunits, children, and rework all summed together.",
+      "description": "Own spend per outcome (direct plus its workunits), binned by the Aggregation selector, from outcome_cost_rollup. Series are disjoint, so stacking is arithmetically valid and the stack height equals Outcome Cost (own spend). Child-outcome and rework roll-ups are excluded. See skel/doc/specs/semantic-conventions.md section 4.9 (outcome cost tables: additive vs per-anchor).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -151,7 +152,23 @@
           "unit": "currencyUSD",
           "decimals": 2
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "(other)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8F8F8F",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 10,
@@ -183,10 +200,10 @@
           },
           "format": "time_series",
           "refId": "A",
-          "rawSql": "SELECT\n  $__timeGroupAlias(tcr.bucket_hour, $agg),\n  COALESCE(o.title, tcr.outcome_id) AS metric,\n  ROUND(SUM(tcr.cost_usd), 4) AS value\nFROM outcome_true_cost_rollup tcr\nLEFT JOIN outcomes o ON o.id = tcr.outcome_id\nWHERE tcr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  AND (('${filter_value:raw}' = 'All' OR '${filter_value:raw}' = '\\$__all' OR '${filter_value:raw}' = '') OR EXISTS (SELECT 1 FROM entity_tags ef JOIN tags tf ON tf.id = ef.tag_id WHERE ef.entity_type = 'outcome' AND ef.entity_id = tcr.outcome_id AND tf.tag_key = '${filter_key:raw}' AND tf.tag_value = '${filter_value:raw}'))\nGROUP BY 1, tcr.outcome_id, o.title\nORDER BY 1"
+          "rawSql": "SELECT\n  $__timeGroupAlias(ocr.bucket_hour, $agg),\n  COALESCE(o.title, ocr.outcome_id) AS metric,\n  ROUND(SUM(ocr.cost_usd), 4) AS value\nFROM outcome_cost_rollup ocr\nLEFT JOIN outcomes o ON o.id = ocr.outcome_id\nWHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  AND (('${filter_value:raw}' = 'All' OR '${filter_value:raw}' = '\\$__all' OR '${filter_value:raw}' = '') OR EXISTS (SELECT 1 FROM entity_tags ef JOIN tags tf ON tf.id = ef.tag_id WHERE ef.entity_type = 'outcome' AND ef.entity_id = ocr.outcome_id AND tf.tag_key = '${filter_key:raw}' AND tf.tag_value = '${filter_value:raw}'))\nGROUP BY 1, ocr.outcome_id, o.title\nORDER BY 1"
         }
       ],
-      "title": "Cost by Outcome",
+      "title": "Own Spend by Outcome",
       "type": "timeseries"
     },
     {
@@ -194,7 +211,7 @@
         "type": "mysql",
         "uid": "teamster-mysql"
       },
-      "description": "Every outcome with cost in the selected period, fully rolled up.",
+      "description": "One row per outcome (anchor). own_cost is spend booked to the outcome and its workunits and is additive: the footer sums it and only it. descendants_cost is spend of its decomposition subtree (child outcomes, any depth); rework_cost is spend of outcomes that remediated it or anything under it. inclusive_cost = own + descendants + rework is a per-outcome figure and must not be summed down the column, because a descendant's spend appears in every ancestor's row. rolled_into names every outcome whose inclusive_cost contains this outcome's spend (its ancestors and anything it reworks), whether or not the outcome has spend of its own in the period; descendants counts the outcomes in its decomposition subtree. A parent and its only child can show the same inclusive_cost while the parent's own_cost is 0. Read from outcome_closure joined to outcome_cost_rollup. See skel/doc/specs/semantic-conventions.md section 4.9 (outcome cost tables: additive vs per-anchor). Two columns use different selectors on purpose: descendants counts outcomes in the decomposition subtree (pure_dag = 1 and depth > 0), while descendants_cost sums only descendants that are not also rework (any_rework = 0). A descendant that is also inside a remediator's subtree is counted in descendants but its spend is in rework_cost, not descendants_cost (any-path taint), so a row can read '2 descendants, $20'. Do not change one column to match the other.",
       "fieldConfig": {
         "defaults": {
           "decimals": 2,
@@ -209,8 +226,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "total_cost"
+              "id": "byRegexp",
+              "options": "^(own_cost|descendants_cost|rework_cost|inclusive_cost)$"
             },
             "properties": [
               {
@@ -234,7 +251,7 @@
         "sortBy": [
           {
             "desc": true,
-            "displayName": "total_cost"
+            "displayName": "own_cost"
           }
         ],
         "footer": {
@@ -244,7 +261,7 @@
             "sum"
           ],
           "fields": [
-            "total_cost"
+            "own_cost"
           ]
         }
       },
@@ -256,11 +273,302 @@
           },
           "format": "table",
           "refId": "A",
-          "rawSql": "SELECT\n  COALESCE(o.title, tcr.outcome_id) AS outcome,\n  COALESCE(o.status, '') AS status,\n  (SELECT COUNT(*) FROM workunits w WHERE w.outcome_id = tcr.outcome_id) AS workunits,\n  ROUND(SUM(tcr.cost_usd), 2) AS total_cost\nFROM outcome_true_cost_rollup tcr\nLEFT JOIN outcomes o ON o.id = tcr.outcome_id\nWHERE tcr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  AND (('${filter_value:raw}' = 'All' OR '${filter_value:raw}' = '\\$__all' OR '${filter_value:raw}' = '') OR EXISTS (SELECT 1 FROM entity_tags ef JOIN tags tf ON tf.id = ef.tag_id WHERE ef.entity_type = 'outcome' AND ef.entity_id = tcr.outcome_id AND tf.tag_key = '${filter_key:raw}' AND tf.tag_value = '${filter_value:raw}'))\nGROUP BY tcr.outcome_id, o.title, o.status\nORDER BY total_cost DESC\nLIMIT 100"
+          "rawSql": "SELECT\n  COALESCE(o.title, c.anchor) AS outcome,\n  COALESCE(o.status, '') AS status,\n  COALESCE((SELECT GROUP_CONCAT(DISTINCT COALESCE(po.title, c2.anchor) ORDER BY COALESCE(po.title, c2.anchor) SEPARATOR ', ')\n            FROM outcome_closure c2\n            LEFT JOIN outcomes po ON po.id = c2.anchor\n            WHERE c2.node = c.anchor\n              AND c2.depth > 0), '') AS rolled_into,\n  COUNT(DISTINCT CASE WHEN c.depth > 0 AND c.pure_dag = 1 THEN c.node END) AS descendants,\n  (SELECT COUNT(*) FROM workunits w WHERE w.outcome_id = c.anchor) AS workunits,\n  ROUND(SUM(CASE WHEN c.depth = 0 THEN ocr.cost_usd ELSE 0 END), 2) AS own_cost,\n  ROUND(SUM(CASE WHEN c.depth > 0 AND c.any_rework = 0 THEN ocr.cost_usd ELSE 0 END), 2) AS descendants_cost,\n  ROUND(SUM(CASE WHEN c.any_rework = 1 THEN ocr.cost_usd ELSE 0 END), 2) AS rework_cost,\n  ROUND(SUM(ocr.cost_usd), 2) AS inclusive_cost\nFROM outcome_closure c\nJOIN outcome_cost_rollup ocr ON ocr.outcome_id = c.node\nLEFT JOIN outcomes o ON o.id = c.anchor\nWHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  AND (('${filter_value:raw}' = 'All' OR '${filter_value:raw}' = '\\$__all' OR '${filter_value:raw}' = '') OR EXISTS (SELECT 1 FROM entity_tags ef JOIN tags tf ON tf.id = ef.tag_id WHERE ef.entity_type = 'outcome' AND ef.entity_id = c.anchor AND tf.tag_key = '${filter_key:raw}' AND tf.tag_value = '${filter_value:raw}'))\nGROUP BY c.anchor, o.title, o.status\nORDER BY own_cost DESC, inclusive_cost DESC\nLIMIT 100"
         }
       ],
       "title": "Outcome Summary",
       "type": "table"
+    },
+    {
+      "type": "row",
+      "title": "Per-outcome drill-down (select an outcome; inclusive figures are per-anchor, section 4.9)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 28
+      },
+      "id": 10,
+      "panels": []
+    },
+    {
+      "datasource": {
+        "type": "mysql",
+        "uid": "teamster-mysql"
+      },
+      "description": "Design Q1', the true cost of ONE outcome, read for a single anchor (WHERE anchor = selected). build_cost is the outcome's own spend (direct + workunit); build_cost_children is spend of its descendants that is not rework; rework_direct is spend of outcomes one taxable edge away (rework_hops = 1, including a remediator's whole subtree) and rework_transitive is two or more taxable edges away. depth is distance only and does not classify rework. true_cost_total is valid for this one outcome only; it is not additive across outcomes. See skel/doc/specs/semantic-conventions.md section 4.9 (outcome cost tables: additive vs per-anchor). Per-outcome ratios can mislead: most root outcomes open and close the same day, so a high figure is often an artifact of how work was chopped up. The portfolio Rework Tax lives in the Outcome Accounting dashboard. GUARD: $outcome_id must stay a single-value variable (Include All and Multi-value off). These panels are correct only because they read ONE anchor; allowing several outcomes here, or rewriting the predicate to IN/LIKE, makes them a cross-anchor sum, the defect fixed in this dashboard.",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "custom": {
+            "align": "left",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "build_cost"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "build_cost_children"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rework_direct"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rework_transitive"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "dark-red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "true_cost_total"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "max_depth"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 29
+      },
+      "id": 11,
+      "pluginVersion": "12.1.1",
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "teamster-mysql"
+          },
+          "format": "table",
+          "refId": "A",
+          "rawSql": "SELECT /* GUARD: single outcome only; keep $outcome_id Include All and Multi-value off, and never use IN/LIKE on outcome_id (semantic-conventions section 4.9) */\n  ROUND(SUM(CASE WHEN c.depth = 0 THEN ocr.cost_usd ELSE 0 END), 2) AS build_cost,\n  ROUND(SUM(CASE WHEN c.depth > 0 AND c.any_rework = 0 THEN ocr.cost_usd ELSE 0 END), 2) AS build_cost_children,\n  ROUND(SUM(CASE WHEN c.any_rework = 1 AND c.rework_hops = 1 THEN ocr.cost_usd ELSE 0 END), 2) AS rework_direct,\n  ROUND(SUM(CASE WHEN c.any_rework = 1 AND c.rework_hops >= 2 THEN ocr.cost_usd ELSE 0 END), 2) AS rework_transitive,\n  ROUND(SUM(ocr.cost_usd), 2) AS true_cost_total,\n  MAX(c.depth) AS max_depth,\n  MAX(c.rework_hops) AS max_rework_hops\nFROM outcome_closure c\nJOIN outcome_cost_rollup ocr ON ocr.outcome_id = c.node\nWHERE c.anchor = '$outcome_id'\n  AND ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()"
+        }
+      ],
+      "title": "True Cost of Outcome — $outcome_id",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "mysql",
+        "uid": "teamster-mysql"
+      },
+      "description": "Where the selected outcome's inclusive cost comes from, one row per contributing outcome (the outcome itself is split into direct and workunit spend), indented by depth (0 is the outcome itself). kind is derived at read time: self, descendant (decomposition subtree), rework (reached through a taxable edge) or both (reached both ways; booked as rework in the Q1 panel). Read for ONE anchor, so the cost column sums to that outcome's true_cost_total above and no further. Do not total this panel together with another outcome's breakdown. See skel/doc/specs/semantic-conventions.md section 4.9 (outcome cost tables: additive vs per-anchor). GUARD: $outcome_id must stay a single-value variable (Include All and Multi-value off).",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "custom": {
+            "align": "left",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cost"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 35
+      },
+      "id": 12,
+      "pluginVersion": "12.1.1",
+      "options": {
+        "showHeader": true,
+        "sortBy": [],
+        "footer": {
+          "enablePagination": false,
+          "show": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "teamster-mysql"
+          },
+          "format": "table",
+          "refId": "A",
+          "rawSql": "SELECT /* GUARD: single outcome only; keep $outcome_id Include All and Multi-value off, and never use IN/LIKE on outcome_id (semantic-conventions section 4.9) */\n  c.depth AS depth,\n  CONCAT(REPEAT('— ', c.depth), CASE WHEN ocr.source_type = 'workunit' THEN COALESCE(w.title, ocr.source_id) ELSE COALESCE(n.title, c.node) END) AS source,\n  CONCAT('self (', ocr.source_type, ')') AS kind,\n  c.rework_hops AS rework_hops,\n  ROUND(SUM(ocr.cost_usd), 2) AS cost\nFROM outcome_closure c\nJOIN outcome_cost_rollup ocr ON ocr.outcome_id = c.node\nLEFT JOIN outcomes n ON n.id = c.node\nLEFT JOIN workunits w ON ocr.source_type = 'workunit' AND w.id = ocr.source_id\nWHERE c.anchor = '$outcome_id'\n  AND c.depth = 0\n  AND ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\nGROUP BY c.node, c.depth, c.rework_hops, n.title, w.title, ocr.source_type, ocr.source_id\nUNION ALL\nSELECT\n  c.depth AS depth,\n  CONCAT(REPEAT('— ', c.depth), COALESCE(n.title, c.node)) AS source,\n  CASE WHEN c.any_rework = 0 THEN 'descendant' WHEN c.pure_dag = 0 THEN 'rework' ELSE 'both' END AS kind,\n  c.rework_hops AS rework_hops,\n  ROUND(SUM(ocr.cost_usd), 2) AS cost\nFROM outcome_closure c\nJOIN outcome_cost_rollup ocr ON ocr.outcome_id = c.node\nLEFT JOIN outcomes n ON n.id = c.node\nWHERE c.anchor = '$outcome_id'\n  AND c.depth > 0\n  AND ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\nGROUP BY c.node, c.depth, c.any_rework, c.pure_dag, c.rework_hops, n.title\nORDER BY depth, cost DESC\nLIMIT 200"
+        }
+      ],
+      "title": "Source Breakdown — $outcome_id",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "mysql",
+        "uid": "teamster-mysql"
+      },
+      "description": "The selected outcome's inclusive cost over time, split into own, descendants (decomposition subtree, not rework) and rework. Read for one anchor, so the series are disjoint and the stack height equals that outcome's true cost. See skel/doc/specs/semantic-conventions.md section 4.9 (outcome cost tables: additive vs per-anchor). GUARD: $outcome_id must stay a single-value variable (Include All and Multi-value off).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "barAlignment": 0,
+            "lineWidth": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "unit": "currencyUSD",
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rework"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "id": 13,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "sortBy": "Total",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "teamster-mysql"
+          },
+          "format": "time_series",
+          "refId": "A",
+          "rawSql": "SELECT /* GUARD: single outcome only; keep $outcome_id Include All and Multi-value off, and never use IN/LIKE on outcome_id (semantic-conventions section 4.9) */\n  $__timeGroupAlias(ocr.bucket_hour, $agg),\n  CASE WHEN c.depth = 0 THEN 'own' WHEN c.any_rework = 0 THEN 'descendants' ELSE 'rework' END AS metric,\n  ROUND(SUM(ocr.cost_usd), 4) AS value\nFROM outcome_closure c\nJOIN outcome_cost_rollup ocr ON ocr.outcome_id = c.node\nWHERE c.anchor = '$outcome_id'\n  AND ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\nGROUP BY 1, 2\nORDER BY 1"
+        }
+      ],
+      "title": "True Cost Decomposition — $outcome_id",
+      "type": "timeseries"
     }
   ],
   "schemaVersion": 39,
@@ -355,6 +663,24 @@
         "query": "SELECT DISTINCT t.tag_value FROM tags t JOIN entity_tags et ON et.tag_id = t.id WHERE t.tag_key = '${filter_key}' AND t.tag_value != '' ORDER BY t.tag_value",
         "refresh": 1,
         "type": "query"
+      },
+      {
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "datasource": {
+          "type": "mysql",
+          "uid": "teamster-mysql"
+        },
+        "includeAll": false,
+        "label": "Outcome",
+        "name": "outcome_id",
+        "query": "SELECT CONCAT(o.id, ' — ', COALESCE(o.title, '')) AS __text, o.id AS __value\nFROM outcomes o\nJOIN outcome_closure c ON c.anchor = o.id\nJOIN outcome_cost_rollup ocr ON ocr.outcome_id = c.node\nGROUP BY o.id, o.title\nORDER BY MAX(ocr.bucket_hour) DESC\nLIMIT 1000",
+        "refresh": 1,
+        "type": "query",
+        "description": "LOAD-BEARING: keep Include All and Multi-value OFF. The drill-down panels (True Cost, Source Breakdown, Decomposition) join outcome_closure to outcome_cost_rollup, and the closure lists each descendant once per ancestor, so they are only valid for exactly one outcome. See skel/doc/specs/semantic-conventions.md section 4.9.",
+        "multi": false
       }
     ]
   },

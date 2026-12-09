@@ -26,11 +26,11 @@ func TestDefaultConfigPath_FallsBackToHomeDotCodex(t *testing.T) {
 
 func TestTeamsterMCPServerSpecs_ShapeAndIndependentEnvMaps(t *testing.T) {
 	specs := TeamsterMCPServerSpecs("/opt/teamster", "mysql://u:p@h/db", "http://hub:9125/event", "testhost")
-	if len(specs) != 2 {
-		t.Fatalf("expected 2 specs, got %d", len(specs))
+	if len(specs) != 5 {
+		t.Fatalf("expected 5 specs, got %d", len(specs))
 	}
 
-	byID := make(map[string]MCPServerSpec, 2)
+	byID := make(map[string]MCPServerSpec, 5)
 	for _, s := range specs {
 		byID[s.ID] = s
 	}
@@ -54,7 +54,29 @@ func TestTeamsterMCPServerSpecs_ShapeAndIndependentEnvMaps(t *testing.T) {
 		t.Errorf("wms.Command = %q", wms.Command)
 	}
 
+	for _, id := range []string{"roster", "health"} {
+		if byID[id].Command != filepath.Join("/opt/teamster", "bin", id+"-mcp") {
+			t.Errorf("%s.Command = %q", id, byID[id].Command)
+		}
+	}
+	mailbox, ok := byID["mailbox"]
+	if !ok {
+		t.Fatal("missing mailbox spec")
+	}
+	if mailbox.URL != "http://hub:9125/mcp/mailbox" || mailbox.Command != "" || mailbox.DefaultToolsApprovalMode != "approve" {
+		t.Errorf("mailbox spec = %+v, want url http://hub:9125/mcp/mailbox, no command, approve", mailbox)
+	}
+	if r := mailbox.render(); !strings.Contains(r, `url = "http://hub:9125/mcp/mailbox"`) || strings.Contains(r, "command") || strings.Contains(r, "env") {
+		t.Errorf("mailbox render = %q", r)
+	}
+	if specs := TeamsterMCPServerSpecs("/opt/teamster", "", "", ""); len(specs) != 4 {
+		t.Errorf("with no hook server URL, want mailbox omitted (4 specs), got %d", len(specs))
+	}
+
 	for name, s := range byID {
+		if s.URL != "" {
+			continue
+		}
 		for _, key := range []string{"TEAMSTER_RUNTIME", "TEAMSTER_STORE_DSN", "TEAMSTER_HOOK_SERVER_URL", "TEAMSTER_HOST"} {
 			if _, ok := s.Env[key]; !ok {
 				t.Errorf("%s spec missing env key %s", name, key)

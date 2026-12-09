@@ -60,6 +60,40 @@ type MCPScraperFileConfig struct {
 	Enabled bool `yaml:"enabled"`
 }
 
+// MailboxFileConfig is the yaml `mailbox:` section.
+type MailboxFileConfig struct {
+	PurgeGraceSeconds int                        `yaml:"purge_grace_seconds"`
+	Enforce           string                     `yaml:"enforce"`
+	Wake              MailboxWakeFileConfig      `yaml:"wake"`
+	Subscribe         MailboxSubscribeFileConfig `yaml:"subscribe"`
+}
+
+// MailboxSubscribeFileConfig is the yaml `mailbox.subscribe:` section.
+type MailboxSubscribeFileConfig struct {
+	Enabled          *bool `yaml:"enabled"`
+	HoldSeconds      int   `yaml:"hold_seconds"`
+	GraceSeconds     int   `yaml:"grace_seconds"`
+	AckTimeoutMillis int   `yaml:"ack_timeout_ms"`
+}
+
+// MailboxWakeFileConfig is the yaml `mailbox.wake:` section. Booleans are
+// pointers so an absent key keeps the default (true).
+type MailboxWakeFileConfig struct {
+	Enabled             *bool  `yaml:"enabled"`
+	CCSocket            *bool  `yaml:"cc_socket"`
+	Mod                 *bool  `yaml:"mod"`
+	Codex               *bool  `yaml:"codex"`
+	InFlightTTLSeconds  int    `yaml:"inflight_ttl_seconds"`
+	StaleTurnSeconds    int    `yaml:"stale_turn_seconds"`
+	SweepIntervalSecs   int    `yaml:"sweep_interval_seconds"`
+	SweepMinIdleSeconds int    `yaml:"sweep_min_idle_seconds"`
+	MaxRewakes          *int   `yaml:"max_rewakes"`
+	PokeTTLSeconds      int    `yaml:"poke_ttl_seconds"`
+	CodexLiveSeconds    int    `yaml:"codex_live_seconds"`
+	MaxPerHour          *int   `yaml:"max_per_hour"`
+	CodexHome           string `yaml:"codex_home"`
+}
+
 // FileConfig is the parsed shape of ~/teamster/etc/teamster.yaml.
 type FileConfig struct {
 	Hookd      ServiceConfig `yaml:"hookd"`
@@ -80,6 +114,7 @@ type FileConfig struct {
 	Tags        map[string]TagConfig  `yaml:"tags"`
 	ReviewSweep ReviewSweepFileConfig `yaml:"review-sweep"`
 	MCPScraper  MCPScraperFileConfig  `yaml:"mcp-scraper"`
+	Mailbox     MailboxFileConfig     `yaml:"mailbox"`
 }
 
 // LoadFile reads ~/teamster/etc/teamster.yaml.

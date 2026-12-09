@@ -33,15 +33,24 @@ don't merge into the live tree.
 
 **Health** — per-agent context-window usage, token totals, last activity,
 and pressure level. Updated by the health-collector daemon every 15 seconds.
-Context occupancy for the lead (and Agent-tool subagents) comes from Claude
-Code's own statusLine channel — exact and plan-aware. That channel never
-fires for in-process **Agent-Teams teammates**, so their occupancy is
-instead derived from each teammate's own transcript JSONL + `.meta.json`
-sidecar under `subagents/agent-<id>.*` (same formula as statusLine: most
-recent assistant usage row's input + cache-read + cache-creation tokens, not
-a cumulative sum). A teammate row's health data carries a `context_source`
-of `transcript` (its own signal), `fallback` (borrowed from the lead's
-same-model window when its own is unreadable), or `unavailable`.
+Context occupancy for the lead comes from Claude Code's own statusLine
+channel — exact and plan-aware — and, where the plugin's mod is installed,
+from the mod too. The mod also reports every other agent (teammates and
+Agent-tool subagents), using Claude Code's own window and token figures;
+Claude Code's `subagentStatusLine` it replaces is deprecated. A report younger
+than 60 seconds wins on every row. When none is fresh (older Claude Code, mod
+unavailable, remote agent), in-process **Agent-Teams teammates** fall back to
+their own transcript JSONL + `.meta.json` sidecar under `subagents/agent-<id>.*`
+(same formula as statusLine: most recent assistant usage row's input +
+cache-read + cache-creation tokens, not a cumulative sum). A row's health data
+carries a `context_source` of `mod` or `statusline` (reported by Claude Code),
+`scraper` (reported by a remote's token-scraper), `transcript` (its own signal),
+`fallback` (borrowed from the lead's same-model window when its own is
+unreadable), `token_ledger`, or `unavailable`. Rows may also carry a context
+breakdown by category: the lead's is exact (system prompt, tools, memory,
+skills, messages, free), with an estimated split of messages into tool
+results, tool calls, thinking and text; subagents' and teammates' are
+estimated from their transcripts. Press `d` in ctop's fleet view to see it.
 
 ## MCP surfaces
 
@@ -67,7 +76,7 @@ consumers read the same underlying data.
 | `roster_listAgents` | List agents with optional filters (host, bus_team, runtime, relationship, liveness). Default scope: live/idle/unbound — closed agents excluded unless requested. |
 | `roster_getAgent` | Single agent detail by roster_id. |
 | `roster_resolveId` | Look up roster_id from (session_id, agent_name). |
-| `registerPeer` | Register a new agent. Returns roster_id + bearer token. session_id optional (unbound peer). |
+| `registerPeer` | Register a new agent. Returns roster_id; it issues no credential. session_id optional (unbound peer). |
 | `verifyToken` | Verify a bearer token. Returns identity if valid. |
 | `roster_bindSession` | Bind an unbound roster entry to a session_id. |
 | `getRosterEntry` | Get roster entry by roster_id or bus_team. |

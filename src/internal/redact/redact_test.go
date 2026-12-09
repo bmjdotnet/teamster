@@ -161,6 +161,12 @@ func TestRedact(t *testing.T) {
 			want:   "GITHUB_TOKEN=" + placeholder + " gh pr list",
 			secret: "ghp_deadbeef",
 		},
+		{
+			name:   "CLAUDE_CODE_MESSAGING_SOCKET",
+			in:     "CLAUDE_CODE_MESSAGING_SOCKET=/run/user/1000/cc-socks/abc.sock claude -p hi",
+			want:   "CLAUDE_CODE_MESSAGING_SOCKET=" + placeholder + " claude -p hi",
+			secret: "/run/user/1000/cc-socks/abc.sock",
+		},
 		// S3: a trailing shell separator after the value must survive.
 		{
 			name:   "MYSQL_PWD with trailing semicolon",

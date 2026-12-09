@@ -72,6 +72,7 @@ func newTestHealthMux(s *Server) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health/api/agents", s.handleHealthAgentsAPI)
 	mux.HandleFunc("GET /health/api/agents/{roster_id}", s.handleHealthSnapshotAPI)
+	mux.HandleFunc("GET /health/api/agents/{roster_id}/mail", s.handleHealthAgentMailAPI)
 	mux.HandleFunc("GET /health/api/alerts", s.handleHealthAlertsAPI)
 	mux.HandleFunc("GET /health/api/team/{team_name}", s.handleHealthTeamAPI)
 	return mux
@@ -166,7 +167,7 @@ func TestHealthAgentsAPI_NilGaugeStore_ReturnsServiceUnavailable(t *testing.T) {
 	}
 }
 
-func TestHealthAlertsAPI_NoAlerts_NullPassthrough(t *testing.T) {
+func TestHealthAlertsAPI_NoAlerts_EmptyArray(t *testing.T) {
 	s := &Server{obsStore: openTestObsStore(t), gaugeStore: newFakeGaugeStore()}
 	mux := newTestHealthMux(s)
 
@@ -177,19 +178,19 @@ func TestHealthAlertsAPI_NoAlerts_NullPassthrough(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	// Gotcha per design doc §1.1: a nil-slice JSONResult marshals to the 4
-	// bytes "null", passed straight through — both UIs must treat null as an
-	// empty list. Confirm the veneer does not paper over this.
+	// "Nothing to report" is the empty array, never null (GitHub #43, the #34
+	// class): null is indistinguishable from an error or a filtered result.
+	// Clients still tolerate null defensively, but the contract is [].
 	body := rec.Body.String()
-	if body != "null" {
-		t.Fatalf("body = %q, want literal null for zero alerts", body)
+	if body != "[]" {
+		t.Fatalf("body = %q, want [] for zero alerts", body)
 	}
 	var alerts []struct{ AgentName string }
 	if err := json.Unmarshal(rec.Body.Bytes(), &alerts); err != nil {
-		t.Fatalf("null must unmarshal cleanly into a slice: %v", err)
+		t.Fatalf("[] must unmarshal cleanly into a slice: %v", err)
 	}
-	if alerts != nil {
-		t.Fatalf("expected nil slice from null, got %+v", alerts)
+	if alerts == nil || len(alerts) != 0 {
+		t.Fatalf("expected a non-nil empty slice from [], got %#v", alerts)
 	}
 }
 

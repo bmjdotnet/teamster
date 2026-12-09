@@ -4,6 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/bmjdotnet/teamster/internal/render"
 )
 
 // TestTailFollower_SurvivesCopytruncate exercises WP11's own AC3 sequence
@@ -126,5 +129,54 @@ func TestTailFollower_NoRotationIsNoOp(t *testing.T) {
 	}
 	if newOffset != afterFirst {
 		t.Errorf("checkRotation changed offset on a no-op check: %d -> %d", afterFirst, newOffset)
+	}
+}
+
+const evilJSONL = `{"ts":"2026-11-23T10:00:00Z","session":"s1","session_full":"s1","session_root":"s1","tag":"READ","display":"a\u001b]0;pwn\u0007b\u009bc","agent_name":"@x\u001b[2J","team":"t\u001b"}` + "\n"
+
+func evilFile(t *testing.T) *os.File {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "events.jsonl")
+	if err := os.WriteFile(p, []byte(evilJSONL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func cleanRecord(t *testing.T, where string, r render.Record) {
+	t.Helper()
+	for _, s := range []string{r.Display, r.AgentName, r.Team} {
+		for _, c := range s {
+			if c == 0x1b || c == 0x07 || (c >= 0x80 && c <= 0x9f) {
+				t.Fatalf("%s: control rune %U survived in %q", where, c, s)
+			}
+		}
+	}
+	if r.Display != "a]0;pwnb"+"c" && r.Display == "" {
+		t.Fatalf("%s: record lost", where)
+	}
+}
+
+func TestFeedHistoryRecordsAreSanitised(t *testing.T) {
+	recs, err := collectHistory(evilFile(t), 10, "")
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("recs=%v err=%v", recs, err)
+	}
+	cleanRecord(t, "collectHistory", recs[0])
+}
+
+func TestFeedTailRecordsAreSanitised(t *testing.T) {
+	f := evilFile(t)
+	ch := startTail(f, f.Name(), 0, "")
+	select {
+	case r := <-ch:
+		cleanRecord(t, "startTail", r)
+	case <-time.After(3 * time.Second):
+		t.Fatal("no record from the tail")
 	}
 }

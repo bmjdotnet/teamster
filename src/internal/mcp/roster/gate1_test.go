@@ -244,12 +244,11 @@ func TestGate1Demo(t *testing.T) {
 		t.Fatalf("step 7a — registerPeer unbound: %v", spawnErr)
 	}
 	var spawn struct {
-		RosterID    string `json:"roster_id"`
-		BearerToken string `json:"bearer_token"`
+		RosterID string `json:"roster_id"`
 	}
 	parseResult(t, spawnResult, &spawn)
-	if spawn.RosterID == "" || spawn.BearerToken == "" {
-		t.Fatal("step 7a — spawn roster_id or bearer_token empty")
+	if spawn.RosterID == "" {
+		t.Fatal("step 7a — spawn roster_id empty")
 	}
 
 	// 7b: Verify unbound entry shows liveness=unbound.
@@ -278,9 +277,14 @@ func TestGate1Demo(t *testing.T) {
 		t.Fatal("step 7b — spawned peer not in unbound list")
 	}
 
-	// 7c: Token works pre-bind (valid=true, session_id=null).
+	// 7c: A library-minted token works pre-bind (valid=true, session_id=null).
+	// registerPeer no longer mints, so the token comes from MintToken.
+	spawnToken, mintErr := rosterutil.MintToken(context.Background(), s, spawn.RosterID)
+	if mintErr != nil {
+		t.Fatalf("step 7c — MintToken: %v", mintErr)
+	}
 	preBindResult, preBindErr := call(t, s, "verifyToken", map[string]interface{}{
-		"token": spawn.BearerToken,
+		"token": spawnToken,
 	})
 	if preBindErr != nil {
 		t.Fatalf("step 7c — verifyToken pre-bind: %v", preBindErr)
@@ -336,7 +340,7 @@ func TestGate1Demo(t *testing.T) {
 
 	// 7f: Token now returns populated session_id.
 	postBindVerify, postBindErr := call(t, s, "verifyToken", map[string]interface{}{
-		"token": spawn.BearerToken,
+		"token": spawnToken,
 	})
 	if postBindErr != nil {
 		t.Fatalf("step 7f — verifyToken post-bind: %v", postBindErr)

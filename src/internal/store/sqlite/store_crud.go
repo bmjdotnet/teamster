@@ -447,10 +447,17 @@ func (s *Store) TagEntity(ctx context.Context, entityType, entityID, tagKey, tag
 	// key's cardinality and category. DO NOTHING leaves an existing tag's
 	// category/cardinality/is_seed untouched, mirroring MySQL's ON DUPLICATE
 	// KEY UPDATE id = LAST_INSERT_ID(id) (a no-op update solely to recover id).
+	// A newly minted value joins its key's retired state (all rows retired =>
+	// retired), so binding a retired key never un-retires it. COALESCE covers a
+	// brand-new key with no rows. DO NOTHING leaves an existing row's flag alone.
+	keyRetired, err := s.keyRetiredFlag(ctx, tagKey)
+	if err != nil {
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO tags (tag_key, tag_value, is_seed, category, cardinality, description) VALUES (?, ?, 0, ?, ?, ?)
+		`INSERT INTO tags (tag_key, tag_value, is_seed, category, cardinality, description, retired) VALUES (?, ?, 0, ?, ?, ?, ?)
 		 ON CONFLICT(tag_key, tag_value) DO NOTHING`,
-		tagKey, tagValue, category, cardinality, description,
+		tagKey, tagValue, category, cardinality, description, keyRetired,
 	); err != nil {
 		return err
 	}
@@ -500,7 +507,7 @@ func (s *Store) TagEntity(ctx context.Context, entityType, entityID, tagKey, tag
 		return tx.Commit()
 	}
 
-	_, err := s.db.ExecContext(ctx,
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO entity_tags (entity_type, entity_id, tag_id, source, applied_at)
 		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(entity_type, entity_id, tag_id) DO UPDATE SET source = excluded.source, applied_at = excluded.applied_at`,
@@ -601,6 +608,23 @@ func (s *Store) RetireTagValue(ctx context.Context, tagKey, tagValue string) err
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return store.NotFound("RetireTagValue", "tag", tagKey+":"+tagValue)
+	}
+	return nil
+}
+
+// UnretireTagValue clears a single tag value's retired flag (retired=0).
+func (s *Store) UnretireTagValue(ctx context.Context, tagKey, tagValue string) error {
+	if tagKey == "" || tagValue == "" {
+		return fmt.Errorf("UnretireTagValue: tagKey and tagValue are required")
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE tags SET retired = 0 WHERE tag_key = ? AND tag_value = ?`, tagKey, tagValue)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return store.NotFound("UnretireTagValue", "tag", tagKey+":"+tagValue)
 	}
 	return nil
 }
@@ -761,16 +785,23 @@ func (s *Store) DefineTag(ctx context.Context, spec wms.TagSpec) error {
 	if len(values) == 0 {
 		values = []string{""} // create-on-apply stub
 	}
+	// New rows join the key's retired state (sticky retire): re-declaring a
+	// retired key, e.g. in the install-time reconcile, must not un-retire it.
+	// Existing rows keep their flag (the conflict branch never touches retired).
+	keyRetired, err := s.keyRetiredFlag(ctx, spec.Key)
+	if err != nil {
+		return err
+	}
 	for _, v := range values {
 		if _, err := s.db.ExecContext(ctx,
-			`INSERT INTO tags (tag_key, tag_value, is_seed, category, cardinality, description)
-			 VALUES (?, ?, 1, ?, ?, ?)
+			`INSERT INTO tags (tag_key, tag_value, is_seed, category, cardinality, key_description, retired)
+			 VALUES (?, ?, 1, ?, ?, ?, ?)
 			 ON CONFLICT(tag_key, tag_value) DO UPDATE SET
 			     is_seed     = 1,
 			     category    = excluded.category,
 			     cardinality = excluded.cardinality,
-			     description = CASE WHEN description = '' THEN excluded.description ELSE description END`,
-			spec.Key, v, category, cardinality, spec.Description,
+			     key_description = CASE WHEN key_description = '' THEN excluded.key_description ELSE key_description END`,
+			spec.Key, v, category, cardinality, spec.Description, keyRetired,
 		); err != nil {
 			return err
 		}
@@ -781,6 +812,13 @@ func (s *Store) DefineTag(ctx context.Context, spec wms.TagSpec) error {
 		`UPDATE tags SET cardinality = ? WHERE tag_key = ?`, cardinality, spec.Key,
 	); err != nil {
 		return err
+	}
+	if spec.Description != "" {
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE tags SET key_description = ? WHERE tag_key = ? AND key_description = ''`, spec.Description, spec.Key,
+		); err != nil {
+			return err
+		}
 	}
 	if spec.Required != nil {
 		if _, err := s.db.ExecContext(ctx,
@@ -827,7 +865,7 @@ func (s *Store) DefineTag(ctx context.Context, spec wms.TagSpec) error {
 	return nil
 }
 
-// RetireTag demotes a key from the seed vocabulary (is_seed=0).
+// RetireTag retires a key (retired=1, is_seed=0 on every row).
 func (s *Store) RetireTag(ctx context.Context, tagKey string) error {
 	if tagKey == "" {
 		return fmt.Errorf("RetireTag: tagKey is required")
@@ -835,7 +873,49 @@ func (s *Store) RetireTag(ctx context.Context, tagKey string) error {
 	if systemManagedKeys[tagKey] {
 		return fmt.Errorf("RetireTag: %q is a system-managed key and cannot be retired", tagKey)
 	}
+	var required int
+	switch err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM tags WHERE tag_key = ? AND required = 1 LIMIT 1`, tagKey,
+	).Scan(&required); {
+	case err == nil:
+		return fmt.Errorf("RetireTag: %q is a required key; retiring it would silently drop it from the required-tag checks. Clear required first (teamster tags required <key> off, wms_defineTag with required:false, or t in teamster setup tags)", tagKey)
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return err
+	}
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE tags SET is_seed = 0 WHERE tag_key = ?`, tagKey)
+		`UPDATE tags SET retired = 1, is_seed = 0 WHERE tag_key = ?`, tagKey)
 	return err
+}
+
+// UnretireTag restores a key retired by RetireTag: retired=0 and is_seed=1 on
+// every RETIRED row; a live key is a no-op (it never promotes a live non-seed
+// key). This also clears the retired flag on values retired individually
+// beforehand (key retire/resurrect is stored in the same column). Refuses
+// system-managed keys, like RetireTag.
+func (s *Store) UnretireTag(ctx context.Context, tagKey string) error {
+	if tagKey == "" {
+		return fmt.Errorf("UnretireTag: tagKey is required")
+	}
+	if systemManagedKeys[tagKey] {
+		return fmt.Errorf("UnretireTag: %q is a system-managed key and cannot be restored", tagKey)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE tags SET retired = 0, is_seed = 1 WHERE tag_key = ? AND retired = 1`, tagKey)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM tags WHERE tag_key = ? LIMIT 1`, tagKey,
+	).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.NotFound("UnretireTag", "tag key", tagKey)
+		}
+		return err
+	}
+	return nil
 }

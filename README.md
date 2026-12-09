@@ -58,7 +58,10 @@ switch. A health collector monitors per-agent context-window usage, token
 totals, and pressure level so you can reap near-full agents before quality
 degrades. `ctop` is the terminal fleet dashboard: one view showing the full
 multi-team hierarchy — subagents and sub-subagents, their models, cost,
-activity, and context pressure — for every session on the hub. (Claude Code
+activity, and context pressure — for every session on the hub. Per-agent context comes
+from the Teamster mod in interactive sessions, and pressing `d` in `ctop`
+opens an agent's context breakdown by category: exact for the lead, estimated from the
+transcript for everyone else. (Claude Code
 only for now; Codex integration is pending.)
 
 **Let Teamster run the session.**
@@ -413,7 +416,7 @@ Early alpha, but built for multi-user environments and trustable data.
 | `teamster start` / `stop` / `status` | Manage services |
 | `teamster version` | Print build version and exit |
 | `teamster setup tags` | Guided tag vocabulary setup (TUI wizard) |
-| `teamster tags list` / `add-key` / `add-value` / `retire` / `describe` | Non-interactive tag management |
+| `teamster tags list` / `add-key` / `add-value` / `retire` / `unretire` / `retire-value` / `delete` / `delete-value` / `required` / `describe` | Non-interactive tag management |
 | `teamster wms list` / `drain` / `close` / `gc` | WMS entity management |
 | `teamster wms review-sweep` | Nightly two-stage lifecycle-hygiene sweep: parks stale `review` WorkUnits/idle Outcomes, then abandons only what it parked itself. Disabled and dry-run by default. |
 | `teamster search sessions <query>` | Find sessions by what they worked on, across hosts and operators |

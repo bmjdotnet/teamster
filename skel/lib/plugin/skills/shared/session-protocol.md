@@ -105,6 +105,13 @@ Call `registerPeer` to write the team name into the operational tables so
 it is visible to health dashboards and scopes roster/health queries to
 team members.
 
+**The team name is the one you chose in 4a — never the name the harness
+gave your session.** Claude Code assigns every session an implicit team
+named `session-<8 hex>` (e.g. `session-8aec830c`, visible under
+`~/.claude/teams/`). That is a different namespace from Teamster's, and
+`registerPeer` rejects it with an error. If you have not chosen a name, omit
+`team_name` rather than passing the harness's.
+
 **You MUST pass `session_id`.** hookd auto-registers a roster entry for
 your session on the first hook event (before this skill runs). When you
 pass `session_id`, `registerPeer` finds that existing entry and updates
@@ -129,11 +136,23 @@ registerPeer(
 )
 ```
 
+**Verify the registration landed.** After `registerPeer` returns, call
+`getRosterEntry(roster_id=<returned roster_id>)` and confirm `team_name` is
+non-empty. If it is empty (e.g. you omitted `team_name`), re-call
+`registerPeer` with `team_name` and `session_id`. This is a hard
+requirement, not optional metadata: without a registered name ctop shows `?`
+for your team and team-scoped roster, health and cost queries do not find your
+session, so you cannot see your own teammates. Nothing else compensates for a
+skipped call: hookd's team-name nudge fires only for the Go hub client (a
+remote's hook client cannot trigger it; a known gap), and
+nothing backfills a blank lead name.
+
 This is NOT the same as the `team` tag on the Outcome (Step 7d) — that is
 WMS-domain work attribution. This is operational identity: it makes the
 team name visible in ctop, the health API, and roster scoping. Both must
 be set. Call `registerPeer` exactly once per session — do not repeat it if
-you arrived here via `/teamster:start` having already called it.
+you arrived here via `/teamster:start` having already called it (the
+verify-and-retry above is the only exception).
 
 ## Step 5 — Load WMS tools
 
@@ -359,8 +378,9 @@ The response groups keys by role — no interpretation needed:
   The engine is confirmed the only writer.
 - **`ritualManaged`** — also skips the interview like `engineManaged`, but a
   documented ritual sets these by hand — e.g. `resolution`, which Step 9b's
-  close-out ritual sets via `wms_tagEntity`. Set them when the ritual calls
-  for it; do not propose them in the interview.
+  close-out ritual sets inline via
+  `wms_updateOutcomeStatus(..., resolution=...)`. Set them when the ritual
+  calls for it; do not propose them in the interview.
 
 ### 7b — Extract and propose
 
@@ -416,6 +436,15 @@ cardinality, values, description)` — pick `single` or `multi` — before
 applying.
 
 ### 7d — Apply the confirmed tags
+
+**A lifecycle key in the operator's Outcome tags.** If the operator names a
+`requiredLifecycle` key (or a `scope: "workunit"` key) as an Outcome tag —
+usually typed via "Other", e.g. `component:installer` — don't put it on the
+Outcome. Drop it from the Outcome tag set, carry the value forward, and add it
+to each WorkUnit's inline `tags` at dispatch. An `engineManaged` or
+`ritualManaged` key named this way is dropped, not carried. Tell the operator
+in one line, e.g. "`component` is a lifecycle key, so I'll put
+`component:installer` on each work unit instead of the Outcome."
 
 **Branches A and C (no Outcome exists yet):** create it now, with the
 confirmed tag set — including `team:<team-name>` (the name generated in
@@ -474,7 +503,7 @@ get wrong — it leaves spend in the `unallocated` bucket:
 | | What it is | Tool | What it affects |
 |---|---|---|---|
 | **Activity focus** | A narration string in the live feed | `mcp__activity__reportActivity` / `setOverallIntent` | **Cosmetic only** — the feed display. Drives **no** attribution. |
-| **WMS focus** | The cost-bearing focus interval on a WMS entity | `mcp__wms__wms_setFocus` | **Cost attribution** — every token you spend lands on the entity your WMS focus currently points at. |
+| **WMS focus** | The cost-bearing focus interval on a WMS entity | `mcp__wms__wms_claimWorkUnit` (WU-scoped) or `mcp__wms__wms_setFocus` | **Cost attribution** — every token you spend lands on the entity your WMS focus currently points at. |
 
 Updating `reportActivity` does **not** move the WMS focus. They are
 separate calls against separate state. As your work moves from one entity
@@ -568,11 +597,9 @@ AskUserQuestion (single-select, header "Close out?"):
 ```
 
 **Apply the answer:**
-- **Achieved** — `mcp__wms__wms_updateOutcomeStatus(<outcome>, "done")` +
-  `mcp__wms__wms_tagEntity(entityType="outcome", entityID=<outcome>,
-  tagKey="resolution", tagValue="achieved")`. Same two calls the old
-  ritual already made — this WP adds no WMS-call volume for the confirmed
-  case.
+- **Achieved** — `mcp__wms__wms_updateOutcomeStatus(<outcome>, "done",
+  resolution="achieved")`. One call: the resolution tag lands before the
+  close-out check, so no missing-resolution warning fires.
 - **Abandoned** — `mcp__wms__wms_updateOutcomeStatus(<outcome>,
   "abandoned")`. No separate `resolution` tag — the status itself carries
   the meaning, and a dropped Outcome must stop counting as `done` in

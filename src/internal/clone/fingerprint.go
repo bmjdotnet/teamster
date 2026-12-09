@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -84,6 +86,10 @@ func parseLsTree(out string) ([]string, error) {
 func SourceFingerprintDirty(ctx context.Context, run CommandRunner, repoDir string, files []string) (string, error) {
 	lines := make([]string, 0, len(files))
 	for _, f := range files {
+		info, err := os.Stat(filepath.Join(repoDir, f))
+		if err != nil || info.IsDir() {
+			continue
+		}
 		out, err := run(ctx, repoDir, "git", "hash-object", f)
 		if err != nil {
 			// A file git ls-files --cached lists but that no longer exists on

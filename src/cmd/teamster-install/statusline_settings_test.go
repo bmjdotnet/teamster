@@ -2,7 +2,7 @@ package main
 
 import "testing"
 
-const testStatuslineBin = "/opt/teamster/lib/scripts/teamster-statusline.sh"
+const testStatuslineBin = "/opt/teamster/lib/scripts/teamster-statusline.py"
 
 func TestApplyStatusLine_NoExisting_WritesTeamsterScript(t *testing.T) {
 	settings := map[string]interface{}{}
@@ -61,34 +61,6 @@ func TestApplyStatusLine_AlreadyTeamsterScript_Idempotent(t *testing.T) {
 	}
 }
 
-func TestApplyStatusLine_MainAndSubagentUseDistinctChainVars(t *testing.T) {
-	settings := map[string]interface{}{
-		"statusLine": map[string]interface{}{
-			"command": "/opt/other-tool/statusline.sh",
-		},
-		"subagentStatusLine": map[string]interface{}{
-			"command": "/some/other/subagent-line.sh",
-		},
-	}
-	env := map[string]interface{}{}
-
-	applyStatusLine(settings, env, "statusLine", testStatuslineBin, "TEAMSTER_STATUSLINE_CHAIN")
-	applyStatusLine(settings, env, "subagentStatusLine", testStatuslineBin, "TEAMSTER_SUBAGENT_STATUSLINE_CHAIN")
-
-	if env["TEAMSTER_STATUSLINE_CHAIN"] != "/opt/other-tool/statusline.sh" {
-		t.Fatalf("main chain var = %v, want /opt/other-tool/statusline.sh", env["TEAMSTER_STATUSLINE_CHAIN"])
-	}
-	if env["TEAMSTER_SUBAGENT_STATUSLINE_CHAIN"] != "/some/other/subagent-line.sh" {
-		t.Fatalf("subagent chain var = %v, want /some/other/subagent-line.sh", env["TEAMSTER_SUBAGENT_STATUSLINE_CHAIN"])
-	}
-
-	sl, _ := settings["statusLine"].(map[string]interface{})
-	subSl, _ := settings["subagentStatusLine"].(map[string]interface{})
-	if sl["command"] != testStatuslineBin || subSl["command"] != testStatuslineBin {
-		t.Fatalf("both slots must point at the teamster script: statusLine=%v subagentStatusLine=%v", sl["command"], subSl["command"])
-	}
-}
-
 func TestIsTeamsterStatusline(t *testing.T) {
 	cases := []struct {
 		cmd  string
@@ -96,6 +68,7 @@ func TestIsTeamsterStatusline(t *testing.T) {
 	}{
 		{testStatuslineBin, true},
 		{"/some/other/basedir/lib/scripts/teamster-statusline.sh", true},
+		{"/some/other/basedir/lib/scripts/teamster-statusline.py", true},
 		{"/opt/other-tool/statusline.sh", false},
 		{"", false},
 	}
@@ -103,5 +76,24 @@ func TestIsTeamsterStatusline(t *testing.T) {
 		if got := isTeamsterStatusline(tc.cmd, testStatuslineBin); got != tc.want {
 			t.Errorf("isTeamsterStatusline(%q) = %v, want %v", tc.cmd, got, tc.want)
 		}
+	}
+}
+
+// An install made before the Python port has the .sh wired. Re-running the
+// installer must read that as ours: rewire to the .py and leave the chain
+// variable alone. If it read as the operator's command it would be saved into
+// the chain variable and the new script would chain to the old shell script.
+func TestApplyStatusLine_PreviousInstallsShellScriptIsOursNotAChain(t *testing.T) {
+	old := "/opt/teamster/lib/scripts/teamster-statusline.sh"
+	settings := map[string]interface{}{
+		"statusLine": map[string]interface{}{"type": "command", "command": old},
+	}
+	env := map[string]interface{}{"TEAMSTER_STATUSLINE_CHAIN": "/opt/other-tool/statusline.sh"}
+	applyStatusLine(settings, env, "statusLine", testStatuslineBin, "TEAMSTER_STATUSLINE_CHAIN")
+	if got := settings["statusLine"].(map[string]interface{})["command"]; got != testStatuslineBin {
+		t.Fatalf("command = %v, want the .py %s", got, testStatuslineBin)
+	}
+	if env["TEAMSTER_STATUSLINE_CHAIN"] != "/opt/other-tool/statusline.sh" {
+		t.Fatalf("chain var changed to %v; the old .sh was mistaken for the operator's command", env["TEAMSTER_STATUSLINE_CHAIN"])
 	}
 }

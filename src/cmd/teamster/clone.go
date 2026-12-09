@@ -36,6 +36,10 @@ Safety:
   --allow-dirty          permit shipping a dirty working tree (default: refuse)
   --yes                  non-interactive (skip confirmation prompts)
 
+Install:
+  --mailbox-channel=on|off  set the clone's mailbox waker channel
+                         (mailbox.subscribe.enabled + mailbox.wake.mod); unset leaves it off
+
 Data:
   --fresh-backup         trigger a fresh backup on the source before cloning,
                          instead of pinning the existing 'latest' snapshot
@@ -59,6 +63,7 @@ func runClone(args []string) int {
 	dryRun := fs.Bool("dry-run", false, "resolve and print the full plan, change nothing")
 	allowDirty := fs.Bool("allow-dirty", false, "permit shipping a dirty working tree")
 	yes := fs.Bool("yes", false, "non-interactive")
+	mailboxChannel := fs.String("mailbox-channel", "", "on|off: set the clone's mailbox waker channel (default: leave it off)")
 	freshBackup := fs.Bool("fresh-backup", false, "trigger a fresh backup on the source before cloning, instead of pinning the existing 'latest' snapshot (I-B: a write against the source; off by default)")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, cloneUsage) }
 	if err := fs.Parse(args); err != nil {
@@ -165,7 +170,7 @@ func runClone(args []string) int {
 	if srcConfigErr != nil {
 		topologyErr = srcConfigErr
 	} else {
-		topologyFlags, topologyErr = clonetopology.Translate(srcConfig, clonetopology.TargetSpec{})
+		topologyFlags, topologyErr = clonetopology.Translate(srcConfig, clonetopology.TargetSpec{MailboxChannel: *mailboxChannel})
 	}
 
 	if *dryRun {

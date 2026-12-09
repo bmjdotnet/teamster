@@ -433,7 +433,9 @@ func (s *Store) SessionUnallocatedCost(ctx context.Context, sessionID, host, use
 // SessionTimeWindow implements store.RecoveryStore. ok is false when the
 // session has no token_ledger rows.
 func (s *Store) SessionTimeWindow(ctx context.Context, sessionID string) (store.TimeWindow, bool, error) {
-	var minTS, maxTS sql.NullTime
+	// MIN/MAX are aggregate expressions, so the driver cannot sniff their
+	// DATETIME decltype (see sqltime.go) — scan via aggTime.
+	var minTS, maxTS aggTime
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT MIN(timestamp), MAX(timestamp) FROM token_ledger WHERE session_id = ?`,
 		sessionID).Scan(&minTS, &maxTS); err != nil {

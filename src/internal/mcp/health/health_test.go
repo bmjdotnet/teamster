@@ -3,6 +3,10 @@ package health_test
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -587,6 +591,127 @@ func TestListAgentsScopedToCallerTeam(t *testing.T) {
 	}
 }
 
+// TestListAgentsUnknownCallerPassesThrough: a session_id with no roster entry
+// sees the unscoped hub view rather than an empty list that reads as an outage.
+func TestListAgentsUnknownCallerPassesThrough(t *testing.T) {
+	ms := openMainStore(t)
+	gs := newMemGaugeStore()
+
+	rA := "r-a1"
+	rB := "r-b1"
+	seedRosterEntry(t, ms, rA, "sess-alpha", "@a1", "alpha", "teammate")
+	seedRosterEntry(t, ms, rB, "sess-beta", "@b1", "beta", "lead")
+	seedGaugeRow(t, gs, "host-a", "sess-alpha", "@a1", "claude_code", "opus", "ok", &rA, 10.0)
+	seedGaugeRow(t, gs, "host-b", "sess-beta", "@b1", "claude_code", "opus", "ok", &rB, 30.0)
+
+	result, callErr := callAs(t, ms, gs, "sess-ghost", "@ghost", "health_listAgents", map[string]interface{}{})
+	if callErr != nil {
+		t.Fatalf("health_listAgents: %v", callErr)
+	}
+	var views []struct {
+		AgentName string `json:"agent_name"`
+	}
+	parseResult(t, result, &views)
+	if len(views) != 2 {
+		t.Fatalf("expected unknown caller to see both agents unscoped, got %+v", views)
+	}
+}
+
+// TestListAgentsNoSessionNoFilePassesThrough: no _meta session_id and no
+// fallback file (HOME is an empty temp dir in call) means unscoped.
+func TestListAgentsNoSessionNoFilePassesThrough(t *testing.T) {
+	ms := openMainStore(t)
+	gs := newMemGaugeStore()
+
+	rA := "r-a1"
+	rB := "r-b1"
+	seedRosterEntry(t, ms, rA, "sess-alpha", "@a1", "alpha", "teammate")
+	seedRosterEntry(t, ms, rB, "sess-beta", "@b1", "beta", "lead")
+	seedGaugeRow(t, gs, "host-a", "sess-alpha", "@a1", "claude_code", "opus", "ok", &rA, 10.0)
+	seedGaugeRow(t, gs, "host-b", "sess-beta", "@b1", "claude_code", "opus", "ok", &rB, 30.0)
+
+	result, callErr := call(t, ms, gs, "health_listAgents", map[string]interface{}{})
+	if callErr != nil {
+		t.Fatalf("health_listAgents: %v", callErr)
+	}
+	var views []struct {
+		AgentName string `json:"agent_name"`
+	}
+	parseResult(t, result, &views)
+	if len(views) != 2 {
+		t.Fatalf("expected anonymous caller to see both agents, got %+v", views)
+	}
+}
+
+// TestListAgentsSessionFileNeverScopes: see the roster twin. The shared
+// ~/.claude/current-session-id names whichever session wrote last, so it
+// scopes neither transport; a caller that identifies itself is scoped by its
+// own session, which is how two concurrent sessions each see their own team.
+func TestListAgentsSessionFileNeverScopes(t *testing.T) {
+	ms := openMainStore(t)
+	gs := newMemGaugeStore()
+
+	rA := "r-a1"
+	rB := "r-b1"
+	seedRosterEntry(t, ms, rA, "sess-alpha", "", "alpha", "lead")
+	seedRosterEntry(t, ms, rB, "sess-beta", "", "beta", "lead")
+	seedGaugeRow(t, gs, "host-a", "sess-alpha", "", "claude_code", "opus", "ok", &rA, 10.0)
+	seedGaugeRow(t, gs, "host-b", "sess-beta", "", "claude_code", "opus", "ok", &rB, 30.0)
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", "current-session-id"), []byte("sess-alpha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]interface{}{
+		"name":      "health_listAgents",
+		"arguments": map[string]interface{}{},
+	})
+
+	count := func(handle func(store.Store, gauge.GaugeStore, mcphealth.TurnStateLookup, json.RawMessage) (mcphealth.Result, *mcphealth.CallError)) int {
+		t.Helper()
+		result, callErr := handle(ms, gs, nil, raw)
+		if callErr != nil {
+			t.Fatalf("health_listAgents: %v", callErr)
+		}
+		var views []struct {
+			AgentName string `json:"agent_name"`
+		}
+		parseResult(t, result, &views)
+		return len(views)
+	}
+
+	if n := count(mcphealth.HandleToolCall); n != 2 {
+		t.Fatalf("stdio caller was scoped by the shared session file: got %d agents, want 2", n)
+	}
+	if n := count(mcphealth.HandleToolCallHTTP); n != 2 {
+		t.Fatalf("HTTP caller was scoped by the shared session file: got %d agents, want 2", n)
+	}
+
+	// Two sessions asking at once, the file naming alpha: each identified
+	// caller sees only its own team.
+	for _, sess := range []string{"sess-beta", "sess-alpha"} {
+		raw, _ := json.Marshal(map[string]interface{}{
+			"name": "health_listAgents", "arguments": map[string]interface{}{},
+			"_meta": map[string]interface{}{"session_id": sess},
+		})
+		result, callErr := mcphealth.HandleToolCallHTTP(ms, gs, nil, raw)
+		if callErr != nil {
+			t.Fatalf("%s: %v", sess, callErr)
+		}
+		var views []struct {
+			SessionID string `json:"session_id"`
+		}
+		parseResult(t, result, &views)
+		if len(views) != 1 || views[0].SessionID != sess {
+			t.Fatalf("%s saw %+v, want only its own team's row", sess, views)
+		}
+	}
+}
+
 func TestGetTeamSummaryRejectsOtherTeam(t *testing.T) {
 	ms := openMainStore(t)
 	gs := newMemGaugeStore()
@@ -666,4 +791,263 @@ func parseResult(t *testing.T, result mcphealth.Result, dest interface{}) {
 	if err := json.Unmarshal([]byte(text), dest); err != nil {
 		t.Fatalf("unmarshal result: %v (text: %s)", err, text)
 	}
+}
+
+func rawText(t *testing.T, result mcphealth.Result) string {
+	t.Helper()
+	if len(result.Content) == 0 {
+		t.Fatal("empty result content")
+	}
+	text, ok := result.Content[0]["text"].(string)
+	if !ok {
+		t.Fatal("result content[0] has no text field")
+	}
+	return text
+}
+
+// A "found nothing" list must be the JSON array [], never null (#43, same
+// class as #34). Covers the MCP tools and the DashboardJSON path that backs
+// /health/api/agents and /health/api/alerts, which share these handlers.
+func TestListTools_EmptyResultIsEmptyArrayNotNull(t *testing.T) {
+	ms := openMainStore(t)
+	gs := newMemGaugeStore()
+
+	for _, tool := range []string{"health_listAgents", "health_getPressureAlerts"} {
+		res, cerr := call(t, ms, gs, tool, map[string]interface{}{})
+		if cerr != nil {
+			t.Fatalf("%s: %v", tool, cerr)
+		}
+		if got := rawText(t, res); got != "[]" {
+			t.Errorf("%s with nothing to report = %s, want []", tool, got)
+		}
+
+		payload, cerr := mcphealth.DashboardJSON(ms, gs, nil, tool, map[string]interface{}{})
+		if cerr != nil {
+			t.Fatalf("DashboardJSON %s: %v", tool, cerr)
+		}
+		if got := string(payload); got != "[]" {
+			t.Errorf("DashboardJSON %s with nothing to report = %s, want []", tool, got)
+		}
+	}
+
+	// Scoped away: a gauge row exists but the registered caller's team excludes
+	// it. The caller's own roster entry may still surface via the roster
+	// fallback, so assert the other team's row is absent rather than [].
+	seedRosterEntry(t, ms, "r-me", "sess-me", "@me", "my-team", "lead")
+	r := "r-other"
+	seedRosterEntry(t, ms, r, "sess-other", "@o", "other-team", "lead")
+	seedGaugeRow(t, gs, "host-a", "sess-other", "@o", "claude_code", "opus", "critical", &r, 95.0)
+	for _, tool := range []string{"health_listAgents", "health_getPressureAlerts"} {
+		res, cerr := callAs(t, ms, gs, "sess-me", "@me", tool, map[string]interface{}{})
+		if cerr != nil {
+			t.Fatalf("%s (scoped-away caller): %v", tool, cerr)
+		}
+		if got := rawText(t, res); strings.Contains(got, "r-other") {
+			t.Errorf("%s leaked another team's row to a registered caller: %s", tool, got)
+		}
+	}
+}
+
+func TestGetAgentSnapshotContextBreakdown(t *testing.T) {
+	ms := openMainStore(t)
+	gs := newMemGaugeStore()
+	ctx := context.Background()
+
+	seed := func(rid, sess, bd string) {
+		seedRosterEntry(t, ms, rid, sess, "@lead", "team-x", "lead")
+		if err := gs.Upsert(ctx, gauge.GaugeRow{
+			Host: "host-a", SessionID: sess, AgentName: "@lead", RosterID: &rid,
+			Runtime: "claude_code", ContextSource: gauge.ContextSourceMod,
+			ContextBreakdownJSON: bd, UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("r-bd", "sess-bd", `{"source":"engine","window":1000,"categories":[{"name":"messages","tokens":5},{"name":"brand_new","tokens":1}]}`)
+	seed("r-nobd", "sess-nobd", "")
+	seed("r-bad", "sess-bad", "{not json")
+
+	get := func(rid string) map[string]json.RawMessage {
+		res, cerr := call(t, ms, gs, "health_getAgentSnapshot", map[string]interface{}{"roster_id": rid})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		var m map[string]json.RawMessage
+		parseResult(t, res, &m)
+		return m
+	}
+	m := get("r-bd")
+	if string(m["context_source"]) != `"mod"` {
+		t.Errorf("context_source = %s", m["context_source"])
+	}
+	var bd struct {
+		Categories []struct{ Name string } `json:"categories"`
+	}
+	if err := json.Unmarshal(m["context_breakdown"], &bd); err != nil || len(bd.Categories) != 2 || bd.Categories[1].Name != "brand_new" {
+		t.Errorf("breakdown not passed through verbatim: %s (%v)", m["context_breakdown"], err)
+	}
+	for _, rid := range []string{"r-nobd", "r-bad"} {
+		if _, ok := get(rid)["context_breakdown"]; ok {
+			t.Errorf("%s: context_breakdown should be omitted", rid)
+		}
+	}
+}
+
+func TestGetAgentSnapshotBreakdownKeepsChildrenAndEnvelopeKeys(t *testing.T) {
+	ms := openMainStore(t)
+	gs := newMemGaugeStore()
+	ctx := context.Background()
+	lead := `{"source":"engine","window":1000,"categories":[{"name":"messages","tokens":300,"kind":"used","children_source":"transcript","children_measured_at":"2026-11-22T20:00:00Z","children":[{"name":"tool_results","tokens":300,"kind":"used"}]}]}`
+	sub := `{"source":"transcript","method":"transcript-v1","total_basis":"mod","chars_per_token":3.4,"accuracy_pct":1.4,"cc_version":"2.1.320","future_key":true,"window":1000,"total_tokens":10,"categories":[{"name":"tool_results","tokens":10,"kind":"used"}]}`
+	for rid, bd := range map[string]string{"r-lead": lead, "r-sub": sub} {
+		seedRosterEntry(t, ms, rid, "sess-"+rid, "@x", "team-x", "lead")
+		r := rid
+		if err := gs.Upsert(ctx, gauge.GaugeRow{
+			Host: "host-a", SessionID: "sess-" + rid, AgentName: "@x", RosterID: &r,
+			Runtime: "claude_code", ContextSource: gauge.ContextSourceMod,
+			ContextBreakdownJSON: bd, UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for rid, want := range map[string]string{"r-lead": lead, "r-sub": sub} {
+		res, cerr := call(t, ms, gs, "health_getAgentSnapshot", map[string]interface{}{"roster_id": rid})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		var m map[string]json.RawMessage
+		parseResult(t, res, &m)
+		var got, exp interface{}
+		if err := json.Unmarshal(m["context_breakdown"], &got); err != nil {
+			t.Fatalf("%s: %v", rid, err)
+		}
+		_ = json.Unmarshal([]byte(want), &exp)
+		if !reflect.DeepEqual(got, exp) {
+			t.Errorf("%s: breakdown altered:\n got %s\nwant %s", rid, m["context_breakdown"], want)
+		}
+	}
+}
+
+func TestGetAgentSnapshotToolCountsScope(t *testing.T) {
+	ms := openMainStore(t)
+	gs := newMemGaugeStore()
+	ctx := context.Background()
+	for rid, scope := range map[string]string{"r-agent": "agent", "r-host": "host", "r-old": ""} {
+		seedRosterEntry(t, ms, rid, "sess-"+rid, "@x", "team-x", "lead")
+		r := rid
+		counts := `{"Read":3}`
+		if err := gs.Upsert(ctx, gauge.GaugeRow{
+			Host: "host-a", SessionID: "sess-" + rid, AgentName: "@x", RosterID: &r,
+			Runtime: "claude_code", ContextSource: gauge.ContextSourceMod,
+			ToolCallCountsJSON: &counts, ToolCountsScope: scope, UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for rid, want := range map[string]string{"r-agent": `"agent"`, "r-host": `"host"`, "r-old": ""} {
+		res, cerr := call(t, ms, gs, "health_getAgentSnapshot", map[string]interface{}{"roster_id": rid})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		var m map[string]json.RawMessage
+		parseResult(t, res, &m)
+		if got := string(m["tool_counts_scope"]); got != want {
+			t.Errorf("%s: tool_counts_scope = %q want %q", rid, got, want)
+		}
+		if string(m["tool_call_counts_json"]) == "" {
+			t.Errorf("%s: counts dropped", rid)
+		}
+	}
+}
+
+func TestGetAgentSnapshotPendingWhenOnlyRosterExists(t *testing.T) {
+	ms := openMainStore(t)
+	gs := newMemGaugeStore()
+	seedRosterEntry(t, ms, "r-new", "sess-new", "@fresh", "team-x", "teammate")
+	res, cerr := call(t, ms, gs, "health_getAgentSnapshot", map[string]interface{}{"roster_id": "r-new"})
+	if cerr != nil {
+		t.Fatalf("roster-only agent must not 404: %v", cerr)
+	}
+	var m map[string]json.RawMessage
+	parseResult(t, res, &m)
+	if string(m["collector_status"]) != `"pending"` || string(m["agent_name"]) != `"@fresh"` || string(m["session_id"]) != `"sess-new"` {
+		t.Errorf("pending snapshot wrong: %s", res.Content)
+	}
+	if _, ok := m["context_breakdown"]; ok {
+		t.Error("a pending snapshot carries no gauge fields")
+	}
+	if _, cerr := call(t, ms, gs, "health_getAgentSnapshot", map[string]interface{}{"roster_id": "nope"}); cerr == nil {
+		t.Error("an unknown roster_id must still be not-found")
+	}
+}
+
+func seedSessionWithFirstSeen(t *testing.T, ms store.Store, sessID, agentName string, firstSeen time.Time) {
+	t.Helper()
+	if err := ms.UpsertSession(context.Background(), store.Session{
+		SessionID: sessID,
+		AgentName: agentName,
+		Host:      "host-a",
+		FirstSeen: firstSeen,
+		LastSeen:  time.Now().UTC(),
+		Status:    store.SessionStatusActive,
+	}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+}
+
+func listRaw(t *testing.T, ms store.Store, gs gauge.GaugeStore) []map[string]interface{} {
+	t.Helper()
+	result, callErr := call(t, ms, gs, "health_listAgents", map[string]interface{}{})
+	if callErr != nil {
+		t.Fatalf("health_listAgents: %v", callErr)
+	}
+	var views []map[string]interface{}
+	parseResult(t, result, &views)
+	return views
+}
+
+func TestListAgentsSurfacesSessionFirstSeen(t *testing.T) {
+	first := time.Date(2026, 12, 5, 6, 30, 15, 0, time.FixedZone("x", 3600)).UTC()
+	want := first.Format("2006-01-02T15:04:05Z")
+
+	t.Run("gauge row", func(t *testing.T) {
+		ms := openMainStore(t)
+		gs := newMemGaugeStore()
+		rid := "r-1"
+		seedSessionWithFirstSeen(t, ms, "sess-1", "@scout", first)
+		seedRosterEntry(t, ms, "r-1", "sess-1", "@scout", "ops", "teammate")
+		seedGaugeRow(t, gs, "host-a", "sess-1", "@scout", "claude_code", "opus", "ok", &rid, 25.0)
+		views := listRaw(t, ms, gs)
+		if len(views) == 0 || views[0]["session_first_seen"] != want {
+			t.Fatalf("session_first_seen = %v, want %q (views=%v)", views, want, views)
+		}
+	})
+
+	t.Run("roster fallback", func(t *testing.T) {
+		ms := openMainStore(t)
+		gs := newMemGaugeStore()
+		seedSessionWithFirstSeen(t, ms, "sess-2", "@scout", first)
+		seedRosterEntry(t, ms, "r-2", "sess-2", "@scout", "ops", "teammate")
+		views := listRaw(t, ms, gs)
+		if len(views) == 0 {
+			t.Fatal("expected the roster-fallback row")
+		}
+		if views[0]["session_first_seen"] != want {
+			t.Fatalf("roster-fallback session_first_seen = %v, want %q", views[0]["session_first_seen"], want)
+		}
+	})
+
+	t.Run("no session omits the key", func(t *testing.T) {
+		ms := openMainStore(t)
+		gs := newMemGaugeStore()
+		t.Setenv("HOME", t.TempDir())
+		seedGaugeRow(t, gs, "host-a", "sess-3", "@scout", "claude_code", "opus", "ok", nil, 25.0)
+		views := listRaw(t, ms, gs)
+		if len(views) == 0 {
+			t.Fatal("expected a row")
+		}
+		if _, present := views[0]["session_first_seen"]; present {
+			t.Fatalf("session_first_seen present without a session: %v", views[0])
+		}
+	})
 }

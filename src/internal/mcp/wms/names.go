@@ -17,6 +17,7 @@ const (
 	ToolListTags     = "wms_listTags"
 	ToolDefineTag    = "wms_defineTag"
 	ToolRetireTag    = "wms_retireTag"
+	ToolUnretireTag  = "wms_unretireTag"
 	ToolSetPhase     = "wms_setPhase"
 
 	// Tag steward: refine an existing tag value's description (the classification

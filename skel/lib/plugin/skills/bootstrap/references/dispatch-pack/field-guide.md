@@ -75,6 +75,13 @@ Every dispatch brief for parallel work must include: "you are working in
 parallel with @X on Y files — coordinate with them via SendMessage before
 editing shared files."
 
+The brief must also name the lead's address. An Agent Teams teammate
+reaches the lead as `team-lead`; `main` is the address a background
+subagent uses for the main conversation and is rejected for a teammate
+("you are the main conversation"). Leaving it unsaid costs every teammate a
+round trip finding out. See `../implementation-pack/teammate-guide.md`,
+"Reaching the lead".
+
 ## 6. Verify autonomously — the test agent is the human
 
 Before presenting work as done, exercise the system the way a human would.

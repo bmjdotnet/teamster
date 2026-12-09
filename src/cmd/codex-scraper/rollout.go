@@ -39,7 +39,7 @@ type sessionMetaPayload struct {
 	CliVersion     string `json:"cli_version"`
 	AgentRole      string `json:"agent_role"`
 	AgentNickname  string `json:"agent_nickname"`
-	ThreadSource   string `json:"thread_source"` // "user" | "subagent" (0.160.0+)
+	ThreadSource   string `json:"thread_source"` // "user" | "subagent" | "guardian_review" (0.174.0+)
 }
 
 // turnContextPayload carries the model in effect for the turn that follows.

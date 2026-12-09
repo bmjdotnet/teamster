@@ -555,6 +555,10 @@ func hookdSupervisorManaged(cfg config.Config) bool {
 	return cfg.HookdMode == "supervisor"
 }
 
+// supervisorStopComponents is every component supervisorStop stops, in order.
+// The start tests' assertNoRealPorts iterates this same list.
+var supervisorStopComponents = []string{"health-collector", "grafana", "prometheus", "otelcol", "hookd"}
+
 // supervisorStop stops all supervised components. It kills the supervisor
 // process first (which signals its handler to stop children), then stops
 // systemd-managed services through systemd itself, then directly stops
@@ -601,9 +605,8 @@ func supervisorStop(cfg config.Config) error {
 	// reaches an "external"-mode Grafana (e.g. the hub's own shared
 	// instance, per this repo's own CLAUDE.md) exactly as easily.
 	// token-scraper is systemd-managed now, not part of this list.
-	allComponents := []string{"health-collector", "grafana", "prometheus", "otelcol", "hookd"}
 	var errs []string
-	for _, name := range allComponents {
+	for _, name := range supervisorStopComponents {
 		shutdownRequested.Store(name, true)
 		if name == "hookd" {
 			if !hookdSupervisorManaged(cfg) {

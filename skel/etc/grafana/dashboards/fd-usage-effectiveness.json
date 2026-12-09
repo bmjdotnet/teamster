@@ -175,6 +175,21 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "(other)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8F8F8F",
+                  "mode": "fixed"
+                }
+              }
+            ]
           }
         ]
       },
@@ -210,7 +225,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT\n  $__timeGroupAlias(tl.timestamp, $agg),\n  CASE\n    WHEN tl.model LIKE '%fable%' THEN 'Fable'\n    WHEN tl.model LIKE '%opus%' THEN 'Opus'\n    WHEN tl.model LIKE '%sonnet%' THEN 'Sonnet'\n    WHEN tl.model LIKE '%haiku%' THEN 'Haiku'\n    ELSE COALESCE(tl.model,'unknown')\n  END AS metric,\n  ROUND(SUM(tl.cost_usd), 4) AS cost_usd\nFROM token_ledger tl\nWHERE $__timeFilter(tl.timestamp)\n  AND ('${engineer}' = 'All' OR tl.username = '${engineer}')\n  AND ('${team}' = 'All' OR tl.session_id IN (SELECT session_id FROM sessions WHERE team_name = '${team}'))\nGROUP BY 1, metric\nORDER BY 1",
+          "rawSql": "SELECT\n  $__timeGroupAlias(tl.timestamp, $agg),\n  /*ml:tl.model*/CASE\n    WHEN tl.model LIKE '%fable%' THEN 'Fable'\n    WHEN tl.model LIKE '%opus%' THEN 'Opus'\n    WHEN tl.model LIKE '%sonnet%' THEN 'Sonnet'\n    WHEN tl.model LIKE '%haiku%' THEN 'Haiku'\n    WHEN tl.model LIKE '%-codex' THEN 'Codex'\n    WHEN tl.model REGEXP '^gpt-[0-9.]+-[a-z]' THEN CONCAT(UPPER(LEFT(REGEXP_SUBSTR(REGEXP_REPLACE(tl.model, '^gpt-[0-9.]+-', ''), '^[a-z0-9]+'), 1)), SUBSTRING(REGEXP_SUBSTR(REGEXP_REPLACE(tl.model, '^gpt-[0-9.]+-', ''), '^[a-z0-9]+'), 2))\n    WHEN tl.model REGEXP '^gpt-[0-9.]+$' THEN CONCAT('GPT-', SUBSTRING(tl.model, 5))\n    ELSE COALESCE(NULLIF(tl.model, ''), 'unknown')\n  END/*/ml*/ AS metric,\n  ROUND(SUM(tl.cost_usd), 4) AS cost_usd\nFROM token_ledger tl\nWHERE $__timeFilter(tl.timestamp)\n  AND ('${engineer}' = 'All' OR tl.username = '${engineer}')\n  AND ('${team}' = 'All' OR tl.session_id IN (SELECT session_id FROM sessions WHERE team_name = '${team}'))\nGROUP BY 1, metric\nORDER BY 1",
           "refId": "A"
         }
       ],
@@ -400,7 +415,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  CASE\n    WHEN cf.model LIKE '%fable%' THEN 'Fable'\n    WHEN cf.model LIKE '%opus%' THEN 'Opus'\n    WHEN cf.model LIKE '%sonnet%' THEN 'Sonnet'\n    WHEN cf.model LIKE '%haiku%' THEN 'Haiku'\n    ELSE COALESCE(cf.model, 'unknown')\n  END AS model_family,\n  COALESCE(x.tag_value, IF(cf.entity_type = '', '(unallocated)', '(untagged)')) AS work_type,\n  ROUND(SUM(cf.cost_usd * COALESCE(x.w, 1)), 2) AS cost\nFROM cost_facts cf\nLEFT JOIN (\n  SELECT er.entity_type, er.entity_id, t.tag_value,\n         1.0 / COUNT(*) OVER (PARTITION BY er.entity_type, er.entity_id) AS w\n  FROM entity_tags_resolved er\n  JOIN tags t ON t.id = er.tag_id AND t.tag_key = 'work-type'\n) x ON x.entity_type = cf.entity_type AND x.entity_id = cf.entity_id\nWHERE $__timeFilter(cf.timestamp)\nGROUP BY model_family, work_type\nORDER BY model_family, work_type",
+          "rawSql": "SELECT\n  /*ml:cf.model*/CASE\n    WHEN cf.model LIKE '%fable%' THEN 'Fable'\n    WHEN cf.model LIKE '%opus%' THEN 'Opus'\n    WHEN cf.model LIKE '%sonnet%' THEN 'Sonnet'\n    WHEN cf.model LIKE '%haiku%' THEN 'Haiku'\n    WHEN cf.model LIKE '%-codex' THEN 'Codex'\n    WHEN cf.model REGEXP '^gpt-[0-9.]+-[a-z]' THEN CONCAT(UPPER(LEFT(REGEXP_SUBSTR(REGEXP_REPLACE(cf.model, '^gpt-[0-9.]+-', ''), '^[a-z0-9]+'), 1)), SUBSTRING(REGEXP_SUBSTR(REGEXP_REPLACE(cf.model, '^gpt-[0-9.]+-', ''), '^[a-z0-9]+'), 2))\n    WHEN cf.model REGEXP '^gpt-[0-9.]+$' THEN CONCAT('GPT-', SUBSTRING(cf.model, 5))\n    ELSE COALESCE(NULLIF(cf.model, ''), 'unknown')\n  END/*/ml*/ AS model_family,\n  COALESCE(x.tag_value, IF(cf.entity_type = '', '(unallocated)', '(untagged)')) AS work_type,\n  ROUND(SUM(cf.cost_usd * COALESCE(x.w, 1)), 2) AS cost\nFROM cost_facts cf\nLEFT JOIN (\n  SELECT er.entity_type, er.entity_id, t.tag_value,\n         1.0 / COUNT(*) OVER (PARTITION BY er.entity_type, er.entity_id) AS w\n  FROM entity_tags_resolved er\n  JOIN tags t ON t.id = er.tag_id AND t.tag_key = 'work-type'\n) x ON x.entity_type = cf.entity_type AND x.entity_id = cf.entity_id\nWHERE $__timeFilter(cf.timestamp)\nGROUP BY model_family, work_type\nORDER BY model_family, work_type",
           "refId": "A"
         }
       ],
@@ -524,7 +539,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  CASE\n    WHEN cf.model LIKE '%fable%' THEN 'Fable'\n    WHEN cf.model LIKE '%opus%' THEN 'Opus'\n    WHEN cf.model LIKE '%sonnet%' THEN 'Sonnet'\n    WHEN cf.model LIKE '%haiku%' THEN 'Haiku'\n    ELSE COALESCE(cf.model, 'unknown')\n  END AS model_family,\n  COALESCE(x.tag_value, IF(cf.entity_type = '', '(unallocated)', '(untagged)')) AS phase,\n  ROUND(SUM(cf.cost_usd * COALESCE(x.w, 1)), 2) AS cost\nFROM cost_facts cf\nLEFT JOIN (\n  SELECT er.entity_type, er.entity_id, t.tag_value,\n         1.0 / COUNT(*) OVER (PARTITION BY er.entity_type, er.entity_id) AS w\n  FROM entity_tags_resolved er\n  JOIN tags t ON t.id = er.tag_id AND t.tag_key = 'phase'\n) x ON x.entity_type = cf.entity_type AND x.entity_id = cf.entity_id\nWHERE $__timeFilter(cf.timestamp)\nGROUP BY model_family, phase\nORDER BY model_family, phase",
+          "rawSql": "SELECT\n  /*ml:cf.model*/CASE\n    WHEN cf.model LIKE '%fable%' THEN 'Fable'\n    WHEN cf.model LIKE '%opus%' THEN 'Opus'\n    WHEN cf.model LIKE '%sonnet%' THEN 'Sonnet'\n    WHEN cf.model LIKE '%haiku%' THEN 'Haiku'\n    WHEN cf.model LIKE '%-codex' THEN 'Codex'\n    WHEN cf.model REGEXP '^gpt-[0-9.]+-[a-z]' THEN CONCAT(UPPER(LEFT(REGEXP_SUBSTR(REGEXP_REPLACE(cf.model, '^gpt-[0-9.]+-', ''), '^[a-z0-9]+'), 1)), SUBSTRING(REGEXP_SUBSTR(REGEXP_REPLACE(cf.model, '^gpt-[0-9.]+-', ''), '^[a-z0-9]+'), 2))\n    WHEN cf.model REGEXP '^gpt-[0-9.]+$' THEN CONCAT('GPT-', SUBSTRING(cf.model, 5))\n    ELSE COALESCE(NULLIF(cf.model, ''), 'unknown')\n  END/*/ml*/ AS model_family,\n  COALESCE(x.tag_value, IF(cf.entity_type = '', '(unallocated)', '(untagged)')) AS phase,\n  ROUND(SUM(cf.cost_usd * COALESCE(x.w, 1)), 2) AS cost\nFROM cost_facts cf\nLEFT JOIN (\n  SELECT er.entity_type, er.entity_id, t.tag_value,\n         1.0 / COUNT(*) OVER (PARTITION BY er.entity_type, er.entity_id) AS w\n  FROM entity_tags_resolved er\n  JOIN tags t ON t.id = er.tag_id AND t.tag_key = 'phase'\n) x ON x.entity_type = cf.entity_type AND x.entity_id = cf.entity_id\nWHERE $__timeFilter(cf.timestamp)\nGROUP BY model_family, phase\nORDER BY model_family, phase",
           "refId": "A"
         }
       ],
@@ -610,7 +625,38 @@
           },
           "unit": "currencyUSD"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "(other)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8F8F8F",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "(unstamped)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#B8B8B8",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -2092,7 +2138,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  COALESCE(NULLIF(cf.agent_name,''), 'lead') AS agent,\n  (\n    SELECT tl2.model FROM token_ledger tl2\n    WHERE tl2.agent_name = cf.agent_name\n      AND $__timeFilter(tl2.timestamp)\n    GROUP BY tl2.model ORDER BY SUM(tl2.cost_usd) DESC LIMIT 1\n  ) AS model,\n  COUNT(*) AS msgs,\n  ROUND(SUM(cf.cost_usd), 2) AS cost,\n  ROUND(SUM(cf.cost_usd) / NULLIF(COUNT(*), 0), 4) AS `$/msg`,\n  ROUND(AVG(tl.output_tokens), 0) AS `output/msg`,\n  ROUND(AVG(tl.cache_read_tokens), 0) AS `cache_read/msg`\nFROM cost_facts cf\nJOIN token_ledger tl ON tl.message_id = cf.message_id\nWHERE $__timeFilter(cf.timestamp)\n  AND ('${engineer}' = 'All' OR tl.username = '${engineer}')\n  AND ('${team}' = 'All' OR tl.session_id IN (SELECT session_id FROM sessions WHERE team_name = '${team}'))\nGROUP BY cf.agent_name\nORDER BY cost DESC\nLIMIT 20",
+          "rawSql": "SELECT\n  COALESCE(NULLIF(cf.agent_name,''), 'lead') AS agent,\n  (\n    SELECT /*ml:tl2.model*/CASE\n    WHEN tl2.model LIKE '%fable%' THEN 'Fable'\n    WHEN tl2.model LIKE '%opus%' THEN 'Opus'\n    WHEN tl2.model LIKE '%sonnet%' THEN 'Sonnet'\n    WHEN tl2.model LIKE '%haiku%' THEN 'Haiku'\n    WHEN tl2.model LIKE '%-codex' THEN 'Codex'\n    WHEN tl2.model REGEXP '^gpt-[0-9.]+-[a-z]' THEN CONCAT(UPPER(LEFT(REGEXP_SUBSTR(REGEXP_REPLACE(tl2.model, '^gpt-[0-9.]+-', ''), '^[a-z0-9]+'), 1)), SUBSTRING(REGEXP_SUBSTR(REGEXP_REPLACE(tl2.model, '^gpt-[0-9.]+-', ''), '^[a-z0-9]+'), 2))\n    WHEN tl2.model REGEXP '^gpt-[0-9.]+$' THEN CONCAT('GPT-', SUBSTRING(tl2.model, 5))\n    ELSE COALESCE(NULLIF(tl2.model, ''), 'unknown')\n  END/*/ml*/ FROM token_ledger tl2\n    WHERE tl2.agent_name = cf.agent_name\n      AND $__timeFilter(tl2.timestamp)\n    GROUP BY 1 ORDER BY SUM(tl2.cost_usd) DESC LIMIT 1\n  ) AS model,\n  COUNT(*) AS msgs,\n  ROUND(SUM(cf.cost_usd), 2) AS cost,\n  ROUND(SUM(cf.cost_usd) / NULLIF(COUNT(*), 0), 4) AS `$/msg`,\n  ROUND(AVG(tl.output_tokens), 0) AS `output/msg`,\n  ROUND(AVG(tl.cache_read_tokens), 0) AS `cache_read/msg`\nFROM cost_facts cf\nJOIN token_ledger tl ON tl.message_id = cf.message_id\nWHERE $__timeFilter(cf.timestamp)\n  AND ('${engineer}' = 'All' OR tl.username = '${engineer}')\n  AND ('${team}' = 'All' OR tl.session_id IN (SELECT session_id FROM sessions WHERE team_name = '${team}'))\nGROUP BY cf.agent_name\nORDER BY cost DESC\nLIMIT 20",
           "refId": "A"
         }
       ],

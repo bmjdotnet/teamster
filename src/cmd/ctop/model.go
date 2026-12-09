@@ -37,8 +37,22 @@ type alertsResultMsg struct {
 	err  error
 }
 
+// agentHistoryMsg is the hub's answer to `f`'s history fetch for one pinned
+// agent (key identifies the pin it was requested for).
+type agentHistoryMsg struct {
+	key  string
+	recs []render.Record
+	err  error
+}
+
 type snapshotResultMsg struct {
 	snap     *Snapshot
+	rosterID string
+	err      error
+}
+
+type mailResultMsg struct {
+	mail     *AgentMail
 	rosterID string
 	err      error
 }
@@ -60,6 +74,7 @@ type model struct {
 
 	agents   agentsModel
 	detail   detailModel
+	mail     mailModel
 	activity activityModel
 	fleet    fleetModel
 
@@ -147,6 +162,21 @@ func (m model) fetchAlertsCmd() tea.Cmd {
 	}
 }
 
+// agentHistoryCmd fetches the pinned agent's history from the hub; nil when
+// there is no hub client (tests, or a model not yet wired).
+func (m model) agentHistoryCmd(f agentFilter) tea.Cmd {
+	client := m.client
+	if client == nil || !f.active {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		recs, err := client.AgentHistory(ctx, f.root, f.name, f.agentID, agentHistoryLimit)
+		return agentHistoryMsg{key: f.key(), recs: recs, err: err}
+	}
+}
+
 func (m model) fetchSnapshotCmd(rosterID string) tea.Cmd {
 	client := m.client
 	return func() tea.Msg {
@@ -157,12 +187,25 @@ func (m model) fetchSnapshotCmd(rosterID string) tea.Cmd {
 	}
 }
 
+func (m model) fetchMailCmd(rosterID string) tea.Cmd {
+	client := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		am, err := client.AgentMail(ctx, rosterID)
+		return mailResultMsg{mail: am, rosterID: rosterID, err: err}
+	}
+}
+
 // pollCmd fetches agents + alerts (+ the live snapshot if something is
 // selected), each as its own concurrent Cmd (tea.Batch).
 func (m model) pollCmd() tea.Cmd {
 	cmds := []tea.Cmd{m.fetchAgentsCmd(), m.fetchAlertsCmd()}
 	if m.detail.rosterID != "" {
 		cmds = append(cmds, m.fetchSnapshotCmd(m.detail.rosterID))
+	}
+	if m.fleet.mailOpen && m.mail.rosterID != "" {
+		cmds = append(cmds, m.fetchMailCmd(m.mail.rosterID))
 	}
 	return tea.Batch(cmds...)
 }
@@ -190,7 +233,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.team != "" {
 				rows = filterByTeam(rows, m.team)
 			}
+			m.agents.lineageRows = msg.rows
 			m.agents.setRows(rows)
+			m.activity.setLineage(m.agents.lin)
 			m.recordCostSample()
 			if sel, ok := m.agents.current(); ok && m.agents.selected == sel.SelectionKey() {
 				m.detail.selectedRow = &sel
@@ -204,16 +249,35 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case agentHistoryMsg:
+		// A late answer for a pin that was cleared or moved is dropped.
+		if f := m.activity.agentFilter; f.active && f.key() == msg.key {
+			m.activity.historyLoading = false
+			if msg.err != nil {
+				m.activity.historyErr = true
+			} else {
+				m.activity.historyErr = false
+				m.activity.mergeHistory(msg.recs)
+			}
+		}
+		return m, nil
+
 	case snapshotResultMsg:
 		if msg.rosterID == m.detail.rosterID {
 			m.detail.setSnapshot(msg.snap, msg.err)
 		}
 		return m, nil
 
+	case mailResultMsg:
+		if m.fleet.mailOpen && msg.rosterID == m.mail.rosterID {
+			m.mail.setMail(msg.mail, msg.err)
+		}
+		return m, nil
+
 	case activityEventMsg:
-		m.activity.selectedName = m.currentSelectedAgentName()
-		m.activity.append(render.Record(msg))
-		m.agents.recordActivity(render.Record(msg))
+		rec := sanitizeRecord(render.Record(msg))
+		m.activity.append(rec)
+		m.agents.recordActivity(rec)
 		return m, m.waitEventCmd()
 
 	case sseStateMsg:
@@ -226,6 +290,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// out (or the ticking LAST label it's shown next to) stays honest
 		// second-by-second instead of lagging up to a full poll interval.
 		m.agents.recomputeRows()
+		m.activity.setLineage(m.agents.lin)
 		return m, displayTickCmd()
 
 	}
@@ -388,23 +453,20 @@ func (m model) View() string {
 	return rendered
 }
 
+// statusSeg is one status-bar segment; segments with the lowest keep value are
+// dropped first when the bar would not fit the terminal width.
+type statusSeg struct {
+	text string
+	keep int
+}
+
 func (m model) statusBar() string {
 	sseDot := lipgloss.NewStyle().Foreground(tui.ColorError).Render("○")
 	if m.sseConnected {
 		sseDot = lipgloss.NewStyle().Foreground(tui.ColorSuccess).Render("◉")
 	}
 
-	visible, active, closed := m.agents.visibleAgentCounts()
-
-	warn, crit := 0, 0
-	for _, a := range m.detail.alerts {
-		switch a.PressureLevel {
-		case "warning":
-			warn++
-		case "critical":
-			crit++
-		}
-	}
+	visible, active, _ := m.agents.visibleAgentCounts()
 
 	pollState := "poll ✓"
 	if m.lastPollErr != nil {
@@ -420,18 +482,44 @@ func (m model) statusBar() string {
 		burnLabel = fmt.Sprintf("$%.2f/hr", rate)
 	}
 
-	parts := []string{
-		"hub " + m.server,
-		"sse " + sseDot,
-		fmt.Sprintf("%d visible · %d active · %d closed", visible, active, closed),
-		fmt.Sprintf("%d WARN %d CRIT", warn, crit),
-		burnLabel,
-		"sort:" + m.agents.sort.label(),
-		pollState,
-		"q quit · ? help",
-		time.Now().Format("15:04:05"),
+	pollKeep := 5 // a healthy poll is the first thing to give up at 80 columns
+	if m.lastPollErr != nil {
+		pollKeep = 9
+	}
+	segs := []statusSeg{
+		{"hub " + m.server, 1},
+		{"sse " + sseDot, 6},
+		{fmt.Sprintf("%d visible · %d active", visible, active), 7},
+		{burnLabel, 4},
+		{"sort:" + m.agents.sort.label(), 3},
+		{pollState, pollKeep},
+		{"d detail", 10},
+		{"m mail", 6}, // first hint to go when the bar is tight, after the poll state
+		{"f filter · q quit · ? help", 10},
+		{time.Now().Format("15:04:05"), 2},
+	}
+	if m.activity.agentFilter.active {
+		// Where the filter shows: right before the key hints, never dropped
+		// before them.
+		f := lipgloss.NewStyle().Foreground(tui.ColorAccent).Bold(true).Render("filter " + ellipsize(m.activity.agentFilter.name, 14))
+		segs = append(segs[:6], append([]statusSeg{{f, 9}}, segs[6:]...)...)
 	}
 	sep := lipgloss.NewStyle().Foreground(tui.ColorDim).Render(" · ")
-	bar := " " + strings.Join(parts, sep)
-	return lipgloss.NewStyle().Background(tui.ColorHighBg).Foreground(tui.ColorText).Width(m.width).Render(padTrunc(bar, m.width))
+	build := func() string {
+		parts := make([]string, len(segs))
+		for i, s := range segs {
+			parts[i] = s.text
+		}
+		return " " + strings.Join(parts, sep)
+	}
+	for len(segs) > 1 && lipgloss.Width(build()) > m.width {
+		lowest := 0
+		for i, s := range segs {
+			if s.keep < segs[lowest].keep {
+				lowest = i
+			}
+		}
+		segs = append(segs[:lowest], segs[lowest+1:]...)
+	}
+	return lipgloss.NewStyle().Background(tui.ColorHighBg).Foreground(tui.ColorText).Width(m.width).Render(padTrunc(build(), m.width))
 }

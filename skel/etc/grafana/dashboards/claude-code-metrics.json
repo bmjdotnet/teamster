@@ -1221,8 +1221,8 @@
             "uid": "teamster-prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(increase(claude_code_cost_usage_USD_total{organization_id=~\"$organization\", user_email=~\"$user\", model=~\"$model\"}[$__range])) by (model)",
-          "legendFormat": "{{model}}",
+          "expr": "sum by (ml) (label_replace(label_replace(label_replace(label_replace(increase(claude_code_cost_usage_USD_total{organization_id=~\"$organization\", user_email=~\"$user\", model=~\"$model\"}[$__range]), \"ml\", \"$1\", \"model\", \"(.*)\"), \"ml\", \"$1\", \"ml\", \".*(fable|opus|sonnet|haiku).*\"), \"ml\", \"codex\", \"ml\", \"gpt-.*-codex\"), \"ml\", \"$1\", \"ml\", \"gpt-[0-9.]+-([a-z][a-z0-9]*).*\"))",
+          "legendFormat": "{{ml}}",
           "range": true,
           "refId": "A"
         }
@@ -1574,8 +1574,8 @@
             "uid": "teamster-prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(rate(claude_code_cost_usage_USD_total{organization_id=~\"$organization\", user_email=~\"$user\", model=~\"$model\"}[$__rate_interval])) by (model) * 3600",
-          "legendFormat": "{{model}}",
+          "expr": "sum by (ml) (label_replace(label_replace(label_replace(label_replace(rate(claude_code_cost_usage_USD_total{organization_id=~\"$organization\", user_email=~\"$user\", model=~\"$model\"}[$__rate_interval]), \"ml\", \"$1\", \"model\", \"(.*)\"), \"ml\", \"$1\", \"ml\", \".*(fable|opus|sonnet|haiku).*\"), \"ml\", \"codex\", \"ml\", \"gpt-.*-codex\"), \"ml\", \"$1\", \"ml\", \"gpt-[0-9.]+-([a-z][a-z0-9]*).*\")) * 3600",
+          "legendFormat": "{{ml}}",
           "range": true,
           "refId": "A"
         }
@@ -1829,8 +1829,8 @@
             "uid": "teamster-prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(rate(claude_code_token_usage_tokens_total{organization_id=~\"$organization\", user_email=~\"$user\", model=~\"$model\"}[$__rate_interval])) by (model)",
-          "legendFormat": "{{model}}",
+          "expr": "sum by (ml) (label_replace(label_replace(label_replace(label_replace(rate(claude_code_token_usage_tokens_total{organization_id=~\"$organization\", user_email=~\"$user\", model=~\"$model\"}[$__rate_interval]), \"ml\", \"$1\", \"model\", \"(.*)\"), \"ml\", \"$1\", \"ml\", \".*(fable|opus|sonnet|haiku).*\"), \"ml\", \"codex\", \"ml\", \"gpt-.*-codex\"), \"ml\", \"$1\", \"ml\", \"gpt-[0-9.]+-([a-z][a-z0-9]*).*\"))",
+          "legendFormat": "{{ml}}",
           "range": true,
           "refId": "A"
         }

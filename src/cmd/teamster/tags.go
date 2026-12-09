@@ -29,6 +29,10 @@ func runTags(args []string) int {
 		return runTagsAddValue(args[1:])
 	case "retire":
 		return runTagsRetire(args[1:])
+	case "required":
+		return runTagsRequired(args[1:])
+	case "unretire":
+		return runTagsUnretire(args[1:])
 	case "retire-value":
 		return runTagsRetireValue(args[1:])
 	case "delete":
@@ -52,7 +56,9 @@ subcommands:
   list                        list all tag keys (or values with --key)
   add-key <key>               add a new tag key to the vocabulary
   add-value <key>:<value>     add a new value to an existing key
-  retire <key>                demote a key from the seed vocabulary (non-destructive)
+  retire <key>                retire a key (non-destructive; restore with unretire)
+  required <key> on|off       set whether work units must carry this key (same as t in the tag editor)
+  unretire <key>              restore a retired key (also clears individually retired values)
   retire-value <key>:<value>  retire a specific value (hides it from list by default)
   delete <key>                DELETE a key and all its values (destructive, cascades to entity bindings)
   delete-value <key>:<value>  DELETE a specific value (destructive, cascades to entity bindings)
@@ -68,7 +74,7 @@ flags (add-value):
 
 flags (list):
   --key <key>                       show values for a specific key
-  --show-retired                    include retired values in output`
+  --show-retired                    include retired keys and values in output`
 
 // resolveStoreDSN reads $TEAMSTER_STORE_DSN, falling back to teamster.yaml
 // via config.Load so the CLI works without the env var in the user's shell
@@ -101,7 +107,7 @@ func openTagsDB() (store.Store, error) {
 func runTagsList(args []string) int {
 	fs := flag.NewFlagSet("teamster tags list", flag.ContinueOnError)
 	key := fs.String("key", "", "show values for a specific key")
-	showRetired := fs.Bool("show-retired", false, "include retired values in output")
+	showRetired := fs.Bool("show-retired", false, "include retired keys and values in output")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -342,7 +348,90 @@ func runTagsRetire(args []string) int {
 		fmt.Fprintf(os.Stderr, "tags retire: %v\n", err)
 		return 1
 	}
-	fmt.Printf("Retired key %q (%d values demoted, %d entity bindings preserved)\n",
+	fmt.Printf("Retired key %q (%d values retired, %d entity bindings preserved)\n",
+		key, valueCount, bindingCount)
+	fmt.Printf("It is now hidden from `teamster tags list`; show it with --show-retired, restore it with `teamster tags unretire %s`.\n", key)
+	return 0
+}
+
+// requiredStore is the slice of the store applyTagRequired needs.
+type requiredStore interface {
+	TagKeys(ctx context.Context) ([]wms.TagKeySummary, error)
+	SetTagRequired(ctx context.Context, key string, required bool) error
+}
+
+// applyTagRequired checks that key exists, then flips its required flag. An
+// unknown key is a store.ErrNotFound (SetTagRequired alone would silently
+// update zero rows). Clearing required on an engine-managed key is refused by the
+// store itself, so every surface shares one rule and one message.
+func applyTagRequired(ctx context.Context, s requiredStore, key string, on bool) error {
+	keys, err := s.TagKeys(ctx)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if k.Key == key {
+			return s.SetTagRequired(ctx, key, on)
+		}
+	}
+	return store.NotFound("tags required", "tag key", key)
+}
+
+func runTagsRequired(args []string) int {
+	if len(args) != 2 || (args[1] != "on" && args[1] != "off") {
+		fmt.Fprintln(os.Stderr, "usage: teamster tags required <key> on|off")
+		return 2
+	}
+	key, on := args[0], args[1] == "on"
+
+	s, err := openTagsDB()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tags required: %v\n", err)
+		return 1
+	}
+	defer s.Close() //nolint:errcheck
+
+	if err := applyTagRequired(context.Background(), s, key, on); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			fmt.Fprintf(os.Stderr, "tags required: key %q does not exist\n", key)
+		} else {
+			fmt.Fprintf(os.Stderr, "tags required: %v\n", err)
+		}
+		return 1
+	}
+	if on {
+		fmt.Printf("Key %q is now required\n", key)
+	} else {
+		fmt.Printf("Key %q is no longer required\n", key)
+	}
+	return 0
+}
+
+func runTagsUnretire(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: teamster tags unretire <key>")
+		return 2
+	}
+	key := args[0]
+
+	s, err := openTagsDB()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tags unretire: %v\n", err)
+		return 1
+	}
+	defer s.Close() //nolint:errcheck
+
+	ctx := context.Background()
+
+	values, _ := s.TagValues(ctx, key)
+	valueCount := len(values)
+	bindingCount, _ := s.TagBindingCount(ctx, key)
+
+	if err := s.UnretireTag(ctx, key); err != nil {
+		fmt.Fprintf(os.Stderr, "tags unretire: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Restored key %q (%d values restored, %d entity bindings preserved)\n",
 		key, valueCount, bindingCount)
 	return 0
 }

@@ -88,6 +88,9 @@ Before you begin a WorkUnit (or dispatch a subagent for it):
    `mcp__wms__wms_createWorkUnit(outcomeID=<outcome>, ...,
    tags={<every key the manifest lists under requiredLifecycle and required,
    with valid values>})` if it doesn't exist yet (decompose, per above).
+   A lifecycle value the operator named as an Outcome tag (e.g.
+   `component:<x>`) goes here on each WorkUnit, not on the Outcome
+   (session-protocol Step 7d).
    Call `wms_listTags` and follow the manifest's role groups rather than
    assuming a fixed layout: which keys sit under `requiredLifecycle` (e.g.
    `phase`, `work-type`) versus `required` (e.g. `product`) is the
@@ -99,7 +102,7 @@ Before you begin a WorkUnit (or dispatch a subagent for it):
    WorkUnit-level required keys, not Outcome context.) Applying required
    tags at creation, not after, is what keeps the cost-by-work-type trail
    honest; deferring them is the most common way the trail ends up patchy.
-2. **Claim it** — `mcp__wms__wms_claimWorkUnit('<this WU id>')`. This is the
+2. **Claim it** — `mcp__wms__wms_claimWorkUnit(id=<this WU id>)`. This is the
    **preferred** path: in one call it sets status to `active` atomically and
    requests the **cost-bearing** focus interval (session-protocol Step 8's
    table) alongside it — not just a `reportActivity` narration. The interval

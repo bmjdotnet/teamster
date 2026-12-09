@@ -21,7 +21,7 @@ for remote installs. The payload-mapping logic below is a direct port of
 that prototype; only the language changed.
 
 Registered via codexconfig.TeamsterHookSpecs (src/internal/codexconfig)
-for SessionStart/PreToolUse/PostToolUse, alongside the matching
+for SessionStart/PreToolUse/PostToolUse/UserPromptSubmit/Stop, alongside the matching
 [hooks.state] trust blocks the installer writes — a hook with no trust
 entry is silently never invoked, not an error this script can detect.
 
@@ -38,18 +38,19 @@ Reliability contract (non-negotiable, matches teamster.py and the Go hook
 client): exit 0 in every case, including an unexpected exception — hooks
 run synchronously, so a hung or crashing hook stalls every `codex`
 invocation on the host. 2-second HTTP timeout. Every error is logged to
-~/teamster/var/hook-errors.log (the same file teamster.py logs to) and
+<basedir>/var/hook-errors.log (the same file teamster.py logs to) and
 swallowed, never surfaced to Codex.
 
-Not implemented: echoing hookd's additionalContext back as hook stdout.
-hookd puts the focus nudge, pressure nudge and queued WMS warnings in the
-JSON response body of PreToolUse (and UserPromptSubmit, which this client
-is not registered for). This client discards that body, so none of those
-warnings reach a Codex agent; agents must call wms_setFocus after claiming
-rather than wait for a nudge. Whether Codex consumes a JSON stdout payload
-from a PreToolUse hook the way Claude Code does is unverified (checked
-only at 0.137.0), and an unexpected stdout shape risks interfering with
-`codex exec`. See "Hook output" in docs/specs/CODEX-INSTALL.md.
+Hook output (verified on Codex 0.159.3 and 0.167.0): hookd's JSON response
+is read (4 KiB cap) and echoed back to Codex on exactly two events:
+  - PostToolUse: a non-empty `additionalContext` is printed as
+    {"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":...}},
+    which Codex puts in the model's context at the next tool boundary.
+  - Stop: `decision == "block"` is printed as {"decision":"block","reason":...},
+    which makes Codex continue the turn with the reason as a new prompt.
+Every other event prints nothing. PreToolUse and UserPromptSubmit injection
+is schema-documented only, so it is deliberately not echoed. See "Hook
+output" in docs/specs/CODEX-INSTALL.md.
 """
 from __future__ import annotations
 import json
@@ -64,11 +65,12 @@ import urllib.request
 # script's own directory to sys.path[0] when run directly, so this import
 # resolves without any path manipulation, exactly like importing a
 # same-directory module normally would.
-from teamster import _log_error, _redact_event  # noqa: E402
+from teamster import (_basedir, _log_error, _redact_event,  # noqa: E402
+                      _remote_config, _remote_str)
 
 
 def _hookd_port_from_yaml(path):
-    """Extract hookd.port from ~/teamster/etc/teamster.yaml without a YAML
+    """Extract hookd.port from <basedir>/etc/teamster.yaml without a YAML
     parser — this client stays pure stdlib, and PyYAML is a third-party
     dependency neither this file nor teamster.py may take on. Only
     understands the one shape this field needs: a top-level, unindented
@@ -109,7 +111,7 @@ def _resolve_host_and_url():
     literally call config.LoadFile()'s gopkg.in/yaml.v3 parser. Precedence
     matches Go's Default()-then-Load(): compute the hub-local defaults
     (hostname + the hardcoded 9125 hookd port, exactly like
-    internal/config.Default()), overlay ~/teamster/etc/teamster.yaml's
+    internal/config.Default()), overlay <basedir>/etc/teamster.yaml's
     hookd.port if present, then let TEAMSTER_HOST/TEAMSTER_HOOK_SERVER_URL
     env vars win outright if set (yaml < env, same precedence Go's Load()
     documents).
@@ -133,23 +135,62 @@ def _resolve_host_and_url():
     in whatever shell launched codex.
     """
     hostname = socket.gethostname()
-    host = os.environ.get("TEAMSTER_HOST") or hostname
+    remote = _remote_config()
+    host = os.environ.get("TEAMSTER_HOST") or _remote_str(remote, "host") or hostname
 
     port = 9125
-    yaml_path = os.path.join(os.path.expanduser("~"), "teamster", "etc", "teamster.yaml")
+    yaml_path = os.path.join(_basedir(), "etc", "teamster.yaml")
     yaml_port = _hookd_port_from_yaml(yaml_path)
     if yaml_port:
         port = yaml_port
 
-    url = os.environ.get("TEAMSTER_HOOK_SERVER_URL") or f"http://{hostname}:{port}/event"
+    url = (os.environ.get("TEAMSTER_HOOK_SERVER_URL")
+           or _remote_str(remote, "hub_url")
+           or f"http://{hostname}:{port}/event")
     return host, url
+
+
+_MAX_RESPONSE = 4096
+
+
+def _compact(obj):
+    """Compact JSON matching Go's json.Marshal (sorted keys, HTML and
+    U+2028/U+2029 escaped), so Codex sees the same bytes Claude Code does."""
+    s = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    for ch, esc in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"),
+                    ("\u2028", "\\u2028"), ("\u2029", "\\u2029")):
+        s = s.replace(ch, esc)
+    return s
+
+
+def _hook_output(event_name, reply):
+    """Map hookd's JSON response to the stdout Codex consumes, or "" for
+    nothing. Never raises: a malformed or oversized reply is just no output."""
+    try:
+        resp = json.loads(reply)
+    except Exception:
+        return ""
+    if not isinstance(resp, dict):
+        return ""
+    if event_name == "PostToolUse":
+        ctx = resp.get("additionalContext")
+        if isinstance(ctx, str) and ctx:
+            return _compact({"hookSpecificOutput": {
+                "hookEventName": "PostToolUse", "additionalContext": ctx}})
+    elif event_name == "Stop":
+        reason = resp.get("reason")
+        if resp.get("decision") == "block" and isinstance(reason, str) and reason:
+            return _compact({"decision": "block", "reason": reason})
+    return ""
 
 
 def main():
     host, url = _resolve_host_and_url()
 
     try:
-        raw = sys.stdin.read()
+        if sys.stdin is None:
+            return
+        raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
         if not raw.strip():
             return
         event = json.loads(raw)
@@ -158,6 +199,11 @@ def main():
         return
 
     event.setdefault("_host", host)
+    event["_runtime"] = "codex"
+    # Capability marker: hookd only answers a Stop with decision:block when the
+    # client declares it honours one.
+    if event.get("hook_event_name") == "Stop":
+        event["_stop_block"] = 1
 
     # Codex sends "model" on every hook event already (unlike Claude Code,
     # whose payload carries no model field at all) — just copy it over,
@@ -190,7 +236,13 @@ def main():
     req = urllib.request.Request(url, data=body, method="POST",
                                  headers={"Content-Type": "application/json"})
     try:
-        urllib.request.urlopen(req, timeout=2)
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            reply = resp.read(_MAX_RESPONSE)
+        out = _hook_output(event.get("hook_event_name"), reply)
+        if out:
+            if sys.stdout is not None:
+                sys.stdout.buffer.write(out.encode("utf-8"))
+                sys.stdout.buffer.flush()
     except urllib.error.HTTPError as e:
         _log_error(host, url, "HTTPError",
                    f"event={event.get('hook_event_name')!r}: {e}",

@@ -1,0 +1,12 @@
+ agent     @lead                  model     fable-5-2              liveness  ● live                 
+ relation  lead                   runtime   claude_code            pressure  ok                     
+ roster    —                      host      chunk                  collector fresh                  
+ session   70ed6005-306b-4c11-9…  parent    06a8f6be-8a46-4b3d-8…  cost      $0.06 · $12 session    
+ tokens    6 in · 973 out         tools     130 calls              team      #transcriber           
+ focus     Phase 2 transcript breakdown                                                             
+                                                                                                    
+ no snapshot: agent has no roster binding                                                           
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    

@@ -266,6 +266,25 @@ func SelectRate(rates []ModelRate, runtime, model string, at time.Time) (ModelRa
 	return ModelRate{}, NotFound("ResolveRate", "model_rate", runtime+"/"+model)
 }
 
+// PrefixMatch reports whether key is a prefix of model that ends at a
+// name-segment boundary: model equals key, or the next character is one of
+// '-', '@', ':' or '['. A plain string prefix would let claude-fable-5-2 claim
+// the dated name claude-fable-5-20260801. The Go embedded tables and both
+// Python scrapers apply the same rule.
+func PrefixMatch(model, key string) bool {
+	if !strings.HasPrefix(model, key) {
+		return false
+	}
+	if len(model) == len(key) {
+		return true
+	}
+	switch model[len(key)] {
+	case '-', '@', ':', '[':
+		return true
+	}
+	return false
+}
+
 func selectInVariant(live []ModelRate, model, variant string) (ModelRate, bool) {
 	var prefix, class *ModelRate
 	for i := range live {
@@ -279,7 +298,7 @@ func selectInVariant(live []ModelRate, model, variant string) (ModelRate, bool) 
 				return *r, true
 			}
 		case RateMatchPrefix:
-			if strings.HasPrefix(model, r.ModelKey) && (prefix == nil || len(r.ModelKey) > len(prefix.ModelKey)) {
+			if PrefixMatch(model, r.ModelKey) && (prefix == nil || len(r.ModelKey) > len(prefix.ModelKey)) {
 				prefix = r
 			}
 		case RateMatchClass:

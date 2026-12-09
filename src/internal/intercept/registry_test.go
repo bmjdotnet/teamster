@@ -4,6 +4,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/bmjdotnet/teamster/internal/toolgrants"
 )
 
 // fixtureYAML is a small config exercising every match/render code path
@@ -413,79 +415,9 @@ func TestEmbeddedConfigMatchesSkelSource(t *testing.T) {
 }
 
 // allTeamsterMCPTools is the full mcp__<server>__<tool> wire-name list for
-// Teamster's four native MCP servers, kept as string literals rather than
-// importing internal/mcp/wms (which pulls in internal/store and
-// internal/wms) so this test stays fast and dependency-free. Cross-check
-// against each server's tool switch (internal/mcp/{wms,activity,roster,
-// health}) when a tool is added, renamed, or removed.
-var allTeamsterMCPTools = []string{
-	// WMS (42)
-	"mcp__wms__wms_addDependency",
-	"mcp__wms__wms_addOutcomeParent",
-	"mcp__wms__wms_addRelation",
-	"mcp__wms__wms_assignWorkUnit",
-	"mcp__wms__wms_claimWorkUnit",
-	"mcp__wms__wms_classifyEntity",
-	"mcp__wms__wms_createOutcome",
-	"mcp__wms__wms_createWorkUnit",
-	"mcp__wms__wms_defineTag",
-	"mcp__wms__wms_deliverResult",
-	"mcp__wms__wms_describeTag",
-	"mcp__wms__wms_getEntityTags",
-	"mcp__wms__wms_getFocus",
-	"mcp__wms__wms_getHistory",
-	"mcp__wms__wms_getOutcome",
-	"mcp__wms__wms_getTimeline",
-	"mcp__wms__wms_getWorkUnit",
-	"mcp__wms__wms_listBlockers",
-	"mcp__wms__wms_listDeliverables",
-	"mcp__wms__wms_listDependents",
-	"mcp__wms__wms_listOutcomes",
-	"mcp__wms__wms_listRelated",
-	"mcp__wms__wms_listRelationKinds",
-	"mcp__wms__wms_listRelations",
-	"mcp__wms__wms_listTags",
-	"mcp__wms__wms_listWorkUnits",
-	"mcp__wms__wms_removeDependency",
-	"mcp__wms__wms_removeOutcomeParent",
-	"mcp__wms__wms_removeRelation",
-	"mcp__wms__wms_renameOutcome",
-	"mcp__wms__wms_renameWorkUnit",
-	"mcp__wms__wms_retireTag",
-	"mcp__wms__wms_rollbackTags",
-	"mcp__wms__wms_search",
-	"mcp__wms__wms_setFocus",
-	"mcp__wms__wms_setPhase",
-	"mcp__wms__wms_snapshotEntityTags",
-	"mcp__wms__wms_tagEntity",
-	"mcp__wms__wms_untagEntity",
-	"mcp__wms__wms_updateOutcomeStatus",
-	"mcp__wms__wms_updateStatus",
-	"mcp__wms__wms_updateWorkUnitStatus",
-
-	// Activity (4)
-	"mcp__activity__reportActivity",
-	"mcp__activity__setOverallIntent",
-	"mcp__activity__completeActivity",
-	"mcp__activity__setMode",
-
-	// Roster (7)
-	"mcp__roster__roster_listAgents",
-	"mcp__roster__roster_getAgent",
-	"mcp__roster__roster_resolveId",
-	"mcp__roster__registerPeer",
-	"mcp__roster__verifyToken",
-	"mcp__roster__roster_bindSession",
-	"mcp__roster__getRosterEntry",
-
-	// Health (4) — covered by a namespace-level blanket suppress rather
-	// than per-method rules; Match() still returns a non-nil (Suppress:
-	// true) Result for these, which is what this test checks.
-	"mcp__health__health_listAgents",
-	"mcp__health__health_getAgentSnapshot",
-	"mcp__health__health_getTeamSummary",
-	"mcp__health__health_getPressureAlerts",
-}
+// Teamster's five native MCP servers; it lives in internal/toolgrants, the
+// one declared source the grant-matrix tests also use.
+var allTeamsterMCPTools = toolgrants.AllMCPTools
 
 // hasExplicitInterceptorCoverage reports whether toolName is handled by a
 // specific rule, or by an explicit namespace-level suppress/display — as

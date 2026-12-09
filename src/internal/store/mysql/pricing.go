@@ -54,6 +54,21 @@ func seedEmbeddedFallbackSentinels(ctx context.Context, db *sql.DB) error {
 	return insertSeedRates(ctx, db, store.EmbeddedFallbackSentinelsV1())
 }
 
+// seedModelPricingV2 applies the frozen 2026-12 delta: close the v73
+// claude-sonnet-5-5 row at the correction instant (only while still open and
+// older, so a re-run is a no-op), then INSERT IGNORE the delta rows.
+func seedModelPricingV2(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx,
+		`UPDATE model_pricing SET valid_to = ?
+		  WHERE runtime = ? AND match_kind = ? AND model_key = 'claude-sonnet-5-5' AND variant = ?
+		    AND valid_to IS NULL AND valid_from < ?`,
+		store.ModelPricingV2CorrectionAt, store.RateRuntimeClaudeCode, store.RateMatchPrefix, store.RateVariantBase,
+		store.ModelPricingV2CorrectionAt); err != nil {
+		return fmt.Errorf("close sonnet-5-5 rate: %w", err)
+	}
+	return insertSeedRates(ctx, db, store.ModelPricingSeedV2())
+}
+
 func insertSeedRates(ctx context.Context, db *sql.DB, seed []store.ModelRate) error {
 	for _, raw := range seed {
 		r, err := store.NormalizeModelRate(raw)

@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bmjdotnet/teamster/internal/agenthealth/gauge"
+	"github.com/bmjdotnet/teamster/internal/store"
 )
 
 func TestContextWindowForModel(t *testing.T) {
@@ -61,70 +63,6 @@ func writeSidecarTranscript(t *testing.T, home, sessionID, agentID string, meta 
 	return jsonlPath
 }
 
-func TestFindTeammateTranscript_MatchesByName(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	writeSidecarTranscript(t, home, "sess-1", "acollector1", agentSidecar{
-		Name: "collector", TaskKind: taskKindTeammate, Model: "sonnet",
-	}, nil)
-
-	path, meta, err := findTeammateTranscript("sess-1", "@collector", "")
-	if err != nil {
-		t.Fatalf("findTeammateTranscript: %v", err)
-	}
-	if filepath.Base(path) != "agent-acollector1.jsonl" {
-		t.Errorf("path = %q, want agent-acollector1.jsonl", path)
-	}
-	if meta.Model != "sonnet" {
-		t.Errorf("meta.Model = %q, want sonnet", meta.Model)
-	}
-}
-
-func TestFindTeammateTranscript_SkipsNonTeammateTaskKind(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	// An Agent-tool subagent sharing the same subagents/ dir and coincidentally
-	// the same name — must NOT be matched (taskKind isn't in_process_teammate).
-	writeSidecarTranscript(t, home, "sess-1", "alocal1", agentSidecar{
-		Name: "collector", TaskKind: "local_agent", Model: "sonnet",
-	}, nil)
-
-	_, _, err := findTeammateTranscript("sess-1", "@collector", "")
-	if err == nil {
-		t.Fatal("expected error — no teammate-taskKind sidecar should match")
-	}
-}
-
-func TestFindTeammateTranscript_FallsBackToAgentType(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	// Older sidecar shape: no "name" field, only "agentType".
-	writeSidecarTranscript(t, home, "sess-1", "ax1", agentSidecar{
-		AgentType: "collector", TaskKind: taskKindTeammate, Model: "sonnet",
-	}, nil)
-
-	path, _, err := findTeammateTranscript("sess-1", "@collector", "")
-	if err != nil {
-		t.Fatalf("findTeammateTranscript: %v", err)
-	}
-	if filepath.Base(path) != "agent-ax1.jsonl" {
-		t.Errorf("path = %q, want agent-ax1.jsonl", path)
-	}
-}
-
-func TestFindTeammateTranscript_NotFound(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	_, _, err := findTeammateTranscript("sess-1", "@nobody", "")
-	if err == nil {
-		t.Fatal("expected error for unknown agent")
-	}
-}
-
 func assistantLine(inputTokens, cacheRead, cacheCreation, outputTokens int64) string {
 	line := map[string]any{
 		"type": "assistant",
@@ -153,7 +91,7 @@ func TestTeammateContextState_Walk_UsesMostRecentUsage(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	path := writeSidecarTranscript(t, home, "sess-1", "acollector1",
-		agentSidecar{Name: "collector", TaskKind: taskKindTeammate, Model: "sonnet"},
+		agentSidecar{Model: "sonnet"},
 		[]string{
 			assistantLine(2, 50_000, 1_000, 500),
 			userLine(),
@@ -215,11 +153,11 @@ func TestTeammateContextTracker_Update_Transcript(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	writeSidecarTranscript(t, home, "sess-1", "acollector1",
-		agentSidecar{Name: "collector", TaskKind: taskKindTeammate, Model: "claude-sonnet-5"},
+		agentSidecar{Model: "claude-sonnet-5"},
 		[]string{assistantLine(2, 117_000, 1_500, 300)})
 
 	tr := newTeammateContextTracker()
-	result := tr.Update("sess-1", "@collector", "", "", 0, false)
+	result := tr.Update("sess-1", "@collector", "acollector1", store.BackendInProcess, "", 0, false)
 
 	if result.Source != gauge.ContextSourceTranscript {
 		t.Fatalf("Source = %q, want transcript", result.Source)
@@ -245,7 +183,7 @@ func TestTeammateContextTracker_Update_NoTranscript_Unavailable(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	tr := newTeammateContextTracker()
-	result := tr.Update("sess-1", "@ghost", "", "claude-opus-4-6", 1_000_000, true)
+	result := tr.Update("sess-1", "@ghost", "aghost1", store.BackendInProcess, "claude-opus-4-6", 1_000_000, true)
 
 	if result.Source != gauge.ContextSourceUnavailable {
 		t.Fatalf("Source = %q, want unavailable", result.Source)
@@ -262,11 +200,11 @@ func TestTeammateContextTracker_Update_SameModelLeadFallback(t *testing.T) {
 	// A model string that resolves to no known class (contextWindowForModel
 	// fails), but matches the lead's own model exactly.
 	writeSidecarTranscript(t, home, "sess-1", "acollector1",
-		agentSidecar{Name: "collector", TaskKind: taskKindTeammate, Model: "some-future-model"},
+		agentSidecar{Model: "some-future-model"},
 		[]string{assistantLine(2, 50_000, 1_000, 300)})
 
 	tr := newTeammateContextTracker()
-	result := tr.Update("sess-1", "@collector", "", "some-future-model", 900_000, true)
+	result := tr.Update("sess-1", "@collector", "acollector1", store.BackendInProcess, "some-future-model", 900_000, true)
 
 	if result.Source != gauge.ContextSourceFallback {
 		t.Fatalf("Source = %q, want fallback", result.Source)
@@ -346,155 +284,167 @@ func TestTeammateContextTracker_Update_DifferentModel_NoFallback(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	writeSidecarTranscript(t, home, "sess-1", "acollector1",
-		agentSidecar{Name: "collector", TaskKind: taskKindTeammate, Model: "some-future-model"},
+		agentSidecar{Model: "some-future-model"},
 		[]string{assistantLine(2, 50_000, 1_000, 300)})
 
 	tr := newTeammateContextTracker()
 	// Lead is on a different, known model — fallback must not apply since
 	// the models don't match.
-	result := tr.Update("sess-1", "@collector", "", "claude-opus-4-6", 1_000_000, true)
+	result := tr.Update("sess-1", "@collector", "acollector1", store.BackendInProcess, "claude-opus-4-6", 1_000_000, true)
 
 	if result.Source != gauge.ContextSourceUnavailable {
 		t.Fatalf("Source = %q, want unavailable (models differ, no fallback)", result.Source)
 	}
 }
 
-func TestFindTeammateTranscript_ByAgentID_BeatsNewestSameName(t *testing.T) {
+func TestFindTeammateTranscript_ByRosterAgentID(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	want := writeSidecarTranscript(t, home, "sess-1", "alive1", agentSidecar{Model: "sonnet"},
+		[]string{assistantLine(2, 1, 0, 1)})
+	writeSidecarTranscript(t, home, "sess-1", "adead1", agentSidecar{Model: "opus"},
+		[]string{assistantLine(2, 1, 0, 1)})
 
-	live := writeSidecarTranscript(t, home, "sess-1", "alive1", agentSidecar{
-		Name: "redteam", TaskKind: taskKindTeammate, Model: "sonnet",
-	}, nil)
-	dead := writeSidecarTranscript(t, home, "sess-1", "adead1", agentSidecar{
-		Name: "redteam", TaskKind: taskKindTeammate, Model: "opus",
-	}, nil)
-	// The dead instance has the newest mtime: the name path alone would pick it.
-	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(live, old, old); err != nil {
-		t.Fatalf("chtimes: %v", err)
+	path, meta, ok := findTeammateTranscript("sess-1", "alive1")
+	if !ok || path != want || meta.Model != "sonnet" {
+		t.Fatalf("findTeammateTranscript = %q %+v %v, want %q sonnet true", path, meta, ok, want)
 	}
-
-	byName, _, err := findTeammateTranscript("sess-1", "@redteam", "")
-	if err != nil || byName != dead {
-		t.Fatalf("name path = %q, %v; want newest (dead) %q", byName, err, dead)
-	}
-	path, meta, err := findTeammateTranscript("sess-1", "@redteam", "alive1")
-	if err != nil {
-		t.Fatalf("findTeammateTranscript: %v", err)
-	}
-	if path != live || meta.Model != "sonnet" {
-		t.Errorf("path = %q model = %q, want %q sonnet", path, meta.Model, live)
+	for _, id := range []string{"", "a*", "missing"} {
+		if _, _, ok := findTeammateTranscript("sess-1", id); ok {
+			t.Errorf("findTeammateTranscript(%q) found a transcript, want none", id)
+		}
 	}
 }
 
-func TestFindTeammateTranscript_NumberedTeammateFoundByAgentID(t *testing.T) {
+func TestFindTeammateTranscript_MissingSidecarStillFindsTranscript(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-
-	want := writeSidecarTranscript(t, home, "sess-1", "anum2", agentSidecar{
-		Name: "redteam", TaskKind: taskKindTeammate, Model: "sonnet",
-	}, nil)
-
-	if _, _, err := findTeammateTranscript("sess-1", "@redteam-2", ""); err == nil {
-		t.Fatal("name path must miss @redteam-2 (sidecar name is redteam)")
+	want := writeSidecarTranscript(t, home, "sess-1", "alive1", agentSidecar{}, []string{assistantLine(2, 1, 0, 1)})
+	if err := os.Remove(filepath.Join(filepath.Dir(want), "agent-alive1.meta.json")); err != nil {
+		t.Fatal(err)
 	}
-	path, _, err := findTeammateTranscript("sess-1", "@redteam-2", "anum2")
-	if err != nil || path != want {
-		t.Fatalf("path = %q err = %v, want %q", path, err, want)
+	path, meta, ok := findTeammateTranscript("sess-1", "alive1")
+	if !ok || path != want || meta.Model != "" {
+		t.Fatalf("findTeammateTranscript = %q %+v %v, want %q with empty model", path, meta, ok, want)
 	}
 }
 
-func TestFindTeammateTranscript_AgentIDAbsent_FallsBackToName(t *testing.T) {
+// In-process teammates and Agent-tool subagents are located by agent_id under
+// <session>/subagents/; pane teammates and the lead by their own session id at
+// the top level; an unclassified backend is never guessed at.
+func TestTeammateContextTracker_Update_BackendCoverage(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-
-	want := writeSidecarTranscript(t, home, "sess-1", "acollector1", agentSidecar{
-		Name: "collector", TaskKind: taskKindTeammate, Model: "sonnet",
-	}, nil)
-
-	path, _, err := findTeammateTranscript("sess-1", "@collector", "not-yet-written")
-	if err != nil || path != want {
-		t.Fatalf("path = %q err = %v, want name-fallback %q", path, err, want)
-	}
-}
-
-func TestFindTeammateTranscript_AgentIDWithNonTeammateKind_NotUsed(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	writeSidecarTranscript(t, home, "sess-1", "asub1", agentSidecar{
-		Name: "collector", TaskKind: "local_agent", Model: "sonnet",
-	}, nil)
-
-	if _, _, err := findTeammateTranscript("sess-1", "@collector", "asub1"); err == nil {
-		t.Fatal("an Agent-tool subagent transcript must not resolve as a teammate, even by agent_id")
-	}
-}
-
-func TestTeammateContextTracker_Update_ReResolvesNameToAgentIDOnce(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	// Dead same-name instance: the name fallback resolves to it first.
-	writeSidecarTranscript(t, home, "sess-1", "adead1",
-		agentSidecar{Name: "redteam", TaskKind: taskKindTeammate, Model: "claude-sonnet-5"},
+	writeSidecarTranscript(t, home, "sess-1", "ax1", agentSidecar{Model: "claude-sonnet-5"},
 		[]string{assistantLine(2, 10_000, 0, 1)})
-
+	for _, backend := range []string{store.BackendInProcess, store.BackendSubagent} {
+		tr := newTeammateContextTracker()
+		if r := tr.Update("sess-1", "@x", "ax1", backend, "", 0, false); r.Source != gauge.ContextSourceTranscript || r.Used != 10_002 {
+			t.Errorf("backend %q: %+v, want transcript Used 10002", backend, r)
+		}
+	}
+	for _, backend := range []string{store.BackendPane, store.BackendLead, store.BackendUnknown, ""} {
+		tr := newTeammateContextTracker()
+		if r := tr.Update("sess-1", "@x", "ax1", backend, "", 0, false); r.Source != gauge.ContextSourceUnavailable {
+			t.Errorf("backend %q with only a subagents file: Source = %q, want unavailable", backend, r.Source)
+		}
+	}
+	// A subagent sidecar has no taskKind and may have no model at all.
 	tr := newTeammateContextTracker()
-	r := tr.Update("sess-1", "@redteam", "alive1", "", 0, false)
-	if r.Used != 10_002 {
-		t.Fatalf("name-fallback Used = %d, want 10002", r.Used)
-	}
-	st := tr.states["sess-1|@redteam"]
-	if st.resolvedByID {
-		t.Fatal("must not be resolvedByID while agent file is absent")
-	}
-
-	live := writeSidecarTranscript(t, home, "sess-1", "alive1",
-		agentSidecar{Name: "redteam", TaskKind: taskKindTeammate, Model: "claude-sonnet-5"},
-		[]string{assistantLine(2, 50_000, 0, 1)})
-
-	r = tr.Update("sess-1", "@redteam", "alive1", "", 0, false)
-	if r.Used != 50_002 || r.Source != gauge.ContextSourceTranscript {
-		t.Fatalf("after re-resolve Used = %d Source = %q, want 50002 transcript", r.Used, r.Source)
-	}
-	if st.transcriptPath != live || !st.resolvedByID {
-		t.Fatalf("state path = %q byID = %v, want %q true", st.transcriptPath, st.resolvedByID, live)
-	}
-
-	// Once resolved by ID, a further tick keeps (not resets) the cursor.
-	cur := st.cursorOffset
-	if cur == 0 {
-		t.Fatal("cursor should have advanced after walking the live transcript")
-	}
-	r = tr.Update("sess-1", "@redteam", "alive1", "", 0, false)
-	if r.Used != 50_002 || st.transcriptPath != live || st.cursorOffset != cur {
-		t.Fatalf("further tick: Used = %d path = %q cursor = %d (want %d)", r.Used, st.transcriptPath, st.cursorOffset, cur)
+	if r := tr.Update("sess-1", "@y", "", store.BackendSubagent, "", 0, false); r.Source != gauge.ContextSourceUnavailable {
+		t.Errorf("subagent with no agent_id must not be located: %+v", r)
 	}
 }
 
-func TestTeammateContextTracker_Update_SamePathUpgradeKeepsCursor(t *testing.T) {
+func writeTopLevelTranscript(t *testing.T, home, sessionID string, lines []string) string {
+	t.Helper()
+	dir := filepath.Join(home, ".claude", "projects", "proj")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, sessionID+".jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func assistantLineModel(model string, in, cr, cc, out int64) string {
+	b, _ := json.Marshal(map[string]any{"type": "assistant", "message": map[string]any{
+		"role": "assistant", "model": model,
+		"usage": map[string]any{"input_tokens": in, "cache_read_input_tokens": cr, "cache_creation_input_tokens": cc, "output_tokens": out}}})
+	return string(b)
+}
+
+// A pane teammate is its own top-level session: located by its own session id
+// (not the lead's), model taken from the transcript since there is no sidecar.
+func TestTeammateContextTracker_Update_PaneTeammateTopLevelSession(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-
-	path := writeSidecarTranscript(t, home, "sess-1", "alive1",
-		agentSidecar{Name: "redteam", TaskKind: taskKindTeammate, Model: "claude-sonnet-5"},
-		[]string{assistantLine(2, 40_000, 0, 1)})
-
+	writeTopLevelTranscript(t, home, "pane-sess", []string{
+		assistantLineModel("claude-sonnet-5", 3, 40_000, 100, 9),
+		userLine(),
+		assistantLineModel("claude-sonnet-5", 3, 61_000, 0, 9),
+	})
 	tr := newTeammateContextTracker()
-	tr.Update("sess-1", "@redteam", "", "", 0, false)
-	st := tr.states["sess-1|@redteam"]
-	if st.resolvedByID || st.cursorOffset == 0 {
-		t.Fatalf("precondition: byID = %v cursor = %d", st.resolvedByID, st.cursorOffset)
+	r := tr.Update("pane-sess", "@pane", "", store.BackendPane, "", 0, false)
+	if r.Source != gauge.ContextSourceTranscript || r.Used != 61_003 || r.Window != 1_000_000 {
+		t.Fatalf("pane teammate: %+v", r)
 	}
-	cur := st.cursorOffset
+	// The lead's session id with the pane teammate's name finds the lead file only if it exists.
+	if r := tr.Update("other-sess", "@pane", "", store.BackendPane, "", 0, false); r.Source != gauge.ContextSourceUnavailable {
+		t.Errorf("unknown session must not borrow another transcript: %+v", r)
+	}
+}
 
-	r := tr.Update("sess-1", "@redteam", "alive1", "", 0, false)
-	if !st.resolvedByID || st.transcriptPath != path {
-		t.Fatalf("byID = %v path = %q, want true %q", st.resolvedByID, st.transcriptPath, path)
+func TestTeammateContextTracker_Update_LeadTopLevelSession(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeTopLevelTranscript(t, home, "lead-sess", []string{assistantLineModel("claude-opus-4-6", 1, 5_000, 0, 1)})
+	tr := newTeammateContextTracker()
+	if r := tr.Update("lead-sess", "", "", store.BackendLead, "", 0, false); r.Used != 5_001 {
+		t.Fatalf("lead: %+v", r)
 	}
-	if st.cursorOffset != cur || r.Used != 40_002 {
-		t.Errorf("cursor = %d (want %d, no reset) Used = %d (want 40002)", st.cursorOffset, cur, r.Used)
+}
+
+func TestTeammateContextTracker_Evict(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeSidecarTranscript(t, home, "s", "a1", agentSidecar{Model: "sonnet"}, []string{assistantLine(1, 1, 0, 1)})
+	tr := newTeammateContextTracker()
+	tr.Update("s", "@a", "a1", store.BackendInProcess, "", 0, false)
+	tr.Evict(time.Now())
+	if len(tr.states) != 1 {
+		t.Fatalf("fresh state evicted")
+	}
+	tr.Evict(time.Now().Add(teammateStateIdleTTL + time.Minute))
+	if len(tr.states) != 0 {
+		t.Fatalf("idle state kept: %d", len(tr.states))
+	}
+}
+
+// A respawn under the same name gets a new agent_id: the tracker follows the
+// roster to the new transcript and restarts the walk, and keeps the cursor
+// while the agent_id is unchanged.
+func TestTeammateContextTracker_Update_FollowsRosterAgentID(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeSidecarTranscript(t, home, "sess-1", "adead1", agentSidecar{Model: "claude-sonnet-5"},
+		[]string{assistantLine(2, 10_000, 0, 1)})
+	tr := newTeammateContextTracker()
+	if r := tr.Update("sess-1", "@redteam", "adead1", store.BackendInProcess, "", 0, false); r.Used != 10_002 {
+		t.Fatalf("first instance Used = %d, want 10002", r.Used)
+	}
+	st := tr.states["sess-1|@redteam"]
+	cur := st.cursorOffset
+	if r := tr.Update("sess-1", "@redteam", "adead1", store.BackendInProcess, "", 0, false); r.Used != 10_002 || st.cursorOffset != cur {
+		t.Fatalf("same agent_id: Used = %d cursor = %d, want 10002 and %d", r.Used, st.cursorOffset, cur)
+	}
+
+	live := writeSidecarTranscript(t, home, "sess-1", "alive1", agentSidecar{Model: "claude-sonnet-5"},
+		[]string{assistantLine(2, 50_000, 0, 1)})
+	r := tr.Update("sess-1", "@redteam", "alive1", store.BackendInProcess, "", 0, false)
+	if r.Used != 50_002 || st.transcriptPath != live {
+		t.Fatalf("after respawn Used = %d path = %q, want 50002 %q", r.Used, st.transcriptPath, live)
 	}
 }

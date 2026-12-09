@@ -3,20 +3,22 @@ package sqlite
 import "github.com/bmjdotnet/teamster/internal/store"
 
 // migrations is the SQLite-dialect migration list. It mirrors
-// internal/store/mysql/migrations.go's (Version, Name) pairs exactly — same
-// 50-slot numbering (with the same gaps at v2/v22/v24 mysql's own list
-// carries), so highestKnownVersion() here also returns 50 and a "seed at an
-// older version, then run forward" test can use the same v44 cut point the
-// mysql conformance_dim5 test uses.
+// internal/store/mysql/migrations.go's (Version, Name) pairs through v60. Mysql
+// v61 (gauge-session-total-cost) has no SQLite step, so from mysql v62 upward
+// the same named migration carries a SQLite number one lower (outcome-closure
+// is mysql v80, SQLite v79). The gaps at v2, v22 and v24 are shared.
+// highestKnownVersion() is derived from this list; do not hard-code it. A
+// "seed at an older version, then run forward" test can use the same v44 cut
+// point the mysql conformance_dim5 test uses.
 //
-// Strategy (deliberately simpler than replaying 50 versions of ALTERs
+// Strategy (deliberately simpler than replaying every version of ALTERs
 // verbatim — see 03-architecture/04-migrations.md's Invariant 1, which binds
 // a backend with DEPLOYED history to byte-for-byte replay; this backend has
 // never been deployed, so that invariant does not apply here):
 //
 //  1. At the version where mysql FIRST creates a table this backend needs,
 //     emit ONE "CREATE TABLE IF NOT EXISTS" carrying the table's COMPLETE
-//     HEAD (v50) column set — not just the columns mysql had at that first
+//     HEAD column set — not just the columns mysql had at that first
 //     version — plus every index that table will ever have, expressed as
 //     separate CREATE INDEX/CREATE UNIQUE INDEX statements (SQLite has no
 //     inline INDEX(...) clause).
@@ -28,9 +30,9 @@ import "github.com/bmjdotnet/teamster/internal/store"
 //     backfills, etc.) are NOT no-ops — they are replayed at their ORIGINAL
 //     version number, translated to SQLite dialect, because front-loading a
 //     table's CREATE only gives it an empty shape; the seed rows a live
-//     install accumulates over 50 versions must still be inserted for this
+//     install accumulates over the whole history must still be inserted for this
 //     backend's tags/transition_rules tables to reach the same catalog a
-//     fresh mysql v50 install has.
+//     fresh mysql install has.
 //  4. The 3 Func steps in mysql (backfillV1ToV3 @16, backfillWmsIntervals
 //     @23, mergeProjectToProduct @27) migrate LEGACY DATA from an
 //     old-shaped table into a new one. On mysql itself these are no-ops on a
@@ -283,7 +285,7 @@ var migrations = []store.Migration{
 		//
 		// The seed tag rows below are DATA, not schema — replayed verbatim
 		// (translated INSERT IGNORE -> INSERT OR IGNORE) so this backend's
-		// tags catalog converges to the same rows a fresh mysql v50 install
+		// tags catalog converges to the same rows a fresh mysql install
 		// has. The 'progress' key seeded here is deleted again at v14 below,
 		// exactly mirroring mysql's own seed-then-prune history.
 		Version: 12,
@@ -1526,5 +1528,119 @@ var migrations = []store.Migration{
 		SQL: []string{
 			`ALTER TABLE agent_roster ADD COLUMN description TEXT NOT NULL DEFAULT ''`,
 		},
+	},
+	{
+		// Mirrors mysql v78 "tag-key-description"; numbered 77 for the same
+		// reason roster-description is numbered 76.
+		Version: 77,
+		Name:    "tag-key-description",
+		SQL: []string{
+			`ALTER TABLE tags ADD COLUMN key_description TEXT NOT NULL DEFAULT ''`,
+			`UPDATE tags SET key_description = (
+			    SELECT MIN(s.description) FROM tags s
+			     WHERE s.tag_key = tags.tag_key AND s.tag_value = '' AND s.description <> '')
+			 WHERE key_description = ''
+			   AND EXISTS (SELECT 1 FROM tags s
+			                WHERE s.tag_key = tags.tag_key AND s.tag_value = '' AND s.description <> '')`,
+			`UPDATE tags SET key_description = 'The ongoing product or area of work. Primary aggregation axis.' WHERE tag_key = 'product' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'The specific feature being built.' WHERE tag_key = 'feature' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'The specific bug being fixed.' WHERE tag_key = 'bug' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Subsystem within a product (e.g. networking, harness, ui).' WHERE tag_key = 'component' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Urgency: p0=critical, p1=high, p2=normal, p3=low.' WHERE tag_key = 'priority' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Version or milestone being targeted (semver or milestone slug).' WHERE tag_key = 'product-version' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Current lifecycle phase of an entity.' WHERE tag_key = 'phase' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Nature of the work being done.' WHERE tag_key = 'work-type' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Carries "achieved" on a done entity. "abandoned" is a legacy value written before v0.3.0 (abandonment is now the abandoned status).' WHERE tag_key = 'resolution' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Archival marker for entities that are no longer active.' WHERE tag_key = 'lifecycle' AND key_description = ''`,
+		},
+	},
+	{
+		// Mirrors mysql v79 "blank-auto-team-names" (see its comment for the
+		// provenance and the restore-path purpose): blank harness auto team
+		// names ("session-" + exactly 8 lowercase hex) in agent_roster and
+		// sessions, journalling each blanked value first. GLOB is anchored and
+		// case-sensitive, matching store.IsAutoTeamName. Unlike mysql v79 it
+		// leaves a trailing-newline value alone (GLOB is a whole-string match;
+		// pinned as r-newline in migrate_v78_test.go).
+		Version: 78,
+		Name:    "blank-auto-team-names",
+		SQL: []string{
+			`CREATE TABLE IF NOT EXISTS team_name_cleanup_journal (
+				id            INTEGER PRIMARY KEY AUTOINCREMENT,
+				source_table  TEXT NOT NULL,
+				session_id    TEXT,
+				agent_name    TEXT NOT NULL DEFAULT '',
+				roster_id     TEXT,
+				old_team_name TEXT NOT NULL,
+				cleaned_at    TEXT NOT NULL
+			)`,
+			`INSERT INTO team_name_cleanup_journal (source_table, session_id, agent_name, roster_id, old_team_name, cleaned_at)
+			 SELECT 'agent_roster', session_id, agent_name, roster_id, team_name, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+			   FROM agent_roster WHERE team_name GLOB 'session-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'`,
+			`INSERT INTO team_name_cleanup_journal (source_table, session_id, agent_name, roster_id, old_team_name, cleaned_at)
+			 SELECT 'sessions', session_id, agent_name, NULL, team_name, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+			   FROM sessions WHERE team_name GLOB 'session-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'`,
+			`UPDATE agent_roster SET team_name = '' WHERE team_name GLOB 'session-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'`,
+			`UPDATE sessions SET team_name = '' WHERE team_name GLOB 'session-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'`,
+		},
+	},
+	{
+		// Mirrors mysql v80 "outcome-closure" (WP7, R2/R7): see that migration's
+		// comment. The old table is renamed to archived_v3_outcome_true_cost_rollup,
+		// not dropped. SQLite keeps the idx_tcr_* index names on the renamed table;
+		// nothing reads them.
+		Version: 79,
+		Name:    "outcome-closure",
+		SQL: []string{
+			`CREATE TABLE IF NOT EXISTS outcome_closure (
+				anchor      TEXT NOT NULL,
+				node        TEXT NOT NULL,
+				depth       INTEGER NOT NULL,
+				pure_dag    INTEGER NOT NULL,
+				dag_depth   INTEGER,
+				any_rework  INTEGER NOT NULL,
+				rework_hops INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (anchor, node)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_oc_node ON outcome_closure(node)`,
+			`CREATE INDEX IF NOT EXISTS idx_oc_anchor_pure ON outcome_closure(anchor, pure_dag)`,
+			`DROP TABLE IF EXISTS outcome_true_cost_rollup_new`,
+			`DROP TABLE IF EXISTS outcome_true_cost_rollup_old`,
+		},
+		Func: archiveOutcomeTrueCostRollup,
+	},
+	{
+		Version: 80,
+		Name:    "roster-backend",
+		SQL: []string{
+			`ALTER TABLE agent_roster ADD COLUMN backend TEXT NOT NULL DEFAULT ''`,
+		},
+	},
+	{
+		Version: 81,
+		Name:    "gauge-context-breakdown",
+		SQL: []string{
+			`ALTER TABLE agent_health_gauge
+				ADD COLUMN context_breakdown_json TEXT DEFAULT NULL`,
+		},
+	},
+	{
+		Version: 82,
+		Name:    "gauge-tool-counts-scope",
+		SQL: []string{
+			`ALTER TABLE agent_health_gauge
+				ADD COLUMN tool_counts_scope TEXT NOT NULL DEFAULT ''`,
+			// Parity with mysql v83: every count stored before the column was
+			// the Prometheus host+agent_name aggregate.
+			`UPDATE agent_health_gauge SET tool_counts_scope = 'host'
+				WHERE tool_call_counts_json IS NOT NULL`,
+		},
+	},
+	{
+		// Mirrors mysql v84 "model-pricing-2026-12" (numbered one lower, see v72).
+		Version: 83,
+		Name:    "model-pricing-2026-12",
+		SQL:     []string{},
+		Func:    seedModelPricingV2,
 	},
 }

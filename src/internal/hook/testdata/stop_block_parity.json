@@ -1,0 +1,42 @@
+{
+ "_comment": "Shared by src/internal/hook/stopblock_test.go and skel/lib/scripts/test_teamster_stop_block.py: the Go client and teamster.py must print identical bytes. 'redact' cases pin the CLAUDE_CODE_MESSAGING_* rule in src/internal/redact and teamster.py _REDACT_RULES.",
+ "stop_block": [
+  {
+   "name": "plain reason",
+   "reason": "mailbox: 3 item(s) waiting \u2014 call mailbox_checkin(agent=\"store\")",
+   "want": "{\"decision\":\"block\",\"reason\":\"mailbox: 3 item(s) waiting \u2014 call mailbox_checkin(agent=\\\"store\\\")\"}"
+  },
+  {
+   "name": "stop request",
+   "reason": "mailbox: 1 item(s) waiting, including a STOP request \u2014 call mailbox_checkin(agent=\"a.b-c_1\")",
+   "want": "{\"decision\":\"block\",\"reason\":\"mailbox: 1 item(s) waiting, including a STOP request \u2014 call mailbox_checkin(agent=\\\"a.b-c_1\\\")\"}"
+  },
+  {
+   "name": "html-sensitive and separators",
+   "reason": "a<b && c>d\u2028line\u2029para",
+   "want": "{\"decision\":\"block\",\"reason\":\"a\\u003cb \\u0026\\u0026 c\\u003ed\\u2028line\\u2029para\"}"
+  }
+ ],
+ "redact": [
+  {
+   "name": "messaging socket",
+   "in": "CLAUDE_CODE_MESSAGING_SOCKET=/run/user/1000/cc-socks/abc.sock claude -p hi",
+   "want": "CLAUDE_CODE_MESSAGING_SOCKET=<redacted> claude -p hi"
+  },
+  {
+   "name": "messaging token (already covered by _TOKEN rule)",
+   "in": "CLAUDE_CODE_MESSAGING_TOKEN=s3cret; echo done",
+   "want": "CLAUDE_CODE_MESSAGING_TOKEN=<redacted>; echo done"
+  },
+  {
+   "name": "future messaging key, quoted",
+   "in": "env CLAUDE_CODE_MESSAGING_FUTURE_KEY=\"a b\" cmd",
+   "want": "env CLAUDE_CODE_MESSAGING_FUTURE_KEY=<redacted> cmd"
+  },
+  {
+   "name": "unrelated command untouched",
+   "in": "ls /run/user/1000",
+   "want": "ls /run/user/1000"
+  }
+ ]
+}

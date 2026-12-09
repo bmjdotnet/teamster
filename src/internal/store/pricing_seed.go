@@ -94,6 +94,70 @@ func ModelPricingSeedV1() []ModelRate {
 	}
 }
 
+// ModelPricingSeedV2 is the FROZEN rate delta the v84 (mysql) / v83 (sqlite)
+// model-pricing-2026-12 migration applies on top of ModelPricingSeedV1, from
+// the vendors' pricing pages fetched 2026-12-05. It adds the models the v73
+// seed lacked (so a fresh install prices them) and carries one correction. It
+// follows the frozen-seed rule: the v73 rows are untouched.
+//
+// New models take valid_from = the epoch like every seed row. The one
+// correction, claude-sonnet-5-5 cache reads ($0.10, 0.05x input; the v73 row
+// carried sonnet-5's $0.20), is close-and-insert at ModelPricingV2CorrectionAt:
+// the migration closes the open v73 row there and inserts the corrected row.
+func ModelPricingSeedV2() []ModelRate {
+	fetched := seedDay(2026, time.December, 5)
+	anthropic := func(key string, in, out, cr, cw5, cw1 float64, notes string) ModelRate {
+		return ModelRate{
+			Runtime: RateRuntimeClaudeCode, MatchKind: RateMatchPrefix, ModelKey: key, Variant: RateVariantBase,
+			InputPerMtok: in, OutputPerMtok: out, CacheReadPerMtok: cr, CacheWrite5mPerMtok: cw5, CacheWrite1hPerMtok: cw1,
+			ValidFrom: SeedRateValidFrom, SourceURL: anthropicPricingURL, FetchedAt: fetched, Notes: notes,
+		}
+	}
+	openai := func(key string, in, out, cr, cw float64, notes string) ModelRate {
+		return ModelRate{
+			Runtime: RateRuntimeCodex, MatchKind: RateMatchPrefix, ModelKey: key, Variant: RateVariantBase,
+			InputPerMtok: in, OutputPerMtok: out, CacheReadPerMtok: cr, CacheWrite5mPerMtok: cw,
+			ValidFrom: SeedRateValidFrom, SourceURL: openaiPricingURL, FetchedAt: fetched, Notes: notes,
+		}
+	}
+	const added = "Added at the 2026-12 pricing delta from the cited page (2026-12-05). "
+	const oai = added + "Standard short-context tier; cache-write is the 30m-write column in cache_write_5m. The 12h write, long-context (>272K input) and Fast/Ultrafast tiers have no representation and are under-priced."
+	corrected := anthropic("claude-sonnet-5-5", 2, 10, 0.1, 2.5, 4,
+		"Correction at the 2026-12 pricing delta: cache hits are 0.05x input ($0.10), not sonnet-5's $0.20 carried by the v73 row. The v73 row is closed at valid_from; ledger rows stamped to it keep that rate_id until a repoint moves them.")
+	corrected.ValidFrom = ModelPricingV2CorrectionAt
+	// The v73 row carried the wrong cache-read rate for its whole life (the page's
+	// 0.05x was never $0.20), so history before the correction instant must also
+	// resolve to $0.10. The v73 row is referenced by ledger rows and is never
+	// edited; this row shadows it from one second after the epoch (the later
+	// valid_from wins an overlap) and ends where the corrected row begins. Its
+	// valid_from cannot be the epoch itself: uq_model_pricing_key already holds
+	// the v73 row there.
+	history := anthropic("claude-sonnet-5-5", 2, 10, 0.1, 2.5, 4,
+		"History correction at the 2026-12 pricing delta: cache hits were always 0.05x input ($0.10); the v73 row's $0.20 was wrong for its whole life. Shadows the v73 row (later valid_from wins) from epoch+1s to the correction instant so a repoint can move earlier ledger rows here. The v73 row is untouched.")
+	history.ValidFrom = ModelPricingV2HistoryFrom
+	cut := ModelPricingV2CorrectionAt
+	history.ValidTo = &cut
+	return []ModelRate{
+		anthropic("claude-haiku-5-5", 0.1, 0.5, 0.01, 0.125, 0.2,
+			added+"Prompts up to 100K tokens only; the page prices prompts over 100K higher ($0.50/$2.50/$0.05/$0.625/$1) and that tier has no representation, so those requests are under-priced."),
+		anthropic("claude-fable-5-2", 8, 40, 0.2, 10, 16,
+			added+"A prefix extension of claude-fable-5 ($10/$50); the longest-prefix rule keeps them apart."),
+		history,
+		corrected,
+		openai("gpt-6.2-astra", 8, 40, 0.4, 10, oai),
+		openai("gpt-6.2-sol", 2, 10, 0.1, 2.5, oai),
+		openai("gpt-6.1-terra", 1, 5, 0.05, 1.25, oai),
+	}
+}
+
+// ModelPricingV2CorrectionAt is the instant the v2 sonnet-5-5 correction takes
+// effect and the v73 row closes.
+var ModelPricingV2CorrectionAt = seedDay(2026, time.December, 5)
+
+// ModelPricingV2HistoryFrom is the valid_from of the sonnet-5-5 history
+// correction row: one second after the epoch, so it can shadow the v73 row.
+var ModelPricingV2HistoryFrom = SeedRateValidFrom.Add(time.Second)
+
 // EmbeddedFallbackKeyPrefix starts the model_key of every sentinel rate row.
 // The reprice drift query excludes these rows: their rates are zero because
 // the cost was priced from the embedded tables, so a recompute against them

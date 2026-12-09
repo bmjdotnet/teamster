@@ -47,8 +47,9 @@ Teamster runs as a **hub** with optional **remote** clients:
 - **Hub** — runs `hookd` (event server + dashboard), both MCP servers (activity
   and WMS), the MySQL/MariaDB store, and optional monitoring (Prometheus,
   Grafana, otelcol). One hub per fabric.
-- **Remote** — any host running Claude Code that participates. Runs only the
-  Python hook client (stateless, per-event) and the plugin. No daemons.
+- **Remote** — any host running Claude Code that participates. Runs the
+  Python hook client (per-event) and the plugin, plus cron/launchd scrapers.
+  No daemons, except one Codex context reporter when Codex is wired.
 
 All events flow through the hook client to hookd via HTTP POST, are written to
 JSONL, and (for WMS-relevant events) update the MySQL store. The activity feed

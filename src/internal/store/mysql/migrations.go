@@ -2190,6 +2190,232 @@ WHERE NOT EXISTS (
 			`ALTER TABLE agent_roster ADD COLUMN description VARCHAR(255) NOT NULL DEFAULT ''`,
 		},
 	},
+	{
+		// key_description is the KEY's own rubric ("what this dimension is for"),
+		// distinct from description (per-value: "when to apply this value").
+		// Denormalized onto every row of a key like category/cardinality/required.
+		// Backfills are fill-if-empty so a re-run is a no-op.
+		Version: 78,
+		Name:    "tag-key-description",
+		Stmts: []string{
+			`ALTER TABLE tags ADD COLUMN key_description VARCHAR(1024) NOT NULL DEFAULT '' AFTER description`,
+			`UPDATE tags t
+			   JOIN (SELECT tag_key, MIN(description) AS d FROM tags
+			         WHERE tag_value = '' AND description <> '' GROUP BY tag_key) s
+			     ON s.tag_key = t.tag_key
+			    SET t.key_description = s.d
+			  WHERE t.key_description = ''`,
+			`UPDATE tags SET key_description = 'The ongoing product or area of work. Primary aggregation axis.' WHERE tag_key = 'product' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'The specific feature being built.' WHERE tag_key = 'feature' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'The specific bug being fixed.' WHERE tag_key = 'bug' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Subsystem within a product (e.g. networking, harness, ui).' WHERE tag_key = 'component' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Urgency: p0=critical, p1=high, p2=normal, p3=low.' WHERE tag_key = 'priority' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Version or milestone being targeted (semver or milestone slug).' WHERE tag_key = 'product-version' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Current lifecycle phase of an entity.' WHERE tag_key = 'phase' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Nature of the work being done.' WHERE tag_key = 'work-type' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Carries "achieved" on a done entity. "abandoned" is a legacy value written before v0.3.0 (abandonment is now the abandoned status).' WHERE tag_key = 'resolution' AND key_description = ''`,
+			`UPDATE tags SET key_description = 'Archival marker for entities that are no longer active.' WHERE tag_key = 'lifecycle' AND key_description = ''`,
+		},
+	},
+	{
+		// Blank harness auto team names ("session-" + exactly 8 lowercase hex)
+		// in agent_roster.team_name and sessions.team_name, journalling every
+		// value it blanks to team_name_cleanup_journal first.
+		//
+		// Context: these are the harness's implicit team (--team-name, forwarded
+		// by the Python hook client as _team_name), which is never a team
+		// registerPeer knows. They were written onto teammate roster rows at
+		// registration; the observed #43 rows are teammate rows. The sessions leg
+		// exists because a model that passes an auto name to registerPeer reached
+		// UpsertSession / SetSessionTeam, a path that was live before the guard. The display was never wrong
+		// - registeredTeamFor filtered them on read - so this cleans data, not
+		// behaviour. The write side is closed by the store-level guard
+		// (store.IsAutoTeamName).
+		//
+		// Purpose: on a hub whose auto-named rows have already aged out through
+		// ordinary retention this is expected to blank nothing, so its value is
+		// the restore path, not the initial cleanup. `teamster restore` loads
+		// dumps at SQL level, bypassing the Go store guard: RestoreMySQL
+		// (internal/backup/restore.go:144) -> restoreDatabase (:167, opened with
+		// WithSkipMigrate) -> Store.Restore (internal/store/mysql/admin.go:82),
+		// a mysql-client import. `teamster clone`'s data leg runs exactly that
+		// command on the target (cmd/teamster/clone_data.go:193). A dump taken
+		// before the guard and restored at pre-v79 schema therefore gets v79
+		// applied on the next store.Open. That works because the mysqldump
+		// (admin.go:151-153) excludes no table and keeps its default
+		// --add-drop-table, so the dump carries schema_version and the import
+		// resets it to the dump's version. That makes this a recurring cleaner,
+		// not a one-time cleanup, and is also why the read-side filter in
+		// registeredTeamFor cannot retire.
+		//
+		// Anchored predicate: COLLATE utf8mb4_bin makes it case-sensitive on both
+		// MySQL 8.x and MariaDB, matching store.IsAutoTeamName on every value
+		// except a trailing newline, where SQL's $ matches and Go's does not
+		// (pinned as r-newline in migrate_v79_test.go). Journal
+		// rows are inserted BEFORE the UPDATE so a re-run (which finds
+		// nothing to blank) adds none. This SQL bypasses the Go store guard by
+		// design: it must act on rows the guard never saw.
+		Version: 79,
+		Name:    "blank-auto-team-names",
+		Func:    logBlankedAutoTeamNames,
+		Stmts: []string{
+			`CREATE TABLE IF NOT EXISTS team_name_cleanup_journal (
+				id            BIGINT       NOT NULL AUTO_INCREMENT,
+				source_table  VARCHAR(32)  NOT NULL,
+				session_id    VARCHAR(64)  NULL,
+				agent_name    VARCHAR(64)  NOT NULL DEFAULT '',
+				roster_id     VARCHAR(36)  NULL,
+				old_team_name VARCHAR(64)  NOT NULL,
+				cleaned_at    DATETIME(6)  NOT NULL,
+				PRIMARY KEY (id),
+				KEY idx_tncj_old (old_team_name)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+			`INSERT INTO team_name_cleanup_journal (source_table, session_id, agent_name, roster_id, old_team_name, cleaned_at)
+			 SELECT 'agent_roster', session_id, agent_name, roster_id, team_name, UTC_TIMESTAMP(6)
+			   FROM agent_roster
+			  WHERE team_name COLLATE utf8mb4_bin REGEXP '^session-[0-9a-f]{8}$'`,
+			`INSERT INTO team_name_cleanup_journal (source_table, session_id, agent_name, roster_id, old_team_name, cleaned_at)
+			 SELECT 'sessions', session_id, agent_name, NULL, team_name, UTC_TIMESTAMP(6)
+			   FROM sessions
+			  WHERE team_name COLLATE utf8mb4_bin REGEXP '^session-[0-9a-f]{8}$'`,
+			`UPDATE agent_roster SET team_name = ''
+			  WHERE team_name COLLATE utf8mb4_bin REGEXP '^session-[0-9a-f]{8}$'`,
+			`UPDATE sessions SET team_name = ''
+			  WHERE team_name COLLATE utf8mb4_bin REGEXP '^session-[0-9a-f]{8}$'`,
+		},
+	},
+	{
+		// outcome-closure (WP7 rev 4, operator rulings R2/R7): replace the
+		// dollars-carrying outcome_true_cost_rollup with outcome_closure, a
+		// dollar-free (anchor, node) closure of path-purity and taint facts. Inclusive cost becomes a read-time
+		// join to outcome_cost_rollup, so no summable inclusive figure is stored
+		// (the cross-anchor SUM over the old table double-counted).
+		//
+		// The old table is RENAMED to archived_v3_outcome_true_cost_rollup, NOT
+		// dropped (R7): TEAMSTER_STORE_DSN defaults to the live hub, and a dev
+		// binary that migrates it should degrade to a renamed table, not data
+		// loss. A later migration (v81) drops the archive. The archive must NOT be
+		// granted to grafana_ro — granting a renamed table aborts the grant batch
+		// with ERROR 1146 (see grafana-readonly-user.sql, same as archived_v1/v2).
+		//
+		// Behaviour of a pre-v80 binary against a v80 schema: store.Open refuses
+		// it before any rollup pass can run, with "schema v80 is newer than this
+		// binary supports" (store.RunMigrations' forward-compat guard,
+		// TestMigrateRefusesNewerSchema), so the old rollup never reaches the
+		// renamed table.
+		//
+		// The rename lives in a Func, not Stmts, so it is idempotent: a pre-v80
+		// dump restored onto a v80 install recreates outcome_true_cost_rollup and
+		// resets schema_version, so this migration re-runs, and a bare RENAME
+		// would then fail on the archive already existing. In that case the
+		// restored table is left in place (no data is dropped) and the pass logs it.
+		Version: 80,
+		Name:    "outcome-closure",
+		Func:    archiveOutcomeTrueCostRollup,
+		Stmts: []string{
+			`CREATE TABLE IF NOT EXISTS outcome_closure (
+				anchor      VARCHAR(64) NOT NULL,
+				node        VARCHAR(64) NOT NULL,
+				depth       SMALLINT    NOT NULL,
+				pure_dag    TINYINT(1)  NOT NULL,
+				dag_depth   SMALLINT    NULL,
+				any_rework  TINYINT(1)  NOT NULL,
+				rework_hops SMALLINT    NOT NULL DEFAULT 0,
+				PRIMARY KEY (anchor, node),
+				INDEX idx_oc_node (node),
+				INDEX idx_oc_anchor_pure (anchor, pure_dag)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+			`DROP TABLE IF EXISTS outcome_true_cost_rollup_new`,
+			`DROP TABLE IF EXISTS outcome_true_cost_rollup_old`,
+		},
+	},
+	{
+		Version: 81,
+		Name:    "roster-backend",
+		Stmts: []string{
+			`ALTER TABLE agent_roster ADD COLUMN backend VARCHAR(20) NOT NULL DEFAULT ''`,
+		},
+	},
+	{
+		// context_breakdown_json holds a per-category context-window breakdown
+		// (system prompt, tools, memory, messages, ...) reported by the mod or
+		// derived from transcripts: a JSON object stored verbatim, same pattern
+		// as statusline_json.
+		Version: 82,
+		Name:    "gauge-context-breakdown",
+		Stmts: []string{
+			`ALTER TABLE agent_health_gauge
+				ADD COLUMN context_breakdown_json LONGTEXT DEFAULT NULL`,
+		},
+	},
+	{
+		// tool_counts_scope says what tool_call_counts_json counts: "agent" is
+		// this agent's own calls in this session (read from its transcript),
+		// "host" is the Prometheus host+agent_name aggregate used only for an
+		// agent with no local transcript. '' (rows written before this column)
+		// reads as "agent". Every count stored before this column was the
+		// Prometheus host+agent_name aggregate, so existing rows that carry
+		// counts are backfilled to "host".
+		Version: 83,
+		Name:    "gauge-tool-counts-scope",
+		Stmts: []string{
+			`ALTER TABLE agent_health_gauge
+				ADD COLUMN tool_counts_scope VARCHAR(8) NOT NULL DEFAULT ''`,
+			`UPDATE agent_health_gauge SET tool_counts_scope = 'host'
+				WHERE tool_call_counts_json IS NOT NULL`,
+		},
+	},
+	{
+		// model-pricing-2026-12: rate delta from the vendors' pricing pages
+		// (2026-12-05): haiku-5-5, fable-5-2, gpt-6.2-astra, gpt-6.2-sol and
+		// gpt-6.1-terra, plus the sonnet-5-5 cache-read correction. See
+		// store.ModelPricingSeedV2. Idempotent: a re-run is a no-op.
+		Version: 84,
+		Name:    "model-pricing-2026-12",
+		Stmts:   []string{},
+		Func:    seedModelPricingV2,
+	},
+}
+
+// archiveOutcomeTrueCostRollup is v80's idempotent rename of
+// outcome_true_cost_rollup to archived_v3_outcome_true_cost_rollup. It renames
+// only when the source exists and the destination does not; any other state is
+// logged and left alone rather than dropped or overwritten.
+func archiveOutcomeTrueCostRollup(ctx context.Context, db *sql.DB) error {
+	// The rename is one literal so TestReadonlyGrantsMatchV3Schema, which parses
+	// RENAME TABLE out of this file's source, sees the table leave the live set.
+	const (
+		from   = "outcome_true_cost_rollup"
+		to     = "archived_v3_outcome_true_cost_rollup"
+		rename = "RENAME TABLE outcome_true_cost_rollup TO archived_v3_outcome_true_cost_rollup"
+	)
+	exists := func(name string) (bool, error) {
+		var n int
+		err := db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.tables
+			  WHERE table_schema = DATABASE() AND table_name = ?`, name).Scan(&n)
+		return n > 0, err
+	}
+	src, err := exists(from)
+	if err != nil {
+		return err
+	}
+	dst, err := exists(to)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !src:
+		slog.Info("migration v80 outcome-closure: " + from + " absent, nothing to archive")
+	case dst:
+		slog.Warn("migration v80 outcome-closure: " + to + " already exists; leaving restored " + from + " in place")
+	default:
+		if _, err := db.ExecContext(ctx, rename); err != nil {
+			return err
+		}
+		slog.Info("migration v80 outcome-closure: archived " + from + " as " + to)
+	}
+	return nil
 }
 
 // mergeProjectToProduct renames `project` tag rows to `product`, handling the
@@ -3061,4 +3287,35 @@ func splitTopLevel(s string) []string {
 	}
 	parts = append(parts, s[start:])
 	return parts
+}
+
+// logBlankedAutoTeamNames reports what migration v79 did, from its own journal:
+// per-table counts and the distinct values blanked, or an explicit "nothing to
+// do". On the host where it matters the journal and this line are the only
+// record that exists, so the no-op case is logged rather than silent.
+func logBlankedAutoTeamNames(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx,
+		`SELECT source_table, COUNT(*), COUNT(DISTINCT old_team_name) FROM team_name_cleanup_journal GROUP BY source_table`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var attrs []any
+	for rows.Next() {
+		var tbl string
+		var n, distinct int
+		if err := rows.Scan(&tbl, &n, &distinct); err != nil {
+			return err
+		}
+		attrs = append(attrs, tbl+"_blanked", n, tbl+"_distinct_values", distinct)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(attrs) == 0 {
+		slog.Info("migration v79 blank-auto-team-names: nothing to do (no auto-shaped team names found)")
+		return nil
+	}
+	slog.Info("migration v79 blank-auto-team-names: blanked harness auto team names; see team_name_cleanup_journal for each value", attrs...)
+	return nil
 }

@@ -396,7 +396,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#F2495C",
+                  "fixedColor": "#686868",
                   "mode": "fixed"
                 }
               }
@@ -454,7 +454,7 @@
         "type": "mysql",
         "uid": "teamster-mysql"
       },
-      "description": "scope: outcome_true_cost_rollup, source_type='rework' \u2014 total cost of post-delivery corrections (remediates/reverts/addresses-limitation/fulfills-realization edges) attributed back to the original outcome, for the period.",
+      "description": "scope: outcome_cost_rollup (own spend) over the DISTINCT set of nodes in the remediating outcomes' decomposition subtrees (outcome_closure, pure_dag = 1) \u2014 each node counted once, however many remediators contain it. See semantic-conventions.md \u00a74.9 (Outcome cost tables: additive vs per-anchor), 4.9.3.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -506,7 +506,7 @@
             "uid": "teamster-mysql"
           },
           "format": "table",
-          "rawSql": "SELECT ROUND(SUM(cost_usd), 2) AS value\nFROM outcome_true_cost_rollup\nWHERE source_type = 'rework'\n  AND bucket_hour BETWEEN $__timeFrom() AND $__timeTo()",
+          "rawSql": "WITH remediators AS (\n    SELECT DISTINCT r.from_id AS outcome_id\n      FROM outcome_relations r\n      JOIN relation_kinds k ON k.kind = r.kind AND k.taxable = 1\n     WHERE r.from_type = 'outcome'\n),\ntaxable_nodes AS (\n    SELECT DISTINCT c.node\n      FROM outcome_closure c\n      JOIN remediators m ON m.outcome_id = c.anchor\n     WHERE c.pure_dag = 1\n),\ntax AS (\n    SELECT COALESCE(SUM(ocr.cost_usd), 0) AS c\n      FROM outcome_cost_rollup ocr\n      JOIN taxable_nodes t ON t.node = ocr.outcome_id\n     WHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n)\nSELECT ROUND(tax.c, 2) AS value FROM tax",
           "refId": "A"
         }
       ],
@@ -518,7 +518,7 @@
         "type": "mysql",
         "uid": "teamster-mysql"
       },
-      "description": "Rework Tax \u00f7 Total Attributed Spend (cost_facts, incl. unallocated \u2014 same denominator as the Total Attributed Spend panel above).",
+      "description": "Rework Tax ($) \u00f7 Total Attributed Spend (cost_facts, incl. unallocated \u2014 same denominator as the Total Attributed Spend panel above). See semantic-conventions.md \u00a74.9 (Outcome cost tables: additive vs per-anchor), 4.9.3.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -578,7 +578,7 @@
             "uid": "teamster-mysql"
           },
           "format": "table",
-          "rawSql": "SELECT ROUND(100.0 * rework.c / NULLIF(tot.c, 0), 2) AS value\nFROM (\n  SELECT COALESCE(SUM(cost_usd), 0) AS c\n  FROM outcome_true_cost_rollup\n  WHERE source_type = 'rework'\n    AND bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n) rework,\n(\n  SELECT COALESCE(SUM(cost_usd), 0) AS c\n  FROM cost_facts\n  WHERE timestamp BETWEEN $__timeFrom() AND $__timeTo()\n) tot",
+          "rawSql": "WITH remediators AS (\n    SELECT DISTINCT r.from_id AS outcome_id\n      FROM outcome_relations r\n      JOIN relation_kinds k ON k.kind = r.kind AND k.taxable = 1\n     WHERE r.from_type = 'outcome'\n),\ntaxable_nodes AS (\n    SELECT DISTINCT c.node\n      FROM outcome_closure c\n      JOIN remediators m ON m.outcome_id = c.anchor\n     WHERE c.pure_dag = 1\n),\ntax AS (\n    SELECT COALESCE(SUM(ocr.cost_usd), 0) AS c\n      FROM outcome_cost_rollup ocr\n      JOIN taxable_nodes t ON t.node = ocr.outcome_id\n     WHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n),\ntot AS (\n    SELECT COALESCE(SUM(cost_usd), 0) AS c\n      FROM cost_facts\n     WHERE timestamp BETWEEN $__timeFrom() AND $__timeTo()\n)\nSELECT ROUND(100 * tax.c / NULLIF(tot.c, 0), 3) AS value FROM tax, tot",
           "refId": "A"
         }
       ],
@@ -590,7 +590,7 @@
         "type": "mysql",
         "uid": "teamster-mysql"
       },
-      "description": "scope: COUNT(DISTINCT outcome_id) from outcome_true_cost_rollup where source_type='rework' \u2014 outcomes that carried post-delivery correction cost in the period.",
+      "description": "scope: outcomes that were reworked \u2014 DISTINCT originals (outcome_relations.to_id, taxable kinds) having at least one remediating outcome with own spend in the period (outcome_cost_rollup). Counted from the relation edges, not from closure rows, which also place rework under every ancestor of the reworked outcome. See semantic-conventions.md \u00a74.9 (Outcome cost tables: additive vs per-anchor), 4.9.3.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -641,7 +641,7 @@
             "uid": "teamster-mysql"
           },
           "format": "table",
-          "rawSql": "SELECT COUNT(DISTINCT outcome_id) AS value\nFROM outcome_true_cost_rollup\nWHERE source_type = 'rework'\n  AND bucket_hour BETWEEN $__timeFrom() AND $__timeTo()",
+          "rawSql": "SELECT COUNT(DISTINCT r.to_id) AS value\nFROM outcome_relations r\nJOIN relation_kinds k ON k.kind = r.kind AND k.taxable = 1\nJOIN outcome_cost_rollup ocr ON ocr.outcome_id = r.from_id\nWHERE r.from_type = 'outcome'\n  AND r.to_type = 'outcome'\n  AND ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()",
           "refId": "A"
         }
       ],
@@ -720,7 +720,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#808080",
+                  "fixedColor": "#B8B8B8",
                   "mode": "fixed"
                 }
               }
@@ -735,7 +735,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#F2495C",
+                  "fixedColor": "#686868",
                   "mode": "fixed"
                 }
               }
@@ -750,7 +750,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#FF780A",
+                  "fixedColor": "#3CB923",
                   "mode": "fixed"
                 }
               }
@@ -765,7 +765,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#FADE2A",
+                  "fixedColor": "#F02D32",
                   "mode": "fixed"
                 }
               }
@@ -780,7 +780,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#B877D9",
+                  "fixedColor": "#BE4BDC",
                   "mode": "fixed"
                 }
               }
@@ -795,7 +795,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#5794F2",
+                  "fixedColor": "#0096FF",
                   "mode": "fixed"
                 }
               }
@@ -810,7 +810,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#73BF69",
+                  "fixedColor": "#FAB900",
                   "mode": "fixed"
                 }
               }
@@ -825,7 +825,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#F2495C",
+                  "fixedColor": "#FAA073",
                   "mode": "fixed"
                 }
               }
@@ -840,7 +840,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#64A0C8",
+                  "fixedColor": "#00DCB4",
                   "mode": "fixed"
                 }
               }
@@ -855,7 +855,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#A9A9A9",
+                  "fixedColor": "#FF7DAF",
                   "mode": "fixed"
                 }
               }
@@ -968,7 +968,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#808080",
+                  "fixedColor": "#B8B8B8",
                   "mode": "fixed"
                 }
               }
@@ -983,7 +983,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#F2495C",
+                  "fixedColor": "#686868",
                   "mode": "fixed"
                 }
               }
@@ -998,7 +998,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#FADE2A",
+                  "fixedColor": "#DCB4FF",
                   "mode": "fixed"
                 }
               }
@@ -1013,7 +1013,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#73BF69",
+                  "fixedColor": "#B9D200",
                   "mode": "fixed"
                 }
               }
@@ -1028,7 +1028,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#B877D9",
+                  "fixedColor": "#FAB900",
                   "mode": "fixed"
                 }
               }
@@ -1043,7 +1043,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#5794F2",
+                  "fixedColor": "#00D7FF",
                   "mode": "fixed"
                 }
               }
@@ -1058,7 +1058,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#FF780A",
+                  "fixedColor": "#7D8223",
                   "mode": "fixed"
                 }
               }
@@ -1073,7 +1073,7 @@
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "#A9A9A9",
+                  "fixedColor": "#FF7DAF",
                   "mode": "fixed"
                 }
               }
@@ -1274,7 +1274,7 @@
         "type": "mysql",
         "uid": "teamster-mysql"
       },
-      "description": "scope: outcome_true_cost_rollup, source_type='rework' \u2014 rework cost grouped by miss_class (code=shipped-to-bug, design=addresses-limitation, spec=fulfills-realization). Answers: where do post-delivery mistakes originate?",
+      "description": "scope: outcome_cost_rollup (own spend), cost of outcomes carrying each miss class \u2014 NOT a split of Rework Tax ($): a node in the subtrees of remediators of more than one class is counted in each, so the bars can sum to more than the headline. A node is counted once per class however many remediators of that class contain it. code=shipped-to-bug, design=addresses-limitation, spec=fulfills-realization. See semantic-conventions.md \u00a74.9 (Outcome cost tables: additive vs per-anchor), 4.9.3.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1375,9 +1375,7 @@
         "fullHighlight": false,
         "groupWidth": 0.7,
         "legend": {
-          "calcs": [
-            "sum"
-          ],
+          "calcs": [],
           "displayMode": "table",
           "placement": "right",
           "showLegend": true
@@ -1401,7 +1399,7 @@
             "uid": "teamster-mysql"
           },
           "format": "table",
-          "rawSql": "SELECT\n  miss_class,\n  ROUND(SUM(cost_usd), 2) AS cost_usd\nFROM outcome_true_cost_rollup\nWHERE source_type = 'rework'\n  AND bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\nGROUP BY miss_class\nORDER BY cost_usd DESC",
+          "rawSql": "WITH taxable_class AS (\n    SELECT DISTINCT c.node, k.miss_class AS miss_class\n      FROM outcome_closure c\n      JOIN outcome_relations r ON r.from_type = 'outcome' AND r.from_id = c.anchor\n      JOIN relation_kinds k ON k.kind = r.kind AND k.taxable = 1\n     WHERE c.pure_dag = 1\n)\nSELECT tc.miss_class,\n       ROUND(SUM(ocr.cost_usd), 2) AS cost_usd\nFROM taxable_class tc\nJOIN outcome_cost_rollup ocr ON ocr.outcome_id = tc.node\nWHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\nGROUP BY tc.miss_class\nORDER BY cost_usd DESC",
           "refId": "A"
         }
       ],
@@ -1413,7 +1411,7 @@
         "type": "mysql",
         "uid": "teamster-mysql"
       },
-      "description": "scope: outcome_true_cost_rollup, source_type='rework' \u2014 rework cost grouped by relation_kind (only taxable kinds ever appear here: remediates, reverts, addresses-limitation, fulfills-realization).",
+      "description": "scope: outcome_cost_rollup (own spend), cost of outcomes carrying each taxable kind (remediates, reverts, addresses-limitation, fulfills-realization) \u2014 NOT a split of Rework Tax ($): a node under remediators of more than one kind is counted in each. A node is counted once per kind however many remediators of that kind contain it. See semantic-conventions.md \u00a74.9 (Outcome cost tables: additive vs per-anchor), 4.9.3.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1529,9 +1527,7 @@
         "fullHighlight": false,
         "groupWidth": 0.7,
         "legend": {
-          "calcs": [
-            "sum"
-          ],
+          "calcs": [],
           "displayMode": "table",
           "placement": "right",
           "showLegend": true
@@ -1555,7 +1551,7 @@
             "uid": "teamster-mysql"
           },
           "format": "table",
-          "rawSql": "SELECT\n  relation_kind,\n  ROUND(SUM(cost_usd), 2) AS cost_usd\nFROM outcome_true_cost_rollup\nWHERE source_type = 'rework'\n  AND bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\nGROUP BY relation_kind\nORDER BY cost_usd DESC",
+          "rawSql": "WITH taxable_class AS (\n    SELECT DISTINCT c.node, k.kind AS relation_kind\n      FROM outcome_closure c\n      JOIN outcome_relations r ON r.from_type = 'outcome' AND r.from_id = c.anchor\n      JOIN relation_kinds k ON k.kind = r.kind AND k.taxable = 1\n     WHERE c.pure_dag = 1\n)\nSELECT tc.relation_kind,\n       ROUND(SUM(ocr.cost_usd), 2) AS cost_usd\nFROM taxable_class tc\nJOIN outcome_cost_rollup ocr ON ocr.outcome_id = tc.node\nWHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\nGROUP BY tc.relation_kind\nORDER BY cost_usd DESC",
           "refId": "A"
         }
       ],
@@ -1580,7 +1576,7 @@
         "type": "mysql",
         "uid": "teamster-mysql"
       },
-      "description": "scope: rolled-up cost (outcome_true_cost_rollup: direct + workunit + child_outcome + rework), not flat cost_facts \u2014 one row per outcome with cost activity in the window, including outcomes whose only activity was rework or child-outcome rollup. Rework Cost column isolates the source_type='rework' share. Confidence % = (direct + inferred) share of messages, from cost_facts/usage_attribution. Designed for invoice/budget review export.",
+      "description": "scope: per-anchor, subtree-inclusive cost (outcome_closure joined to outcome_cost_rollup: the outcome, its decomposition descendants, and rework), shown beside the outcome's Own Cost (its own outcome_cost_rollup rows, closure depth 0) \u2014 one row per outcome with cost activity in its closure in the window. Rows are NOT additive: a descendant's dollar appears in every ancestor's row; sum Own Cost, never Cost. Rework Cost (incl. subtree) is the spend of every node in the closure that is inside a remediated subtree on any path (any-path taint), including a remediator's own decomposition subtree. Confidence % = (direct + inferred) share of messages, from cost_facts/usage_attribution. See semantic-conventions.md \u00a74.9 (Outcome cost tables: additive vs per-anchor). Designed for invoice/budget review export.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1639,7 +1635,31 @@
               },
               {
                 "id": "displayName",
-                "value": "Cost"
+                "value": "Cost (incl. subtree)"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "own_cost_usd"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "custom.align",
+                "value": "right"
+              },
+              {
+                "id": "displayName",
+                "value": "Own Cost"
               }
             ]
           },
@@ -1663,7 +1683,7 @@
               },
               {
                 "id": "displayName",
-                "value": "Rework Cost"
+                "value": "Rework Cost (incl. subtree)"
               },
               {
                 "id": "color",
@@ -1800,7 +1820,7 @@
             "uid": "teamster-mysql"
           },
           "format": "table",
-          "rawSql": "WITH true_cost AS (\n  SELECT\n    outcome_id,\n    ROUND(SUM(cost_usd), 4) AS cost_usd\n  FROM outcome_true_cost_rollup\n  WHERE bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  GROUP BY outcome_id\n),\nrework_cost AS (\n  SELECT\n    outcome_id,\n    ROUND(SUM(cost_usd), 4) AS rework_cost_usd\n  FROM outcome_true_cost_rollup\n  WHERE source_type = 'rework'\n    AND bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  GROUP BY outcome_id\n),\nmsg_agg AS (\n  SELECT\n    cf.entity_id,\n    COUNT(DISTINCT cf.message_id) AS messages,\n    SUM(cf.tokens) AS tokens,\n    MIN(DATE(cf.timestamp)) AS first_activity,\n    MAX(DATE(cf.timestamp)) AS last_activity\n  FROM cost_facts cf\n  WHERE cf.timestamp BETWEEN $__timeFrom() AND $__timeTo()\n    AND cf.entity_type = 'outcome'\n  GROUP BY cf.entity_id\n),\nconf AS (\n  SELECT\n    ua.entity_id,\n    ROUND(100.0 * SUM(CASE WHEN ua.method LIKE 'temporal_join%' THEN 1 ELSE 0 END) / COUNT(*), 1) AS confidence_pct\n  FROM usage_attribution ua\n  JOIN token_ledger tl ON tl.message_id = ua.message_id\n  WHERE tl.timestamp BETWEEN $__timeFrom() AND $__timeTo()\n    AND ua.entity_type = 'outcome'\n  GROUP BY ua.entity_id\n),\nprod AS (\n  SELECT etr.entity_id, MAX(t.tag_value) AS product\n  FROM entity_tags_resolved etr\n  JOIN tags t ON t.id = etr.tag_id AND t.tag_key = 'product'\n  WHERE etr.entity_type = 'outcome'\n  GROUP BY etr.entity_id\n),\nres AS (\n  SELECT etr.entity_id, MAX(t.tag_value) AS resolution\n  FROM entity_tags_resolved etr\n  JOIN tags t ON t.id = etr.tag_id AND t.tag_key = 'resolution'\n  WHERE etr.entity_type = 'outcome'\n  GROUP BY etr.entity_id\n)\nSELECT\n  COALESCE(o.title, tc.outcome_id) AS outcome,\n  COALESCE(p.product, '(untagged)') AS product,\n  o.status,\n  COALESCE(r.resolution, '') AS resolution,\n  ma.first_activity,\n  ma.last_activity,\n  COALESCE(ma.messages, 0) AS messages,\n  COALESCE(ma.tokens, 0) AS tokens,\n  tc.cost_usd,\n  COALESCE(rw.rework_cost_usd, 0) AS rework_cost_usd,\n  COALESCE(c.confidence_pct, 0) AS confidence_pct\nFROM true_cost tc\nJOIN outcomes o ON o.id = tc.outcome_id\nLEFT JOIN rework_cost rw ON rw.outcome_id = tc.outcome_id\nLEFT JOIN msg_agg ma ON ma.entity_id = tc.outcome_id\nLEFT JOIN prod p ON p.entity_id = tc.outcome_id\nLEFT JOIN res r ON r.entity_id = tc.outcome_id\nLEFT JOIN conf c ON c.entity_id = tc.outcome_id\nWHERE COALESCE(p.product, '(untagged)') IN (${product:sqlstring})\n  AND o.status IN (${status:sqlstring})\nORDER BY tc.cost_usd DESC\nLIMIT 200",
+          "rawSql": "WITH true_cost AS (\n  SELECT\n    c.anchor AS outcome_id,\n    ROUND(SUM(ocr.cost_usd), 4) AS cost_usd,\n    ROUND(SUM(CASE WHEN c.depth = 0 THEN ocr.cost_usd ELSE 0 END), 4) AS own_cost_usd,\n    ROUND(SUM(CASE WHEN c.any_rework = 1 THEN ocr.cost_usd ELSE 0 END), 4) AS rework_cost_usd\n  FROM outcome_closure c\n  JOIN outcome_cost_rollup ocr ON ocr.outcome_id = c.node\n  WHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()\n  GROUP BY c.anchor\n),\nmsg_agg AS (\n  SELECT\n    cf.entity_id,\n    COUNT(DISTINCT cf.message_id) AS messages,\n    SUM(cf.tokens) AS tokens,\n    MIN(DATE(cf.timestamp)) AS first_activity,\n    MAX(DATE(cf.timestamp)) AS last_activity\n  FROM cost_facts cf\n  WHERE cf.timestamp BETWEEN $__timeFrom() AND $__timeTo()\n    AND cf.entity_type = 'outcome'\n  GROUP BY cf.entity_id\n),\nconf AS (\n  SELECT\n    ua.entity_id,\n    ROUND(100.0 * SUM(CASE WHEN ua.method LIKE 'temporal_join%' THEN 1 ELSE 0 END) / COUNT(*), 1) AS confidence_pct\n  FROM usage_attribution ua\n  JOIN token_ledger tl ON tl.message_id = ua.message_id\n  WHERE tl.timestamp BETWEEN $__timeFrom() AND $__timeTo()\n    AND ua.entity_type = 'outcome'\n  GROUP BY ua.entity_id\n),\nprod AS (\n  SELECT etr.entity_id, MAX(t.tag_value) AS product\n  FROM entity_tags_resolved etr\n  JOIN tags t ON t.id = etr.tag_id AND t.tag_key = 'product'\n  WHERE etr.entity_type = 'outcome'\n  GROUP BY etr.entity_id\n),\nres AS (\n  SELECT etr.entity_id, MAX(t.tag_value) AS resolution\n  FROM entity_tags_resolved etr\n  JOIN tags t ON t.id = etr.tag_id AND t.tag_key = 'resolution'\n  WHERE etr.entity_type = 'outcome'\n  GROUP BY etr.entity_id\n)\nSELECT\n  COALESCE(o.title, tc.outcome_id) AS outcome,\n  COALESCE(p.product, '(untagged)') AS product,\n  o.status,\n  COALESCE(r.resolution, '') AS resolution,\n  ma.first_activity,\n  ma.last_activity,\n  COALESCE(ma.messages, 0) AS messages,\n  COALESCE(ma.tokens, 0) AS tokens,\n  tc.cost_usd,\n  tc.own_cost_usd,\n  tc.rework_cost_usd,\n  COALESCE(c.confidence_pct, 0) AS confidence_pct\nFROM true_cost tc\nJOIN outcomes o ON o.id = tc.outcome_id\nLEFT JOIN msg_agg ma ON ma.entity_id = tc.outcome_id\nLEFT JOIN prod p ON p.entity_id = tc.outcome_id\nLEFT JOIN res r ON r.entity_id = tc.outcome_id\nLEFT JOIN conf c ON c.entity_id = tc.outcome_id\nWHERE COALESCE(p.product, '(untagged)') IN (${product:sqlstring})\n  AND o.status IN (${status:sqlstring})\nORDER BY tc.cost_usd DESC\nLIMIT 200",
           "refId": "A"
         }
       ],

@@ -5,21 +5,28 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/bmjdotnet/teamster/internal/codexconfig"
 	"github.com/bmjdotnet/teamster/internal/config"
 	"github.com/bmjdotnet/teamster/internal/installbackup"
 	"github.com/bmjdotnet/teamster/internal/redact"
+	"github.com/bmjdotnet/teamster/internal/teammatemode"
+	"github.com/bmjdotnet/teamster/internal/toolgrants"
 	"github.com/bmjdotnet/teamster/internal/version"
 	"gopkg.in/yaml.v3"
 )
@@ -34,7 +41,8 @@ spend is attributed. Skip it only for throwaway conversations.
 
 ## Activity Reporting
 
-You have three MCP tools from the ` + "`activity`" + ` server. Use them:
+You have three MCP tools from the ` + "`activity`" + ` server, plus the WMS focus
+call. Use them:
 
 1. **` + "`reportActivity(type, message)`" + `** — call at the start of each turn before
    doing work. Types: thought, reading, writing, executing, planning, reviewing.
@@ -46,10 +54,12 @@ You have three MCP tools from the ` + "`activity`" + ` server. Use them:
 3. **` + "`completeActivity(message)`" + `** — call when you finish a task or turn
    objective. Short phrase: 'fixed auth bug, tests pass'.
 
-4. **` + "`wms_setFocus(entityType, entityID, focus)`" + `** — call once when you
-   start working on a WMS entity (Outcome or WorkUnit). This is the
+4. **` + "`wms_claimWorkUnit(id=<work unit id>)`" + `** — call first when you start
+   work scoped to a WorkUnit. It returns your brief and requests the
    cost-bearing focus: every token you spend lands on the entity your
-   WMS focus points at. Set it once; it stays active until you change it.
+   WMS focus points at. Use **` + "`wms_setFocus(entityType, entityID, focus)`" + `**
+   for an Outcome or work not scoped to a WorkUnit, or if the claim's focus
+   doesn't land. The focus stays active until you change it.
    Without it, your cost lands in ` + "`unallocated`" + `.
 
 This is how the team monitors what you're doing. Every turn. No exceptions.
@@ -180,6 +190,7 @@ problem disappears.
 | Generic role names (@builder) | No affinity, no context advantage |
 | Shutdown before human acceptance | Human hasn't reviewed — rework may be needed |
 | Lead relaying between peers | Agents message each other directly |
+| Content in a SendMessage to a teammate | hookd flags SendMessage content to a teammate; use the mailbox |
 | Unverified work presented as done | Build, test, exercise before reporting complete |
 | Asking human to run tests | The test agent is the operator — human reviews results |
 | Briefing agents without naming parallel peers | Agents can't discover each other — lead must say who else is active |
@@ -339,6 +350,7 @@ func run() error {
 	env := flag.String("env", "", "TEAMSTER_ENV value (e.g. production)")
 	backupDir := flag.String("backup-dir", "", "backup.backup_dir value (absolute path for backup snapshots)")
 	backupSchedule := flag.String("backup-schedule", "", "backup.schedule value (e.g. 1h, 30m)")
+	mailboxChannel := flag.String("mailbox-channel", "", "mailbox waker channel: on | off | unset (keep the values already in teamster.yaml; a fresh install leaves it off). Writes mailbox.subscribe.enabled and mailbox.wake.mod")
 	codexMode := flag.String("codex-mode", "", "codex wiring mode: install (force, error if codex absent) | none (skip, even if present) | unset (auto-detect, default)")
 	debugLogPath := flag.String("debug-log", "", "append structured trace events to this file (Round 0 instrumentation)")
 	flag.Parse()
@@ -389,7 +401,12 @@ func run() error {
 		"env", *env,
 		"debug_log", *debugLogPath,
 		"codex_mode", *codexMode,
+		"mailbox_channel", *mailboxChannel,
 	)
+
+	if *mailboxChannel != "" && *mailboxChannel != "on" && *mailboxChannel != "off" {
+		return fmt.Errorf("--mailbox-channel must be 'on' or 'off', got %q", *mailboxChannel)
+	}
 
 	if *repoDir == "" {
 		dlog("ERROR", "teamster-install.flags", "missing --repo")
@@ -435,15 +452,8 @@ func run() error {
 	}
 	// Copy service binaries when mode=install. The supervisor looks for these
 	// at <basedir>/bin/{prometheus,otelcol-contrib,grafana,grafana-server}.
-	for _, b := range modeBinaries(*otelcolMode, *prometheusMode, *grafanaMode) {
-		src := filepath.Join(*buildDir, b)
-		if _, err := os.Stat(src); os.IsNotExist(err) {
-			continue
-		}
-		dst := filepath.Join(*basedir, "bin", b)
-		if err := copyFile(src, dst, 0o755); err != nil {
-			return fmt.Errorf("copying binary %s: %w", b, err)
-		}
+	if err := copyModeBinaries(*buildDir, *basedir, modeBinaries(*otelcolMode, *prometheusMode, *grafanaMode), os.Stdout, os.Stderr); err != nil {
+		return err
 	}
 	// Copy Grafana's full asset tree to <basedir>/var/grafana-home/ when
 	// grafana mode=install. grafana-server requires public/ and conf/ at --homepath.
@@ -515,6 +525,9 @@ func run() error {
 		)
 	}
 	dtrace("teamster-install.copytree", "<<", "skel")
+	if err := writeClaudeMDBundle(filepath.Join(*basedir, claudeMDBundlePath)); err != nil {
+		return fmt.Errorf("rendering %s: %w", claudeMDBundlePath, err)
+	}
 	if priorClaudeMD != nil {
 		if err := os.WriteFile(claudeMDBasedir, priorClaudeMD, 0o644); err != nil {
 			dlog("WARN", "teamster-install.copytree", "restore CLAUDE.md failed", "err", err.Error())
@@ -556,6 +569,18 @@ func run() error {
 		dlog("WARN", "teamster-install.prune-dashboards", "prune failed", "err", err.Error())
 	} else if n > 0 {
 		dlog("INFO", "teamster-install.prune-dashboards", "removed orphan dashboards", "count", fmt.Sprintf("%d", n))
+	}
+
+	// 3c. Mirror the installer-owned plugin trees. Same root cause as 3b: an
+	// upgrade left files skel had dropped (e.g. bootstrap/references/*.md moved
+	// into dispatch-pack/) next to their replacements, where agents read them.
+	for _, rel := range ownedPluginTrees {
+		n, err := pruneExtraneous(filepath.Join(skelDir, rel), filepath.Join(*basedir, rel))
+		if err != nil {
+			dlog("WARN", "teamster-install.prune-plugin", "prune failed", "tree", rel, "err", err.Error())
+		} else if n > 0 {
+			dlog("INFO", "teamster-install.prune-plugin", "removed stale entries", "tree", rel, "count", fmt.Sprintf("%d", n))
+		}
 	}
 
 	// 4. Resolve ports. On upgrade installs, preserve ports from the existing
@@ -613,7 +638,9 @@ func run() error {
 			otelCodexHTTPPort = findFreePort(4329)
 		}
 	}
+	ports.healthMetrics = resolveAndAnnounceHealthMetricsPort(prior.HealthCollector.MetricsPort, *basedir)
 	dlog("INFO", "teamster-install.ports", "found free ports",
+		"health_metrics", fmt.Sprintf("%d", ports.healthMetrics),
 		"hookd", fmt.Sprintf("%d", port),
 		"prometheus", fmt.Sprintf("%d", ports.prometheus),
 		"grafana", fmt.Sprintf("%d", ports.grafana),
@@ -939,7 +966,7 @@ func run() error {
 		user := currentUsername()
 		m := strings.ReplaceAll(string(data), "__BASEDIR__", *basedir)
 		m = strings.ReplaceAll(m, "__USER__", user)
-		m = strings.Replace(m, "/bin/health-collector\n", "/bin/health-collector --metrics-addr=:9126\n", 1)
+		m = withMetricsAddr(m, ports.healthMetrics)
 		if effectiveDSN != "" {
 			m = insertIntoServiceSection(m, dsnEnvLine(secretsPath))
 		}
@@ -1010,6 +1037,7 @@ func run() error {
 		ports:              ports,
 		otelHTTP:           otelHTTPPort,
 		otelCodexHTTP:      otelCodexHTTPPort,
+		mailboxChannel:     *mailboxChannel,
 	})
 
 	// Merge backup: section into teamster.yaml. Runs AFTER writeYAMLConfig so the
@@ -1037,7 +1065,7 @@ func run() error {
 	// 6. Merge hooks into ~/.claude/settings.json.
 	home := homeDir()
 	hookBin := filepath.Join(*basedir, "bin", "teamster")
-	statuslineBin := filepath.Join(*basedir, "lib", "scripts", "teamster-statusline.sh")
+	statuslineBin := filepath.Join(*basedir, "lib", "scripts", "teamster-statusline.py")
 	settingsPath := filepath.Join(home, ".claude", "settings.json")
 	dataDir := filepath.Join(*basedir, "var")
 	extraVars := map[string]string{}
@@ -1058,6 +1086,9 @@ func run() error {
 	}
 	if ports.prometheus != 0 {
 		extraVars["TEAMSTER_PROMETHEUS_PORT"] = fmt.Sprintf("%d", ports.prometheus)
+	}
+	if ports.healthMetrics != 0 {
+		extraVars["TEAMSTER_HEALTH_METRICS_PORT"] = fmt.Sprintf("%d", ports.healthMetrics)
 	}
 	if ports.grafana != 0 {
 		extraVars["TEAMSTER_GRAFANA_PORT"] = fmt.Sprintf("%d", ports.grafana)
@@ -1085,23 +1116,26 @@ func run() error {
 		extraVars["OTEL_RESOURCE_ATTRIBUTES"] = fmt.Sprintf("deployment.environment=%s", envLabel)
 		extraVars["CLAUDE_CODE_ENABLE_TELEMETRY"] = "1"
 	}
-	if err := mergeSettings(settingsPath, hookBin, statuslineBin, ports.hookServerURL, dataDir, port, extraVars, domainCfg, modes, ports); err != nil {
+	// The mod verdict decides whether subagentStatusLine is wired, so it must
+	// be on disk before the settings merge (and before installPlugin copies).
+	applyModFloor(*basedir)
+	if err := mergeSettings(settingsPath, hookBin, statuslineBin, ports.hookServerURL, dataDir, port, extraVars, domainCfg, modes, ports, modAvailable(*basedir)); err != nil {
 		return fmt.Errorf("merging settings.json: %w", err)
 	}
 
 	// 7. Register MCP servers.
 	activityBin := filepath.Join(*basedir, "bin", "activity-mcp")
-	wmsBin := filepath.Join(*basedir, "bin", "wms-mcp")
-	rosterBin := filepath.Join(*basedir, "bin", "roster-mcp")
-	healthBin := filepath.Join(*basedir, "bin", "health-mcp")
-	for _, mcp := range []struct{ name, bin string }{
-		{"activity", activityBin},
-		{"wms", wmsBin},
-		{"roster", rosterBin},
-		{"health", healthBin},
-	} {
-		registerMCPServer(mcp.name, mcp.bin)
+	registerMCPServer("activity", activityBin)
+	// wms, roster, health and mailbox are served by hookd, which identifies
+	// each call from its own PreToolUse hook. registerMCPServerHTTP replaces a
+	// stdio entry left by an older install. The wms-mcp binary stays for Codex,
+	// which runs it over stdio; roster-mcp and health-mcp stay for any operator
+	// who registers them by hand, and refuse what they cannot attribute.
+	hubBase := strings.TrimSuffix(strings.TrimRight(ports.hookServerURL, "/"), "/event")
+	for _, name := range toolgrants.HubHTTPServers {
+		registerMCPServerHTTP(name, ports.hookServerURL)
 	}
+	wmsURL, rosterURL, healthURL := hubBase+"/mcp/wms", hubBase+"/mcp/roster", hubBase+"/mcp/health"
 
 	// 8. Write/merge ~/.claude/CLAUDE.md.
 	claudeMDPath := filepath.Join(home, ".claude", "CLAUDE.md")
@@ -1144,7 +1178,11 @@ func run() error {
 		}
 	}
 
-	// 12. Print summary.
+	// 12. Print summary. teammateMode is reported, never written
+	// (RECOMMENDATION.md §3.1-C): the installer supports every backend and
+	// only tells the operator which shape this host's teammates will take.
+	_, teammateModeStatus := teammatemode.Report(home, os.Getenv)
+	dlog("INFO", "teamster-install.teammate-mode", "effective teammateMode", "resolved", teammateModeStatus)
 	fmt.Printf(`
 Teamster installed to: %s
 
@@ -1160,14 +1198,15 @@ Teamster installed to: %s
   CLAUDE.md:     %s (updated)
   plugin:        %s
   codex:         %s
+  teammateMode:  %s
 
 Start hookd:     %s
 Watch activity:  %s
 `,
 		*basedir,
 		binPath, dataDir,
-		port, hookBin, activityBin, wmsBin, rosterBin, healthBin,
-		settingsPath, claudeMDPath, pluginStatus, codexStatus,
+		port, hookBin, activityBin, wmsURL, rosterURL, healthURL,
+		settingsPath, claudeMDPath, pluginStatus, codexStatus, teammateModeStatus,
 		filepath.Join(*basedir, "bin", "hookd"),
 		filepath.Join(*basedir, "bin", "feed"),
 	)
@@ -1373,6 +1412,112 @@ func removeMCPFromFile(path, name string) error {
 	return os.WriteFile(path, append(out, '\n'), 0o644)
 }
 
+// readMCPURL returns the configured url for the named MCP server in an MCP
+// config file, or "" if absent or not an HTTP entry.
+func readMCPURL(claudeJSONPath, name string) string {
+	data, err := os.ReadFile(claudeJSONPath)
+	if err != nil {
+		return ""
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return ""
+	}
+	raw, ok := doc["mcpServers"]
+	if !ok {
+		return ""
+	}
+	var servers map[string]struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(raw, &servers); err != nil {
+		return ""
+	}
+	return servers[name].URL
+}
+
+// registerMCPServerHTTP is the HTTP-transport analogue of registerMCPServer: it
+// registers name as {"type":"http","url":"<hub>/mcp/<name>"} in user scope and
+// removes stale entries (stdio or a different URL) from every scope. hookURL may
+// be the hub base URL or the /event endpoint URL; a trailing /event is stripped.
+func registerMCPServerHTTP(name, hookURL string) {
+	home := homeDir()
+	base := strings.TrimSuffix(strings.TrimRight(hookURL, "/"), "/event")
+	desiredURL := base + "/mcp/" + name
+
+	type scopeFile struct {
+		scope string
+		path  string
+	}
+	scopeFiles := []scopeFile{
+		{"local", filepath.Join(home, ".mcp.json")},
+		{"project", filepath.Join(home, ".claude", "mcp.json")},
+		{"user", filepath.Join(home, ".claude.json")},
+	}
+
+	needsAdd := true
+	for _, sf := range scopeFiles {
+		cmd := readMCPCommand(sf.path, name)
+		url := readMCPURL(sf.path, name)
+		if cmd == "" && url == "" {
+			continue
+		}
+		if cmd == "" && url == desiredURL && sf.scope == "user" {
+			needsAdd = false
+			continue
+		}
+		old := cmd
+		if old == "" {
+			old = url
+		}
+		fmt.Printf("MCP server %q: removing stale entry from %s scope (%s)\n  old: %s\n", name, sf.scope, sf.path, old)
+		switch sf.scope {
+		case "local", "project":
+			if err := removeMCPFromFile(sf.path, name); err != nil {
+				fmt.Printf("Warning: could not remove MCP %q from %s: %v\n", name, sf.path, err)
+			}
+		default:
+			rmCmd := exec.Command("claude", "mcp", "remove", "--scope", "user", name)
+			rmCmd.Stdout = os.Stdout
+			rmCmd.Stderr = os.Stderr
+			if err := rmCmd.Run(); err != nil {
+				fmt.Printf("Warning: could not remove MCP %q from %s scope: %v\n", name, sf.scope, err)
+			}
+		}
+		needsAdd = true
+	}
+
+	if !needsAdd {
+		fmt.Printf("MCP server %q: up to date (%s)\n", name, desiredURL)
+		return
+	}
+
+	addJSON := fmt.Sprintf(`{"type":"http","url":%q}`, desiredURL)
+	claudePath, lookErr := exec.LookPath("claude")
+	if lookErr != nil {
+		fmt.Printf("\nNote: MCP server %q — claude not found in PATH.\n", name)
+		fmt.Printf("Run manually:\n  claude mcp add-json --scope user %s '%s'\n\n", name, addJSON)
+		return
+	}
+
+	userScopePath := filepath.Join(home, ".claude.json")
+	if _, err := installbackup.Backup(userScopePath); err != nil {
+		fmt.Printf("Warning: could not back up %s before claude mcp add-json: %v\n", userScopePath, err)
+	}
+
+	var errBuf strings.Builder
+	addCmd := exec.Command(claudePath, "mcp", "add-json", "--scope", "user", name, addJSON)
+	addCmd.Stdout = os.Stdout
+	addCmd.Stderr = &errBuf
+	if err := addCmd.Run(); err != nil {
+		fmt.Printf("\nNote: MCP server %q — claude exec failed: %v\n", name, err)
+		if s := strings.TrimSpace(errBuf.String()); s != "" {
+			fmt.Printf("  stderr: %s\n", s)
+		}
+		fmt.Printf("Run manually:\n  claude mcp add-json --scope user %s '%s'\n\n", name, addJSON)
+	}
+}
+
 // readMCPCommand returns the currently registered command for the named MCP server,
 // or "" if not found or unreadable.
 func readMCPCommand(claudeJSONPath, name string) string {
@@ -1488,6 +1633,60 @@ func pruneOrphanDashboards(skelRoot, dst string) (int, error) {
 		removed++
 	}
 	return removed, nil
+}
+
+// ownedPluginTrees are the BASEDIR-relative dirs whose contents the installer
+// owns outright: skel is authoritative, so anything there that skel no longer
+// ships is stale and pruned. Nothing writes runtime state into them.
+var ownedPluginTrees = []string{
+	filepath.Join("lib", "plugin"),
+	filepath.Join("lib", ".claude-plugin"),
+	filepath.Join("lib", "codex-plugin"),
+}
+
+// pruneExtraneous removes every entry under dst that has no counterpart (by
+// relative path) under src, so that after a copy of src over dst, dst mirrors
+// src. A missing src is an error rather than "prune everything"; a missing dst
+// is a no-op. Returns the number of top-most entries removed.
+func pruneExtraneous(src, dst string) (int, error) {
+	if src == "" || dst == "" || filepath.Clean(dst) == string(filepath.Separator) {
+		return 0, fmt.Errorf("refusing to prune with src=%q dst=%q", src, dst)
+	}
+	if info, err := os.Stat(src); err != nil {
+		return 0, fmt.Errorf("prune source %s: %w", src, err)
+	} else if !info.IsDir() {
+		return 0, fmt.Errorf("prune source %s is not a directory", src)
+	}
+	if _, err := os.Lstat(dst); os.IsNotExist(err) {
+		return 0, nil
+	}
+	removed := 0
+	err := filepath.WalkDir(dst, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == dst {
+			return nil
+		}
+		rel, err := filepath.Rel(dst, path)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Lstat(filepath.Join(src, rel)); err == nil {
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.RemoveAll(path); err != nil {
+			return fmt.Errorf("remove stale %s: %w", path, err)
+		}
+		removed++
+		if d.IsDir() {
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	return removed, err
 }
 
 func copyTreeCounting(src, dst string) (copyTreeStats, error) {
@@ -1626,10 +1825,11 @@ type hookMatcher struct {
 // hookEventNames is the full set of Claude Code hook events Teamster wires
 // itself into, shared by both the live-settings merge and the fragment
 // writer so the two paths can never drift apart. SubagentStart/SubagentStop
-// fire for Agent-tool (Task tool) subagent spawns — a different population
-// from Agent Teams teammates, which do not fire these (see CLAUDE.md
-// Pitfalls). TeammateIdle is the only push signal for teammate idle
-// transitions; TaskCompleted fires per in_progress task at turn end.
+// fire for Agent-tool (Task tool) subagent spawns and also for Agent Teams
+// teammates; for a teammate both fire again on every turn-resume, so they are
+// per turn, not once per teammate (see CLAUDE.md Pitfalls). TeammateIdle is
+// the only push signal for teammate idle transitions; TaskCompleted fires per
+// in_progress task at turn end.
 var hookEventNames = []string{
 	"UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop",
 	"SubagentStart", "SubagentStop", "TeammateIdle", "TaskCompleted",
@@ -1650,7 +1850,7 @@ var hookEventNames = []string{
 // They feed into the domain-flag dispatch indirectly: --teamster-server's
 // flag-absent + bundle-absent + key-absent branch (case 4: no-op) means the
 // installer's own URL still wins as a final fallback applied here.
-func mergeSettings(path, hookBin, statuslineBin, hookServerURL, dataDir string, port int, extraVars map[string]string, cfg domainConfig, modes modeConfig, ports portConfig) error {
+func mergeSettings(path, hookBin, statuslineBin, hookServerURL, dataDir string, port int, extraVars map[string]string, cfg domainConfig, modes modeConfig, ports portConfig, modAvail bool) error {
 	_ = port          // kept in signature for symmetry; URL already encodes port
 	_ = hookServerURL // carried via ports.hookServerURL; kept for call-site readability
 	dtrace("teamster-install.merge", ">>", "mergeSettings", "path", path)
@@ -1714,10 +1914,7 @@ func mergeSettings(path, hookBin, statuslineBin, hookServerURL, dataDir string, 
 			existingPerms[s] = true
 		}
 	}
-	for _, perm := range []string{
-		"mcp__activity__*", "mcp__wms__*",
-		"Bash(*)", "Read(*)", "Write(*)", "Edit(*)", "WebSearch(*)", "WebFetch(*)",
-	} {
+	for _, perm := range claudePermissionAllow() {
 		if !existingPerms[perm] {
 			allowList = append(allowList, perm)
 		}
@@ -1738,13 +1935,15 @@ func mergeSettings(path, hookBin, statuslineBin, hookServerURL, dataDir string, 
 	}
 	settings["hooks"] = hooks
 
+	applyHostName(env)
+
 	// statusLine + subagentStatusLine: forward Claude Code's exact,
 	// plan-aware context_window_size to hookd's POST /context (see
 	// context-window-detection.md), chaining any pre-existing operator
 	// command so their own display keeps working. Non-destructive, same
 	// wrap-don't-clobber pattern as hooks above.
 	applyStatusLine(settings, env, "statusLine", statuslineBin, "TEAMSTER_STATUSLINE_CHAIN")
-	applyStatusLine(settings, env, "subagentStatusLine", statuslineBin, "TEAMSTER_SUBAGENT_STATUSLINE_CHAIN")
+	applySubagentStatusLine(settings, env, statuslineBin, modAvail)
 
 	out, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
@@ -1841,6 +2040,13 @@ func readExistingEnvVar(settingsPath, key string) (string, error) {
 	return val, nil
 }
 
+// claudePermissionAllow is the permissions.allow list the installer
+// writes to settings.json and the stage-only fragment.
+func claudePermissionAllow() []string {
+	return append(toolgrants.ClaudePermissionPatterns(),
+		"Bash(*)", "Read(*)", "Write(*)", "Edit(*)", "WebSearch(*)", "WebFetch(*)")
+}
+
 // writeSettingsFragment writes BASEDIR/etc/settings.fragment.json with the env/hooks/permissions
 // blocks that the operator would want to merge into ~/.claude/settings.json. Used in stage-only
 // (--isolated) mode so the operator can inspect or merge manually without the installer
@@ -1867,10 +2073,7 @@ func writeSettingsFragment(path, hookBin, hookServerURL, dataDir string, port in
 		},
 		"hooks": hookEvents,
 		"permissions": map[string]interface{}{
-			"allow": []string{
-				"mcp__activity__*", "mcp__wms__*",
-				"Bash(*)", "Read(*)", "Write(*)", "Edit(*)", "WebSearch(*)", "WebFetch(*)",
-			},
+			"allow": claudePermissionAllow(),
 		},
 	}
 	out, err := json.MarshalIndent(fragment, "", "  ")
@@ -1931,7 +2134,9 @@ func applyStatusLine(settings map[string]interface{}, env map[string]interface{}
 }
 
 func isTeamsterStatusline(cmd, statuslineBin string) bool {
-	return cmd == statuslineBin || strings.HasSuffix(cmd, "/teamster-statusline.sh")
+	// Both names: an install made before the Python port has the .sh wired and
+	// it must read as ours, not be saved as the operator's chain command.
+	return cmd == statuslineBin || strings.HasSuffix(cmd, "/teamster-statusline.py") || strings.HasSuffix(cmd, "/teamster-statusline.sh")
 }
 
 // installPlugin registers the Teamster plugin and enables it in settings.json.
@@ -1974,6 +2179,9 @@ func installPlugin(pluginDir, settingsPath string) string {
 	}
 	if err := copyTree(pluginDir, cacheDir); err != nil {
 		return "failed (cannot copy to cache: " + err.Error() + ")"
+	}
+	if _, err := pruneExtraneous(pluginDir, cacheDir); err != nil {
+		return "failed (cannot prune stale cache entries: " + err.Error() + ")"
 	}
 
 	// Step 4: Write installed_plugins.json entry.
@@ -2122,46 +2330,585 @@ func enablePluginInSettings(path, pluginKey string) error {
 	return os.WriteFile(path, append(out, '\n'), 0o644)
 }
 
-// mergeClaudeMD appends the activity protocol to CLAUDE.md if not already present.
-func mergeClaudeMD(path string) error {
-	existing, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
+// Managed-block sentinels. Everything between them (inclusive) belongs to
+// teamster and is replaced wholesale whenever it differs from the shipped
+// activityProtocol; everything outside is the user's and is never touched.
+// One block (not three) because the three sections are one protocol that
+// refers to itself (Getting Started -> Activity Reporting -> Eight Rules);
+// a user who wants a section gone edits it out of their own file's non-managed
+// text or removes the whole block, rather than keeping a partial protocol.
+// The "claude-md:" namespace lets a future second managed block coexist
+// without making the file look like it has two blocks of this one.
+const (
+	claudeMDBeginPrefix = "<!-- teamster:begin claude-md:"
+	claudeMDBegin       = claudeMDBeginPrefix + " managed block; replaced on every install, edit outside it -->"
+	claudeMDEnd         = "<!-- teamster:end claude-md -->"
+)
+
+// maxLegacySectionLines bounds how far legacy matching looks for the end of a
+// shipped section: the prefix search is O(n^2) in hashing work, so this caps a
+// heading followed by thousands of user lines at a fixed cost (~50ms worst
+// case). It MUST exceed the longest shipped section (130 lines vs 600 today);
+// TestLegacySectionCapExceedsShippedSections enforces that.
+const maxLegacySectionLines = 600
+
+// legacyProtocolSections are SHA-256 hashes (see protocolSectionHash) of every
+// revision of each activityProtocol section (Getting Started, Activity
+// Reporting, Eight Rules) teamster has shipped, as the text of the section
+// from its "## " heading to the end of its last line. Legacy migration only
+// removes a section whose hash is listed here: an unlisted section under one
+// of our headings was hand-edited (or is from an unknown fork) and is left
+// alone. Whenever the text of ANY of the three sections changes, ADD the new
+// text's hash and KEEP the old ones. Two tests enforce this:
+// TestLegacyProtocolHashesCoverShippedText (current text) and
+// TestLegacyProtocolHashesCoverGitHistory (every revision on any branch).
+var legacyProtocolSections = map[string]bool{
+	"d21b561bae74af7949342fa602f175b10a1649f188fc0019bbd01b1ed20638d7": true, // Getting Started
+	"7813c6c294c25e40139afed7a3b33bad4ead18e5a3401af4c2cad5d53ced2da5": true, // Activity Reporting
+	"292fcf5e1ca718589e45d29a72573c9ff31717693a626824f83f857b720a6162": true, // Activity Reporting, wms_claimWorkUnit bullet (cd882d8, wt/wmsclaim)
+	"5fe90a671b347dad4ebf304bd0521f6cfe299dfa2db381c2fbd80f653efd4110": true, // Activity Reporting, condensed text written by skel/lib/scripts/remote-setup.sh
+	"b5f9fddb2cc0f0e9e56d69366eed30ab647ac494347c7c4ef129c8b51363b10c": true, // Eight Rules, condensed RETIRED text written by remote-setup.sh (kept so it is adopted, not blamed on the user)
+	"634c32c36710d53849d181e3ada282f18c7f2d46a42b3cb0da44b45671f89ff5": true, // Eight Rules, v0.1.0
+	"4ebde71816751d6b7e84805a6e5ef3dab2f6c11fd352adbcceede417ade824a1": true, // Eight Rules, v0.4.0
+	"29a3c0dc04492ae933155d71319ed535d46d285b550b1ab4c9467107165c3b9e": true, // Eight Rules, v0.4.0 + mailbox SendMessage-content row
+}
+
+var legacyProtocolHeadings = map[string]bool{
+	"## Getting Started with Teamster":  true,
+	"## Activity Reporting":             true,
+	"## The Eight Rules of Agent Teams": true,
+}
+
+// protocolSectionHash hashes a section's text with CRLF normalised to LF and
+// surrounding whitespace trimmed, so a CRLF round-trip or trailing blank
+// lines do not defeat recognition.
+func protocolSectionHash(span string) string {
+	span = strings.ReplaceAll(span, "\r\n", "\n")
+	sum := sha256.Sum256([]byte(strings.TrimSpace(span)))
+	return hex.EncodeToString(sum[:])
+}
+
+// managedClaudeMDBlock renders the block. superseded lists the headings of
+// older, user-edited teamster sections that survive elsewhere in the file; the
+// block then says in-band that it is authoritative. Headings only, never line
+// numbers, so the block's text depends on nothing that shifts when the user
+// edits around it (that is what keeps a second install a byte-identical no-op).
+func managedClaudeMDBlock(superseded ...string) string {
+	var b strings.Builder
+	b.WriteString(claudeMDBegin + "\n")
+	if len(superseded) > 0 {
+		quoted := make([]string, len(superseded))
+		for i, h := range superseded {
+			quoted[i] = "`" + h + "`"
+		}
+		b.WriteString(claudeMDNotePrefix + strings.Join(quoted, ", ") + claudeMDNoteSuffix)
+	}
+	b.WriteString(strings.Trim(activityProtocol, "\n") + "\n" + claudeMDEnd + "\n")
+	return b.String()
+}
+
+const (
+	claudeMDNotePrefix = "> Note: this file also contains an older, hand-edited copy of: "
+	claudeMDNoteSuffix = ". This managed block is teamster's current protocol and is authoritative; where they disagree, this block wins.\n\n"
+)
+
+// claudeMDBundlePath is where, relative to BASEDIR (and to skel/), the
+// managed block ships for remotes: install-remote.sh bundles it and the
+// client-mode installer copies it, and skel/lib/scripts/claude-md-merge.py
+// applies it to a remote's ~/.claude/CLAUDE.md the way mergeClaudeMD does
+// here. The skel copy exists because client mode has no Go to render it;
+// TestClaudeMDBundleFileIsCurrent keeps it equal to claudeMDBundle().
+const claudeMDBundlePath = "lib/claude-md-block.json"
+
+// claudeMDBundle renders the managed block and everything the Python port
+// needs to place it exactly as mergeClaudeMD would.
+func claudeMDBundle() ([]byte, error) {
+	var hashes, headings []string
+	for h := range legacyProtocolSections {
+		hashes = append(hashes, h)
+	}
+	for h := range legacyProtocolHeadings {
+		headings = append(headings, h)
+	}
+	sort.Strings(hashes)
+	sort.Strings(headings)
+	out, err := json.MarshalIndent(map[string]interface{}{
+		"block":                    managedClaudeMDBlock(),
+		"begin":                    claudeMDBegin,
+		"begin_prefix":             claudeMDBeginPrefix,
+		"end":                      claudeMDEnd,
+		"protocol":                 strings.Trim(activityProtocol, "\n"),
+		"note_prefix":              claudeMDNotePrefix,
+		"note_suffix":              claudeMDNoteSuffix,
+		"legacy_headings":          headings,
+		"legacy_hashes":            hashes,
+		"max_legacy_section_lines": maxLegacySectionLines,
+	}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+func writeClaudeMDBundle(path string) error {
+	b, err := claudeMDBundle()
+	if err != nil {
 		return err
 	}
-
-	hasActivity := strings.Contains(string(existing), "reportActivity")
-	hasRules := strings.Contains(string(existing), "Eight Rules of Agent Teams")
-	hasStart := strings.Contains(string(existing), "/teamster:start")
-	if hasActivity && hasRules && hasStart {
-		return nil
-	}
-
-	content := string(existing)
-	if !hasActivity {
-		if len(content) > 0 {
-			content = strings.TrimRight(content, "\n") + "\n"
-		}
-		content += activityProtocol
-	} else if !hasRules {
-		idx := strings.Index(activityProtocol, "## The Eight Rules")
-		if idx >= 0 {
-			content = strings.TrimRight(content, "\n") + "\n" + activityProtocol[idx:]
-		}
-	} else if !hasStart {
-		idx := strings.Index(activityProtocol, "## Getting Started")
-		end := strings.Index(activityProtocol, "## Activity Reporting")
-		if idx >= 0 && end > idx {
-			content = strings.TrimRight(content, "\n") + "\n" + activityProtocol[idx:end]
-		}
-	}
-
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if _, err := installbackup.Backup(path); err != nil {
-		fmt.Printf("Warning: could not back up %s before write: %v\n", path, err)
+	return os.WriteFile(path, b, 0o644)
+}
+
+// fenceMask reports, per line, whether it is a ``` fence delimiter or sits
+// inside a fenced block, and whether the fences in the file are balanced. It
+// is the single fence implementation: sentinel search and section search both
+// use it, so they can never disagree about what is inside a code block.
+func fenceMask(lines []string) (inside []bool, balanced bool) {
+	inside = make([]bool, len(lines))
+	open := false
+	for i, l := range lines {
+		if strings.HasPrefix(l, "```") {
+			inside[i] = true
+			open = !open
+			continue
+		}
+		inside[i] = open
 	}
-	return os.WriteFile(path, []byte(content), 0o644)
+	return inside, !open
+}
+
+// findManagedBlock returns the byte span [start,end) of the managed block
+// (whole lines, including the end marker's newline). found=false with
+// malformed=false means no sentinels at all; malformed=true means sentinels
+// are present but not exactly one begin followed by one end. Sentinel text
+// inside a code fence (a user documenting the format) is not a sentinel.
+func findManagedBlock(content string) (start, end int, found, malformed bool) {
+	lines := strings.SplitAfter(content, "\n")
+	inside, _ := fenceMask(lines)
+	begins, ends := 0, 0
+	beginAt, endAt := -1, -1
+	pos := 0
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if !inside[i] {
+			switch {
+			case strings.HasPrefix(t, claudeMDBeginPrefix):
+				begins++
+				beginAt = pos
+			case t == claudeMDEnd:
+				ends++
+				endAt = pos + len(line)
+			}
+		}
+		pos += len(line)
+	}
+	if begins == 0 && ends == 0 {
+		return 0, 0, false, false
+	}
+	if begins != 1 || ends != 1 || endAt <= beginAt {
+		return 0, 0, false, true
+	}
+	return beginAt, endAt, true, false
+}
+
+// sectionSpan is one teamster-headed section: line indexes [from,to), where
+// to is the next fence-aware column-0 "## " heading (or EOF).
+type sectionSpan struct {
+	title    string
+	from, to int
+}
+
+// protocolSectionSpans finds every section under one of teamster's three
+// headings. Shared by legacy migration and the drift-guard tests so they can
+// never disagree about where a section ends.
+func protocolSectionSpans(lines []string) []sectionSpan {
+	inside, _ := fenceMask(lines)
+	isHeading := func(i int) bool { return !inside[i] && strings.HasPrefix(lines[i], "## ") }
+	var out []sectionSpan
+	for i := 0; i < len(lines); i++ {
+		if !isHeading(i) {
+			continue
+		}
+		title := strings.TrimRight(lines[i], "\r\n")
+		if !legacyProtocolHeadings[title] {
+			continue
+		}
+		j := i + 1
+		for j < len(lines) && !isHeading(j) {
+			j++
+		}
+		out = append(out, sectionSpan{title, i, j})
+		i = j - 1
+	}
+	return out
+}
+
+// fileLine is a 1-indexed line number of the file on disk. The coordinate-space
+// hazard is removed by legacySpan.from/to being content-local, in the same space
+// as protocolScan.lines (so post.lines[u.from] is the heading); this type only
+// makes the file-relative number a distinct, deliberate thing to ask for. It
+// does NOT make misuse impossible: n is unexported but this is package main, so
+// any file here can still write lines[u.FirstLine().n-1] and it compiles. DO NOT
+// use n as an index into scanned lines — it includes the segment's offset and is
+// wrong for any segment that does not start at line 1 (silently so once the
+// segment is longer than the offset).
+type fileLine struct{ n int }
+
+func (l fileLine) String() string { return strconv.Itoa(l.n) }
+
+// legacySpan locates a teamster-headed section that matched no shipped
+// revision. from/to are indexes into the scanned slice's own lines ([from,to),
+// trailing blank lines excluded) and offset is how many file lines precede that
+// slice; the only way to get a file position out is FirstLine/LastLine. The
+// range runs to the next "## " heading, so it may include the user's own text
+// after teamster's section; it is for locating, not for deleting.
+type legacySpan struct {
+	title    string
+	from, to int
+	offset   int
+}
+
+func (u legacySpan) FirstLine() fileLine { return fileLine{u.offset + u.from + 1} }
+func (u legacySpan) LastLine() fileLine  { return fileLine{u.offset + u.to} }
+
+// protocolScan is what a scan of a CLAUDE.md (or the part outside the managed
+// block) found.
+type protocolScan struct {
+	lines     []string
+	adopt     [][2]int     // [from,to) line ranges that are exact shipped text, safe to remove
+	unmatched []legacySpan // teamster headings whose section matched no shipped revision
+}
+
+// superseded returns the heading names of surviving non-managed copies, in
+// file order, deduplicated. It is derived only from unmatched sections that
+// scanProtocol found OUTSIDE the managed block (mergeClaudeMD scans the two
+// sides of the block, never the block itself), so it cannot cite teamster's
+// own block as an older copy.
+func (s protocolScan) superseded() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, u := range s.unmatched {
+		if !seen[u.title] {
+			seen[u.title] = true
+			out = append(out, u.title)
+		}
+	}
+	return out
+}
+
+// scanProtocol classifies every teamster-headed section. A section is adopted
+// (removed) only for its longest line-prefix whose hash is a shipped revision,
+// so user prose written after a pristine section is neither swallowed nor
+// allowed to make the pristine part look hand-edited.
+// lineOffset is the number of lines of the file that precede content, added to
+// every REPORTED line number (legacySpan) so warnings are file-relative; it is
+// a required parameter so a caller scanning a slice cannot forget the base.
+// Ranges in adopt stay local to content.
+func scanProtocol(content string, lineOffset int) protocolScan {
+	lines := strings.SplitAfter(content, "\n")
+	sc := protocolScan{lines: lines}
+	for _, sec := range protocolSectionSpans(lines) {
+		limit := sec.to
+		if limit-sec.from > maxLegacySectionLines {
+			limit = sec.from + maxLegacySectionLines
+		}
+		matched := -1
+		for e := limit; e > sec.from; e-- {
+			if strings.TrimSpace(lines[e-1]) == "" {
+				continue
+			}
+			if legacyProtocolSections[protocolSectionHash(strings.Join(lines[sec.from:e], ""))] {
+				matched = e
+				break
+			}
+		}
+		if matched < 0 {
+			last := sec.to
+			for last > sec.from+1 && strings.TrimSpace(lines[last-1]) == "" {
+				last--
+			}
+			sc.unmatched = append(sc.unmatched, legacySpan{sec.title, sec.from, last, lineOffset})
+			continue
+		}
+		for matched < sec.to && strings.TrimSpace(lines[matched]) == "" {
+			matched++
+		}
+		sc.adopt = append(sc.adopt, [2]int{sec.from, matched})
+	}
+	return sc
+}
+
+// warn prints, on every run, what is still in the file that teamster could not
+// take over.
+func (s protocolScan) warn(path string) {
+	if len(s.unmatched) > 0 {
+		fmt.Printf("Warning: %s has teamster-headed sections that match no shipped revision (hand-edited, or an unrecognised fork). They were left untouched; the managed block says it is authoritative over them:\n", path)
+		for _, u := range s.unmatched {
+			fmt.Printf("  %q starting at line %s (runs to line %s, the next \"## \" heading; that range may include your own text)\n", u.title, u.FirstLine(), u.LastLine())
+		}
+		fmt.Printf("  To let teamster manage a section, remove your copy of it by hand.\n")
+	}
+}
+
+func dedupe(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, v := range in {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// removeRanges returns lines with the [from,to) ranges dropped.
+func removeRanges(lines []string, ranges [][2]int) string {
+	var b strings.Builder
+	cur := 0
+	for _, r := range ranges {
+		b.WriteString(strings.Join(lines[cur:r[0]], ""))
+		cur = r[1]
+	}
+	b.WriteString(strings.Join(lines[cur:], ""))
+	return b.String()
+}
+
+// removeAndPlace returns the lines with the adopted ranges removed and block
+// inserted at the first adopted range (atEOF=false) or appended (atEOF=true).
+func removeAndPlace(lines []string, adopt [][2]int, block string, atEOF bool) string {
+	var b strings.Builder
+	afterBlock := false
+	emit := func(chunk []string) {
+		if len(chunk) == 0 {
+			return
+		}
+		if afterBlock && strings.TrimSpace(chunk[0]) != "" {
+			b.WriteString("\n")
+		}
+		afterBlock = false
+		b.WriteString(strings.Join(chunk, ""))
+	}
+	cur := 0
+	for k, a := range adopt {
+		emit(lines[cur:a[0]])
+		if k == 0 && !atEOF {
+			b.WriteString(block)
+			afterBlock = true
+		}
+		cur = a[1]
+	}
+	emit(lines[cur:])
+	if atEOF {
+		out := b.String()
+		if strings.TrimSpace(out) == "" {
+			return block
+		}
+		return strings.TrimRight(out, "\n") + "\n\n" + block
+	}
+	return b.String()
+}
+
+// writeFileAtomic replaces path via a same-directory temp file and rename, so
+// an interruption can never leave a truncated CLAUDE.md. A symlinked path
+// (dotfile managers) is resolved first so the link itself is preserved. A
+// DANGLING symlink cannot be resolved, so it is replaced by a regular file
+// (defensible: the file did not exist) — tested, not accidental.
+func writeFileAtomic(path string, data []byte) error {
+	target := path
+	if r, err := filepath.EvalSymlinks(path); err == nil {
+		target = r
+	}
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(target); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".CLAUDE.md.teamster-")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// claudeMDBackup is a test seam for mergeClaudeMD ONLY. Other installer sites
+// (settings.json, .claude.json, ...) call installbackup.Backup directly and
+// keep their own failure policy; the skip-the-write-on-failure policy below
+// does not extend to them. Backups land beside the path given (the symlink,
+// if CLAUDE.md is one) while the write lands on the resolved target.
+var claudeMDBackup = installbackup.Backup
+
+// fenceHidesBlock reports whether a code fence demonstrably hides an existing
+// managed block: a begin sentinel AND a teamster section heading both sit
+// inside a fence. A fence that merely documents the sentinel format, with no
+// teamster headings inside, is ordinary user text and does not trip this, and
+// an unbalanced fence on its own does not either (it only matters if it hides
+// something, and the post-computation self-check in mergeClaudeMD catches the
+// remaining case: output whose own block could not be found again).
+func fenceHidesBlock(content string) (bool, string) {
+	lines := strings.SplitAfter(content, "\n")
+	inside, _ := fenceMask(lines)
+	hiddenBegin, hiddenHeading := false, false
+	for i, l := range lines {
+		if !inside[i] {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(l), claudeMDBeginPrefix) {
+			hiddenBegin = true
+		}
+		if legacyProtocolHeadings[strings.TrimRight(l, "\r\n")] {
+			hiddenHeading = true
+		}
+	}
+	if hiddenBegin && hiddenHeading {
+		return true, "has a ``` code fence around what looks like the teamster block"
+	}
+	return false, ""
+}
+
+// mergeClaudeMD keeps teamster's protocol in CLAUDE.md current. The protocol
+// lives in one sentinel-delimited managed block that is replaced whenever it
+// differs from the shipped text; the user's own content outside it is never
+// modified.
+//
+// Migration of pre-sentinel installs: a teamster-headed section (or its
+// longest prefix) that exactly matches a shipped revision is replaced in
+// place by the managed block. A section that matches no revision is treated
+// as hand-edited and is never touched: the block is appended after it and
+// says in-band that it is authoritative, and a warning naming the section and
+// its line range is printed on every install until the user resolves it.
+// Sentinels or sections the scanner cannot place safely (unbalanced
+// sentinels) leave the file untouched.
+func mergeClaudeMD(path string) error {
+	existingBytes, rerr := os.ReadFile(path)
+	if rerr != nil && !os.IsNotExist(rerr) {
+		return rerr
+	}
+	existing := string(existingBytes)
+
+	// A fence that demonstrably hides an existing block (straddle, or an
+	// unclosed fence opened before it) makes the scan blind to a block it
+	// would otherwise duplicate. Same posture as unbalanced sentinels: warn,
+	// write nothing, retry next install.
+	if unsafe, why := fenceHidesBlock(existing); unsafe {
+		fmt.Printf("Warning: %s %s; teamster cannot safely locate its protocol block there, so it was not refreshed. Fix the fence and the next install will retry.\n", path, why)
+		return nil
+	}
+
+	var content string
+	if start, end, found, malformed := findManagedBlock(existing); malformed {
+		fmt.Printf("Warning: %s has unbalanced teamster sentinels; leaving it untouched\n", path)
+		return nil
+	} else if found {
+		// Scan each side separately: a pristine legacy section that resurfaced
+		// (merge, restore) beside an existing block is exact shipped text and
+		// is removed; hand-edited ones survive and are warned about.
+		pre := scanProtocol(existing[:start], 0)
+		post := scanProtocol(existing[end:], strings.Count(existing[:end], "\n"))
+		superseded := append(pre.superseded(), post.superseded()...)
+		block := managedClaudeMDBlock(dedupe(superseded)...)
+		if !strings.HasSuffix(existing[:end], "\n") {
+			block = strings.TrimSuffix(block, "\n")
+		}
+		content = removeRanges(pre.lines, pre.adopt) + block + removeRanges(post.lines, post.adopt)
+	} else {
+		sc := scanProtocol(existing, 0)
+		superseded := sc.superseded()
+		block := managedClaudeMDBlock(superseded...)
+		switch {
+		case len(sc.adopt) == 0 && strings.TrimSpace(existing) == "":
+			content = block
+		case len(sc.adopt) == 0:
+			content = strings.TrimRight(existing, "\n") + "\n\n" + block
+		default:
+			content = removeAndPlace(sc.lines, sc.adopt, block, len(superseded) > 0)
+		}
+	}
+
+	// Single invariant for diagnostics: describe the file on disk WHEN THIS
+	// FUNCTION RETURNS. disk is existing unless the write below succeeds.
+	disk, wrote := existing, false
+	defer func() { diagnoseOutside(path, disk, wrote) }()
+
+	if content == existing {
+		return nil
+	}
+	// Documented limitation: a file whose fence structure we cannot parse (an
+	// odd number of ``` lines and no existing block) gets no block, because we
+	// decline to choose an insertion point there. Inserting before the first
+	// unclosed opener was measured to converge and preserve all user text; it was
+	// declined for conservatism, not because it is unsafe. (Appending would also
+	// not be inert — CLAUDE.md is injected as plain text — the hazard was growth.)
+	//
+	// Output self-check: refuse to write anything whose own block cannot be
+	// found again on re-read. Every unbounded-growth case had this shape
+	// (an unclosed fence or other hider swallowing the freshly written block),
+	// so this closes the class independent of fence dialect or position.
+	if _, _, found, malformed := findManagedBlock(content); !found || malformed {
+		fmt.Printf("Warning: %s: the result would not contain a protocol block teamster could find again (a code fence or stray sentinel in the file hides it), so it was not refreshed. Fix that and the next install will retry.\n", path)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if _, berr := claudeMDBackup(path); berr != nil {
+		// Never replace the operator's standing instructions without a
+		// recovery copy, and never fail the install over a documentation
+		// merge: skip, leave the file byte-identical, retry next install.
+		fmt.Printf("Warning: could not back up %s (%v); the teamster protocol there was not refreshed and will be retried on the next install.\n", path, berr)
+		return nil
+	}
+	if werr := writeFileAtomic(path, []byte(content)); werr != nil {
+		return werr
+	}
+	disk, wrote = content, true
+	return nil
+}
+
+// diagnoseOutside warns about teamster-headed sections left outside the
+// managed block of disk (the file as it is on disk when mergeClaudeMD
+// returns), with file-relative line numbers. It never fails the install: by the
+// time it runs the file is already correct and atomically written, so a
+// confused audit must not skip the unrelated install steps after this one. The
+// two "cannot happen" branches are loud on purpose — "unreachable" is what the
+// unbounded-growth case was once assumed to be.
+func diagnoseOutside(path, disk string, wrote bool) {
+	start, end, found, malformed := findManagedBlock(disk)
+	switch {
+	case malformed:
+		fmt.Printf("WARNING: BUG IN TEAMSTER (please report): %s has unbalanced teamster sentinels after the CLAUDE.md merge. The file was already written; the leftover-section audit was skipped.\n", path)
+	case found:
+		scanProtocol(disk[:start], 0).warn(path)
+		scanProtocol(disk[end:], strings.Count(disk[:end], "\n")).warn(path)
+	case wrote:
+		fmt.Printf("WARNING: BUG IN TEAMSTER (please report): wrote %s but cannot find the managed block in it. The file was already written; the leftover-section audit was skipped.\n", path)
+	default:
+		scanProtocol(disk, 0).warn(path)
+	}
 }
 
 // codexAgentsMarker is the substring mergeCodexAgentsMD checks for to decide
@@ -2334,6 +3081,38 @@ backup:
 	defer f.Close()
 	if _, err := f.WriteString(block); err != nil {
 		return fmt.Errorf("append backup section: %w", err)
+	}
+	return nil
+}
+
+// skippableBinaries are the third-party binaries lib/installrunner.sh may
+// deliberately decline to stage because the copy already installed meets its
+// version floor (skip_download_if_present). Only these get a "not staged"
+// message below: grafana-server, for one, is never staged at the pinned
+// Grafana version, and warning about it would be a false alarm.
+var skippableBinaries = map[string]bool{"prometheus": true, "otelcol-contrib": true}
+
+// copyModeBinaries copies the staged third-party binaries into <basedir>/bin.
+// A name missing from buildDir is skipped (never an error); for the names in
+// skippableBinaries the skip is announced: on out when an installed copy is
+// being kept, on errOut when there is nothing to keep either.
+func copyModeBinaries(buildDir, basedir string, names []string, out, errOut io.Writer) error {
+	for _, b := range names {
+		src := filepath.Join(buildDir, b)
+		dst := filepath.Join(basedir, "bin", b)
+		if _, err := os.Stat(src); os.IsNotExist(err) {
+			if skippableBinaries[b] {
+				if _, derr := os.Stat(dst); derr == nil {
+					fmt.Fprintf(out, "  %s: not staged in %s, keeping existing %s\n", b, buildDir, dst)
+				} else {
+					fmt.Fprintf(errOut, "warning: %s not staged in %s and not installed at %s; service mode is install but no binary will be present\n", b, buildDir, dst)
+				}
+			}
+			continue
+		}
+		if err := copyFile(src, dst, 0o755); err != nil {
+			return fmt.Errorf("copying binary %s: %w", b, err)
+		}
 	}
 	return nil
 }

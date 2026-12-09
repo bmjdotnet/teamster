@@ -112,7 +112,7 @@ func TestSortGroupMembersLastModeTieBrokenByName(t *testing.T) {
 }
 
 func TestSortGroupMembersPinsLeadFirst(t *testing.T) {
-	for _, sm := range []sortMode{sortPressure, sortFill, sortName, sortLast} {
+	for _, sm := range []sortMode{sortPressure, sortFill, sortName, sortLast, sortStart} {
 		m := &agentsModel{sort: sm}
 		g := agentGroup{rows: []Agent{
 			{AgentName: "zeta", PressureLevel: "critical", ContextFillPct: 0.99},
@@ -487,18 +487,56 @@ func TestHasLiveMembers(t *testing.T) {
 	}
 }
 
-func TestSortGroupsByRecencyMostRecentFirst(t *testing.T) {
-	m := &agentsModel{lastActions: make(map[string]lastAction)}
-	m.lastActions[activityKey("old-sess", "")] = lastAction{ts: time.Now().Add(-2 * time.Hour)}
-	m.lastActions[activityKey("new-sess", "")] = lastAction{ts: time.Now()}
+func startedAt(d time.Duration) *string {
+	s := time.Now().Add(-d).UTC().Format(time.RFC3339)
+	return &s
+}
 
+func TestSortGroupsByStartOldestStartedFirst(t *testing.T) {
 	groups := []agentGroup{
-		{sessionID: "old-sess", rows: []Agent{{AgentName: "", SessionID: "old-sess"}}},
-		{sessionID: "new-sess", rows: []Agent{{AgentName: "", SessionID: "new-sess"}}},
+		{sessionID: "old-sess", rows: []Agent{{SessionID: "old-sess", SessionFirstSeen: startedAt(2 * time.Hour)}}},
+		{sessionID: "new-sess", rows: []Agent{{SessionID: "new-sess", SessionFirstSeen: startedAt(time.Minute)}}},
+		{sessionID: "unknown", rows: []Agent{{SessionID: "unknown"}}},
 	}
-	m.sortGroupsByRecency(groups)
-	if groups[0].sessionID != "new-sess" {
-		t.Errorf("sortGroupsByRecency: groups[0] = %q, want new-sess first", groups[0].sessionID)
+	sortGroupsByStart(groups)
+	got := []string{groups[0].sessionID, groups[1].sessionID, groups[2].sessionID}
+	want := []string{"old-sess", "new-sess", "unknown"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
+	}
+}
+
+// TestGroupOrderIgnoresActivity is the regression for the flip-flop: two
+// sessions whose last-activity order swaps between refreshes keep their
+// positions. Under the old recency sort the second recompute swaps them.
+func TestGroupOrderIgnoresActivity(t *testing.T) {
+	m := &agentsModel{lastActions: make(map[string]lastAction)}
+	mk := func(aAct, bAct time.Duration) []Agent {
+		a, b := "a", "b"
+		return []Agent{
+			{SessionID: "sess-a", RosterID: &a, SessionFirstSeen: startedAt(3 * time.Hour), LastActivityTs: startedAt(aAct)},
+			{SessionID: "sess-b", RosterID: &b, SessionFirstSeen: startedAt(time.Hour), LastActivityTs: startedAt(bAct)},
+		}
+	}
+	m.setRows(mk(time.Minute, 30*time.Minute))
+	first := []string{m.groups[0].sessionID, m.groups[1].sessionID}
+	m.setRows(mk(30*time.Minute, time.Minute))
+	second := []string{m.groups[0].sessionID, m.groups[1].sessionID}
+	if first[0] != second[0] || first[1] != second[1] {
+		t.Fatalf("group order flipped with activity: %v then %v", first, second)
+	}
+	if first[0] != "sess-a" {
+		t.Errorf("order = %v, want oldest-started (sess-a) first", first)
+	}
+}
+
+func TestGroupOrderStableWithoutFirstSeen(t *testing.T) {
+	groups := []agentGroup{{sessionID: "z"}, {sessionID: "a"}, {sessionID: "m"}}
+	sortGroupsByStart(groups)
+	if groups[0].sessionID != "a" || groups[1].sessionID != "m" || groups[2].sessionID != "z" {
+		t.Fatalf("no-first-seen groups not sessionID-ordered: %v", groups)
 	}
 }
 
@@ -701,19 +739,62 @@ func TestResolveAgePresetsPrependsUnmatchedMaxAge(t *testing.T) {
 	}
 }
 
-func TestCycleSortWrapsThroughAllFour(t *testing.T) {
+func TestCycleSortWrapsThroughAllFive(t *testing.T) {
 	m := &agentsModel{}
+	if m.sort != sortPressure {
+		t.Fatalf("default sort = %v, want sortPressure", m.sort)
+	}
 	seen := map[sortMode]bool{m.sort: true}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		m.cycleSort()
 		seen[m.sort] = true
 	}
-	if len(seen) != 4 {
-		t.Errorf("cycleSort did not visit all 4 modes in 3 steps: %v", seen)
+	if len(seen) != 5 {
+		t.Errorf("cycleSort did not visit all 5 modes in 4 steps: %v", seen)
 	}
-	m.cycleSort() // 4th cycle should return to start
+	m.cycleSort() // 5th cycle should return to start
 	if m.sort != sortPressure {
-		t.Errorf("after 4 cycles, sort = %v, want sortPressure (full wraparound)", m.sort)
+		t.Errorf("after 5 cycles, sort = %v, want sortPressure (full wraparound)", m.sort)
+	}
+}
+
+func TestPressureSortTieBreaksByStartThenName(t *testing.T) {
+	m := &agentsModel{}
+	g := agentGroup{rows: []Agent{
+		{AgentName: "z", PressureLevel: "ok", ContextFillPct: 0.5, SessionFirstSeen: startedAt(10 * time.Minute)},
+		{AgentName: "b", PressureLevel: "ok", ContextFillPct: 0.5},
+		{AgentName: "y", PressureLevel: "ok", ContextFillPct: 0.5, SessionFirstSeen: startedAt(30 * time.Minute)},
+		{AgentName: "a", PressureLevel: "ok", ContextFillPct: 0.5},
+	}}
+	m.sortGroupMembers(&g)
+	got := agentNames(g.rows)
+	want := []string{"y", "z", "a", "b"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("equal-pressure order = %v, want %v (start ascending, unknown last, then name)", got, want)
+		}
+	}
+}
+
+func TestSortStartMembersIgnoreActivityAndFill(t *testing.T) {
+	m := &agentsModel{sort: sortStart}
+	mk := func(fillB, fillC float64) agentGroup {
+		return agentGroup{rows: []Agent{
+			{AgentName: "", SessionID: "s"},
+			{AgentName: "c", SessionID: "s", SessionFirstSeen: startedAt(10 * time.Minute), ContextFillPct: fillC, PressureLevel: "critical"},
+			{AgentName: "b", SessionID: "s", SessionFirstSeen: startedAt(30 * time.Minute), ContextFillPct: fillB},
+			{AgentName: "a", SessionID: "s"},
+		}}
+	}
+	for _, g := range []agentGroup{mk(0.1, 0.9), mk(0.9, 0.1)} {
+		m.sortGroupMembers(&g)
+		got := agentNames(g.rows)
+		want := []string{"", "b", "c", "a"}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("member order = %v, want %v (lead, then start ascending, unknown last)", got, want)
+			}
+		}
 	}
 }
 
@@ -1215,6 +1296,22 @@ func TestRenderTotalRowShowsMostRecentSessionFocus(t *testing.T) {
 	}
 	if !strings.Contains(out, "◎") {
 		t.Errorf("renderTotalRow = %q, want the focus glyph ◎", out)
+	}
+}
+
+func TestRenderTotalRowFocusFollowsActivityNotGroupOrder(t *testing.T) {
+	m := &agentsModel{lastActions: make(map[string]lastAction)}
+	old := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	recent := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	m.groups = []agentGroup{
+		{sessionID: "first", rows: []Agent{{AgentName: "", SessionID: "first", CurrentFocus: "stale focus", LastActivityTs: &old}}},
+		{sessionID: "second", rows: []Agent{{AgentName: "", SessionID: "second", CurrentFocus: "live focus", LastActivityTs: &recent}}},
+	}
+	m.rows = flattenGroups(m.groups)
+	cs := columnsForWidth(160, false)
+	out := display.StripANSI(m.renderTotalRow(cs, 16, 160))
+	if !strings.Contains(out, "live focus") || strings.Contains(out, "stale focus") {
+		t.Errorf("renderTotalRow = %q, want the most recently active session's focus, not groups[0]'s", out)
 	}
 }
 

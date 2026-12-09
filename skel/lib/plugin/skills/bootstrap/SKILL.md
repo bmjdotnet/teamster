@@ -103,7 +103,8 @@ in `tags` — at minimum `work-type`
 (feature|bug|refactor|polish|investigation|research|test|docs|infra|admin|processor)
 and `phase=design` (or whatever phase the work starts in). Include
 `component` too when it's already known at dispatch time (not required to
-know it yet):
+know it yet) — including a lifecycle value the operator named as an Outcome
+tag, which goes here instead of on the Outcome (session-protocol Step 7d):
 
 ```
 mcp__wms__wms_createWorkUnit(id=<id>, title=<title>, outcomeID=<outcome>,
@@ -164,10 +165,11 @@ title alone.
 
 **2. Route by affinity.**
 Check your idle teammates: which agent already has context on the files this
-work touches? Send it to them. If no existing agent has affinity, spawn a new
-domain-named agent:
+work touches? Send it to them. Spawn a new domain-named agent only when no
+existing agent has affinity (Rule III):
 - Name for the component/domain, not the role (Rule II)
-- Match the model to the cognitive load (Rule IV)
+- Choose the model tier that fits the work (haiku for lookups, sonnet for
+  implementation, opus for review)
 - Give the agent a descriptive `name` for addressability (Rule II)
 - Use `subagent_type: general-purpose`
 
@@ -184,11 +186,29 @@ same-type siblings to ensure unique identities, so pass a meaningful
 `description` — it is shown as the label after the name.
 
 **3. Send a short pointer — the brief already lives in WMS.**
-Send via `SendMessage` to the identified (or newly spawned) agent. Since the
-full brief is already stored on the work unit (Step 1), the message can be
-short: a pointer plus whatever context doesn't belong in WMS. Include:
+Queue the message in the agent's mailbox (Rule IX):
+`mailbox_queue(to="<agent>", body=<pointer>, wu_id=<work unit id>)`. The
+mailbox stores it but cannot always wake the recipient (in-process teammates
+never), so read the result: only if it carries a `poke` object `{to, message}`
+(`wake_hint` `poke_required`), send it:
+`SendMessage(to=<poke.to>, message=<poke.message>, summary="poke @<agent>")`.
+Otherwise send nothing. Before
+respawning a teammate, check `mailbox_depth(agent)`: mail queued to the old
+instance, including a STOP, is delivered to the new one. If stale items are queued,
+read them with `mailbox_history` (the lead sees bodies), then queue a
+superseding mail from the same sender before waking the new instance: later
+mail from the same sender updates earlier at reconciliation ("disregard my
+earlier STOP; the current instruction is ..."). You cannot drain it for the
+new instance; only it can check in its own mailbox. Also say in the new
+instance's spawn brief that mail queued before its spawn, including any STOP,
+came from its predecessor and should be judged as such. Address
+a teammate by its spawn name; `poke.to` keeps the case you gave. `SendMessage` to a
+teammate carries only a returned poke, never content, and is sent only when
+`mailbox_queue` returned one, whether the agent is idle or busy. Since the full brief is already stored on
+the work unit (Step 1), the mailbox body can be short: a pointer plus whatever
+context doesn't belong in WMS. Include:
 - The WMS work unit ID
-- This instruction: "your FIRST action is `wms_claimWorkUnit('<id>')` — this
+- This instruction: "your FIRST action is `wms_claimWorkUnit(id=<id>)` — this
   returns your assignment brief and transitions the work unit to active
   atomically, and requests a focus interval alongside it. The interval open
   is hookd's, asynchronous and best-effort — call `wms_setFocus` yourself if
@@ -232,8 +252,14 @@ Outcome the WorkUnit belongs to, never on a parent.
 
 Re-call `wms_setFocus` on the strategic Outcome before the next dispatch so
 your coordination cost for this turn stays attributed. Agents communicate
-with each other directly via SendMessage for collaboration — you observe,
-you do not relay (Rule VII).
+with each other directly through the mailbox (`mailbox_queue`, plus a returned poke if any)
+— you observe via `mailbox_inspect` and `mailbox_history`, you do not relay
+(Rule VII). Teammates also queue mail to you (`to="team-lead"`); when you are
+woken (or poked), call `mailbox_checkin(agent="team-lead")` (a check-in delivers mail, so
+you can only check in your own mailbox; `mailbox_depth`, `mailbox_inspect` and
+`mailbox_history` can look at anyone's) and read the whole stack, oldest first, before
+acting. Before a long message to a busy teammate, check `mailbox_depth`; if it
+is already deep, `mailbox_inspect` is the useful move, not more mail.
 
 ## Close-out
 

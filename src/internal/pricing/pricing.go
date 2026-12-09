@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+
+	"github.com/bmjdotnet/teamster/internal/store"
 )
 
 // fallbackWarned dedups the same-class-fallback warning so a long-running
@@ -62,7 +64,16 @@ var Known = map[string]ModelPricing{
 	// identical to sonnet-5 today. Its own entry because claude-sonnet-5 is a
 	// prefix of it: without one it would price from sonnet-5 only by that
 	// coincidence, silently, and keep following sonnet-5 if the rates diverged.
-	"claude-sonnet-5-5": {Input: 0.000002, Output: 0.00001, CacheRead: 0.0000002, CacheWrite5m: 0.0000025, CacheWrite1h: 0.000004},
+	// Correction 2026-12-05: cache hits are 0.05x input ($0.10/Mtok), not sonnet-5's
+	// $0.20 (pricing page "Hits and refreshes" column). Earlier revisions here
+	// copied sonnet-5's cache-read rate.
+	"claude-sonnet-5-5": {Input: 0.000002, Output: 0.00001, CacheRead: 0.0000001, CacheWrite5m: 0.0000025, CacheWrite1h: 0.000004},
+	// claude-haiku-5-5: Standard rate for prompts up to 100,000 tokens (pricing
+	// page, 2026-12-05): $0.10/$0.50, cache hit $0.01, 5m write $0.125, 1h write
+	// $0.20. The page prices prompts over 100K tokens higher ($0.50/$2.50/$0.05/
+	// $0.625/$1); ModelPricing has no field for a prompt-length tier, so those
+	// requests are under-priced here.
+	"claude-haiku-5-5": {Input: 0.0000001, Output: 0.0000005, CacheRead: 0.00000001, CacheWrite5m: 0.000000125, CacheWrite1h: 0.0000002},
 	// claude-haiku-4-5: the published Haiku 4.5 rate ($1/$5/$0.10/$1.25/$2.00).
 	// Until 2026-10-03 this entry carried Haiku 3.5's $0.80/$4 (about 20% low) — a
 	// defect correction, not a rate change; history priced at the old rate stays
@@ -81,6 +92,10 @@ var Known = map[string]ModelPricing{
 	// prefix extension of claude-fable-5, so without its own entry it would price
 	// silently at fable-5's cache-read rate; the longest-prefix rule keeps them apart.
 	"claude-fable-5-1": {Input: 0.00001, Output: 0.00005, CacheRead: 0.00000025, CacheWrite5m: 0.0000125, CacheWrite1h: 0.00002},
+	// fable-5-2: published Fable 5.2 rate (pricing page, 2026-12-05): $8/$40, cache
+	// hit $0.20 (0.025x), 5m write $10, 1h write $16. A prefix extension of
+	// claude-fable-5, which would otherwise price it at $10/$50.
+	"claude-fable-5-2": {Input: 0.000008, Output: 0.00004, CacheRead: 0.0000002, CacheWrite5m: 0.00001, CacheWrite1h: 0.000016},
 	// opus-5 / opus-5-5: published rates (pricing page, 2026-10-03). opus-5 is $5/$25
 	// like every opus 4.5+ model. opus-5-5 is a cheaper tier ($4/$20, cache read
 	// $0.20 = 0.05x input) and needs its own entry: it is a prefix extension of
@@ -120,15 +135,24 @@ var Known = map[string]ModelPricing{
 	// >272K tokens: $0.20 / $0.02 / $0.75) and a 2x Fast tier; ModelPricing has
 	// no field for either, so those requests are under-priced. Per-response
 	// inputs observed so far are all well under 272K.
-	"gpt-6-luna":   {Input: 0.0000001, Output: 0.0000005, CacheRead: 0.00000001, CacheWrite5m: 0.000000125, CacheWrite1h: 0},
+	"gpt-6-luna": {Input: 0.0000001, Output: 0.0000005, CacheRead: 0.00000001, CacheWrite5m: 0.000000125, CacheWrite1h: 0},
 	// gpt-6-astra, gpt-6.1-sol, gpt-6-sol: Standard short-context rates from
 	// official pricing page (fetched 2026-10-03). Cache-write is 1.25x input
 	// across the gpt-6 family. OpenAI publishes no TTL distinction, so the
 	// rate goes in CacheWrite5m (the single-bucket convention — see
 	// ComputeCost doc); CacheWrite1h stays 0.
-	"gpt-6-astra":  {Input: 0.00001, Output: 0.00005, CacheRead: 0.000001, CacheWrite5m: 0.0000125, CacheWrite1h: 0},
-	"gpt-6.1-sol":  {Input: 0.000002, Output: 0.00001, CacheRead: 0.0000001, CacheWrite5m: 0.0000025, CacheWrite1h: 0},
-	"gpt-6-sol":    {Input: 0.000002, Output: 0.00001, CacheRead: 0.0000002, CacheWrite5m: 0.0000025, CacheWrite1h: 0},
+	"gpt-6-astra": {Input: 0.00001, Output: 0.00005, CacheRead: 0.000001, CacheWrite5m: 0.0000125, CacheWrite1h: 0},
+	"gpt-6.1-sol": {Input: 0.000002, Output: 0.00001, CacheRead: 0.0000001, CacheWrite5m: 0.0000025, CacheWrite1h: 0},
+	"gpt-6-sol":   {Input: 0.000002, Output: 0.00001, CacheRead: 0.0000002, CacheWrite5m: 0.0000025, CacheWrite1h: 0},
+	// gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra: Standard short-context rates from
+	// the official pricing page (fetched 2026-12-05); cache-write is the 1.25x
+	// "30m write" column, in CacheWrite5m. The page's 12h write column, its
+	// long-context tier (>272K input) and the Fast/Ultrafast multipliers have no
+	// representation here. gpt-6.2-terra is NOT published anywhere official and is
+	// deliberately absent.
+	"gpt-6.2-astra": {Input: 0.000008, Output: 0.00004, CacheRead: 0.0000004, CacheWrite5m: 0.00001, CacheWrite1h: 0},
+	"gpt-6.2-sol":   {Input: 0.000002, Output: 0.00001, CacheRead: 0.0000001, CacheWrite5m: 0.0000025, CacheWrite1h: 0},
+	"gpt-6.1-terra": {Input: 0.000001, Output: 0.000005, CacheRead: 0.00000005, CacheWrite5m: 0.00000125, CacheWrite1h: 0},
 	// o3 and o4-mini (both real selectable Codex model IDs — o3 appears
 	// verbatim in `codex --help`'s own usage example, o4-mini in the CLI
 	// binary's strings) are deliberately NOT given entries: neither appears as
@@ -160,7 +184,8 @@ var Known = map[string]ModelPricing{
 
 // classRates is the most-recent known rate per model class, used by the
 // same-class fallback when a model matches no exact or prefix key. Kept in sync
-// with Known: each class's latest published tier. Re-synced to the pricing page
+// with Known where noted: NOT each class's latest tier (haiku is held at 4.5 and fable at 5, while
+// haiku-5-5 and fable-5-2 are cheaper and have their own Known entries). Re-synced to the pricing page
 // on 2026-10-03: sonnet and haiku moved ($2/$10 and $1/$5); opus stays at the
 // $5/$25 tier shared by opus 4.5-4.8 and 5 — opus-5-5 is a cheaper, distinct
 // tier with its own Known entry, not the class default; fable stays at fable 5.
@@ -227,7 +252,7 @@ func lookupEmbedded(model string) (p ModelPricing, how embeddedMatch, class stri
 	var best string
 	var bestP ModelPricing
 	for key, p := range Known {
-		if strings.HasPrefix(model, key) && len(key) > len(best) {
+		if store.PrefixMatch(model, key) && len(key) > len(best) {
 			best, bestP = key, p
 		}
 	}

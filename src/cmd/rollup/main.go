@@ -28,6 +28,7 @@ import (
 	"github.com/bmjdotnet/teamster/internal/rollup"
 	"github.com/bmjdotnet/teamster/internal/store"
 	_ "github.com/bmjdotnet/teamster/internal/store/mysql" // registers mysql, mariadb
+	"github.com/bmjdotnet/teamster/internal/transcript"
 )
 
 func main() {
@@ -36,7 +37,7 @@ func main() {
 
 func run() int {
 	reallocate := flag.Bool("reallocate", false,
-		"clear every attribution row not allocated to an entity (entity_type='' — the unallocated bucket plus 'sweep_skipped' give-up markers) and re-derive them before the pass (recovery after agent-identity backfill)")
+		"clear every attribution row not allocated to an entity (entity_type='' — the unallocated bucket plus 'sweep_skipped' give-up markers) and re-derive them before the pass (recovery after agent-identity backfill); also applies to the allocate step of --sweep, but not under --dry-run")
 	reassembleIntervals := flag.Bool("reassemble-intervals", false,
 		"opt-in one-time backfill: re-resolve interval_id for historical attribution rows so cost-by-phase covers existing work, then reassemble interval cost (the normal pass is forward-only)")
 	recoverFocus := flag.Bool("recover-focus", false,
@@ -74,7 +75,7 @@ func run() int {
 	sweepLLM := flag.Bool("sweep-llm", false,
 		"with --sweep, also run LLM-assisted synthesis passes (orphan + gap fallback; uses claude --print)")
 	dryRun := flag.Bool("dry-run", false,
-		"with --sweep, --recover-focus, --recover-warmup, --recover-gaps, or --synthesize-focus, perform ZERO writes: log the plan and counts only")
+		"with --sweep, --recover-focus, --recover-warmup, --recover-gaps, or --synthesize-focus, perform ZERO writes: log the plan and counts only (under --sweep the allocate pass is skipped, so recovery stages see the current, un-refreshed attribution; with --sweep-llm no claude calls are made either, only the number of sessions it would have synthesized is logged)")
 	countOrphans := flag.Bool("count-orphans", false,
 		"print the number of orphan sessions (unallocated, not yet synthesized, transcript present locally) and exit; used by the sweep-llm timer guard")
 	reprice := flag.Bool("reprice", false,
@@ -83,6 +84,10 @@ func run() int {
 		"with --reprice, print the summary only and perform no writes (default); --reprice-apply overrides")
 	repriceBackfill := flag.Bool("reprice-backfill", false,
 		"with --reprice, stamp rate_id on NULL rate_id rows via the rate resolver instead of repricing drift; cost_usd is not changed")
+	repriceRepoint := flag.Bool("reprice-repoint", false,
+		"with --reprice, move stamped rows to the rate_id the resolver picks at each row's own timestamp and recompute cost_usd (dry-run by default; journals old/new rate_id and cost)")
+	repriceRevert := flag.Bool("reprice-revert", false,
+		"with --reprice, undo the repoints journaled under exactly --reprice-reason (only rows still at the journaled rate_id)")
 	repriceApply := flag.Bool("reprice-apply", false,
 		"with --reprice, update drifted rows and journal each change to reprice_journal (requires --reprice-reason)")
 	repriceSession := flag.String("reprice-session", "", "with --reprice, restrict to one session id")
@@ -104,6 +109,10 @@ func run() int {
 		}
 		if *repriceApply && *repriceReason == "" {
 			fmt.Fprintln(os.Stderr, "--reprice-apply requires --reprice-reason")
+			return 2
+		}
+		if (*repriceRepoint && *repriceRevert) || (*repriceBackfill && (*repriceRepoint || *repriceRevert)) {
+			fmt.Fprintln(os.Stderr, "--reprice-backfill, --reprice-repoint and --reprice-revert are mutually exclusive")
 			return 2
 		}
 		explicitDryRun := false
@@ -163,6 +172,8 @@ func run() int {
 			return 1
 		}
 		err := runReprice(ctx, rs, repriceOptions{
+			Repoint:  *repriceRepoint,
+			Revert:   *repriceRevert,
 			Backfill: *repriceBackfill,
 			Apply:    *repriceApply,
 			Session:  *repriceSession,
@@ -238,7 +249,7 @@ func run() int {
 	r := rollup.NewRunner(st, st, st, st, st, st, otel, logger)
 
 	if *sweep {
-		return runSweep(ctx, st, r, prom, cfg, logger, *sweepLLM, *dryRun)
+		return runSweep(ctx, st, r, prom, cfg, logger, *sweepLLM, *dryRun, *reallocate)
 	}
 
 	// Opt-in historical backfill runs before the regular pass: it re-resolves
@@ -355,9 +366,10 @@ func run() int {
 			// transcripts physically present here. Sessions from another host/user
 			// are deferred and logged (a host-local or future fetch-based pass
 			// handles them), not mis-counted as irreducible warmup.
-			Host:   cfg.Host,
-			User:   cfg.User,
-			DryRun: *dryRun,
+			Host:       cfg.Host,
+			User:       cfg.User,
+			DryRun:     *dryRun,
+			AgentNames: rosterAgentNamer(st),
 		})
 		if err != nil {
 			logger.Error("recover-focus failed", "error", err)
@@ -379,6 +391,7 @@ func run() int {
 			Host:        cfg.Host,
 			User:        cfg.User,
 			DryRun:      *dryRun,
+			AgentNames:  rosterAgentNamer(st),
 		})
 		if err != nil {
 			logger.Error("recover-warmup failed", "error", err)
@@ -445,6 +458,7 @@ func run() int {
 			Host:        cfg.Host,
 			User:        cfg.User,
 			DryRun:      *dryRun,
+			AgentNames:  rosterAgentNamer(st),
 		})
 		if err != nil {
 			logger.Error("synthesize-focus failed", "error", err)
@@ -463,8 +477,8 @@ func run() int {
 // idempotent — a re-run fixes 0 if nothing new to fix. The pipeline ordering
 // matters: hygiene first (so dangling intervals don't pollute attribution),
 // allocate before recovery (so recovery targets fresh unallocated rows).
-func runSweep(ctx context.Context, st store.Store, r *rollup.Runner, prom reconciler.PromReader, cfg config.Config, logger *slog.Logger, sweepLLM, dryRun bool) int {
-	logger.Info("sweep: starting attribution sweep", "dry_run", dryRun, "sweep_llm", sweepLLM)
+func runSweep(ctx context.Context, st store.Store, r *rollup.Runner, prom reconciler.PromReader, cfg config.Config, logger *slog.Logger, sweepLLM, dryRun, reallocate bool) int {
+	logger.Info("sweep: starting attribution sweep", "dry_run", dryRun, "sweep_llm", sweepLLM, "reallocate", reallocate)
 	start := time.Now()
 
 	recoverOpts := rollup.RecoverOptions{
@@ -472,6 +486,7 @@ func runSweep(ctx context.Context, st store.Store, r *rollup.Runner, prom reconc
 		Host:        cfg.Host,
 		User:        cfg.User,
 		DryRun:      dryRun,
+		AgentNames:  rosterAgentNamer(st),
 	}
 
 	// --- Tier 1: Entity hygiene (deterministic, fast) ---
@@ -533,11 +548,18 @@ func runSweep(ctx context.Context, st store.Store, r *rollup.Runner, prom reconc
 	// --- Tier 2: Cost attribution (deterministic) ---
 
 	// Step 3: Allocate (catch any 5-min-timer misses).
-	if err := r.Run(ctx, false); err != nil {
-		logger.Error("sweep: allocate pass failed", "error", err)
-		return 1
+	// The allocate pass (Allocate, cost_rollup, interval cost, outcome rollups,
+	// reconcile) has no dry mode, so --dry-run skips it entirely. With
+	// --reallocate it first clears the entity-less rows for re-derivation.
+	if dryRun {
+		logger.Info("sweep (dry-run): skipped allocate pass (it writes usage_attribution and the rollup tables)", "reallocate", reallocate)
+	} else {
+		if err := r.Run(ctx, reallocate); err != nil {
+			logger.Error("sweep: allocate pass failed", "error", err)
+			return 1
+		}
+		logger.Info("sweep: allocate pass complete", "reallocate", reallocate)
 	}
-	logger.Info("sweep: allocate pass complete")
 
 	// Cost verification only reads the ledger and Prometheus, so it runs here,
 	// before the recovery steps, and still happens if one of them fails.
@@ -644,4 +666,18 @@ func writeSweepState(dataDir string, elapsed time.Duration, focusRecovered, warm
 		return
 	}
 	os.WriteFile(filepath.Join(dataDir, "sweep-state.json"), data, 0o644)
+}
+
+// rosterAgentNamer resolves a transcript's agent_id to the roster name hookd
+// registered for it, the name token_ledger rows are keyed by.
+func rosterAgentNamer(st store.Store) transcript.AgentNamer {
+	return func(sessionID, agentID string) string {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		name, err := st.ResolveByAgentID(ctx, sessionID, agentID)
+		if err != nil {
+			return ""
+		}
+		return name
+	}
 }

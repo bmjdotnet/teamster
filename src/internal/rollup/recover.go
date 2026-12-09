@@ -29,8 +29,10 @@ type FocusTimelineSource func(sessionID, projectsDir string) (*transcript.FocusT
 // internal/transcript so the recovery pass parses exactly the bytes — and builds
 // exactly the dedup key (message.id|requestId) — that the token-scraper wrote into
 // token_ledger.message_id, the load-bearing join key.
-func defaultTranscriptSource(sessionID, projectsDir string) (*transcript.FocusTimeline, error) {
-	return transcript.SetFocusTimeline(projectsDir, sessionID)
+func defaultTranscriptSource(names transcript.AgentNamer) FocusTimelineSource {
+	return func(sessionID, projectsDir string) (*transcript.FocusTimeline, error) {
+		return transcript.SetFocusTimeline(projectsDir, sessionID, names)
+	}
 }
 
 // localToUser reports whether a session stamped username belongs to THIS pass's
@@ -57,6 +59,10 @@ type RecoverOptions struct {
 	DryRun bool
 	// Source overrides the transcript reader (tests inject a stub).
 	Source FocusTimelineSource
+	// AgentNames resolves a subagent transcript's agent_id to its roster name,
+	// so focus threads key the same way token_ledger does. nil falls back to
+	// the sidecar hint alone.
+	AgentNames transcript.AgentNamer
 }
 
 // scoped reports whether host-scoping is active. Disabled only when Host is empty
@@ -92,7 +98,7 @@ type RecoverStats struct {
 func (r *Runner) RecoverFocus(ctx context.Context, opts RecoverOptions) (RecoverStats, error) {
 	src := opts.Source
 	if src == nil {
-		src = defaultTranscriptSource
+		src = defaultTranscriptSource(opts.AgentNames)
 	}
 
 	sessions, err := r.rec.UnallocatedSessions(ctx, store.UnallocatedFilter{})
@@ -266,7 +272,7 @@ type WarmupStats struct {
 func (r *Runner) RecoverWarmup(ctx context.Context, opts RecoverOptions) (WarmupStats, error) {
 	src := opts.Source
 	if src == nil {
-		src = defaultTranscriptSource
+		src = defaultTranscriptSource(opts.AgentNames)
 	}
 
 	sessions, err := r.rec.UnallocatedSessions(ctx, store.UnallocatedFilter{})

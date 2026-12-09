@@ -23,11 +23,25 @@ type Meta struct {
 	Host      string `json:"host"`
 	SessionID string `json:"session_id"`
 	AgentType string `json:"agent_type"`
+	// AgentName is the caller's resolved name (spawn name, roster name, "" for
+	// the lead), injected by hookd from the call's PreToolUse. AgentType stays
+	// the harness type that transition_rules gates on; for a pane teammate it
+	// is the shared "general-purpose" and cannot name who acted.
+	AgentName string `json:"agent_name"`
 	// CodexTurn carries Codex's native per-call session identity, sent
 	// automatically (no prompting, independent of hooks) under the key
 	// "x-codex-turn-metadata" on every tools/call. Claude Code never sends
 	// this key. See resolveSessionID for how it's used.
 	CodexTurn *CodexTurnMeta `json:"x-codex-turn-metadata"`
+}
+
+// agent is the name attribution, ownership and audit rows record: the
+// resolved name when hookd supplied one, else the harness type.
+func (m *Meta) agent() string {
+	if m.AgentName != "" {
+		return m.AgentName
+	}
+	return m.AgentType
 }
 
 // CodexTurnMeta is the subset of Codex's per-turn MCP metadata wms-mcp uses.
@@ -50,11 +64,10 @@ type CodexTurnMeta struct {
 // Claude Code's own MCP client sends clientInfo.name == "claude-code"; Codex
 // sends "codex-mcp-client" (kit evidence). Left at its zero value "" by
 // hookd's HTTP /mcp/wms transport (server.go), which never sets it — that
-// transport's identity comes from a different, pre-existing mechanism
-// (injectMCPIdentity's hook-payload stash) and is unaffected by this var;
-// Codex-over-HTTP is out of v1 scope (hub-local stdio only). An empty value
-// here is treated as "no clientInfo received", which fallbackEligible also
-// covers, so hookd's path replicates its pre-existing behavior unchanged.
+// transport injects _meta.session_id per call from the PreToolUse matched by
+// tool_use_id, so it never depends on this var. A Codex call over HTTP
+// carries x-codex-turn-metadata, which runtimeTag checks first. An empty
+// value reads as Claude Code in runtimeTag.
 var ConnectionClientName string
 
 const (
@@ -108,40 +121,6 @@ var ActiveClassifier wms.Classifier
 // the creating session's user is carried on the MCP call.
 var CreatorUser string
 
-// readCurrentSessionID reads ~/.claude/current-session-id written by the hook
-// client on every event. Used as a fallback when no other session identity is
-// available (Claude Code's own MCP client sends neither _meta.session_id nor
-// x-codex-turn-metadata). Only ever consulted when fallbackEligible says the
-// calling connection is Claude Code or unidentified-but-legacy — see
-// resolveSessionID.
-func readCurrentSessionID() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	data, err := os.ReadFile(filepath.Join(home, ".claude", "current-session-id"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
-// fallbackEligible reports whether this connection may fall back to the
-// shared ~/.claude/current-session-id file when no explicit session id is
-// present. Eligible: no clientInfo was ever sent at initialize (older/minimal
-// clients — back-compat so existing Claude Code installs are unchanged), or
-// clientInfo.name is Claude Code's own. Never eligible when TEAMSTER_RUNTIME=
-// codex (installer-set env, belt-and-suspenders — wins even if clientInfo
-// itself drifts or vanishes in a future Codex release, satisfying the
-// fail-safe requirement that a Codex connection never falls through to a live
-// Claude Code session id).
-func fallbackEligible() bool {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("TEAMSTER_RUNTIME")), "codex") {
-		return false
-	}
-	return ConnectionClientName == "" || ConnectionClientName == claudeCodeClientName
-}
-
 // runtimeTag classifies the calling connection into one of three buckets for
 // tagging freshly created entities: "codex", "claude_code", or "unknown" (a
 // third MCP client we can't positively identify as either — inspector tools,
@@ -149,8 +128,8 @@ func fallbackEligible() bool {
 // signal that also works over hookd's HTTP transport, where
 // ConnectionClientName is never set and would otherwise read as claude_code.
 // A Codex connection that dropped turn
-// metadata for one call is still "codex" here even though resolveSessionID
-// buckets its session id as unknown-codex rather than trusting a stolen file.
+// metadata for one call is still "codex" here, and resolveSessionID buckets
+// its session id as unknown-codex.
 func runtimeTag(m *Meta) string {
 	switch {
 	case strings.EqualFold(strings.TrimSpace(os.Getenv("TEAMSTER_RUNTIME")), "codex"):
@@ -167,27 +146,23 @@ func runtimeTag(m *Meta) string {
 }
 
 // resolveSessionID fills in m.SessionID, in priority order:
-//  1. Codex's native x-codex-turn-metadata.session_id (PRIMARY — sent on
-//     every tools/call, independent of hooks, most specific signal available).
-//  2. An explicit generic _meta.session_id, if some future client populates
-//     it directly — trusted as-is, unaffected by this change (no client does
-//     this today; Claude Code and Codex both leave it empty).
-//  3. The ~/.claude/current-session-id file, but ONLY when fallbackEligible
-//     (Claude Code, or a connection indistinguishable from it).
-//  4. Otherwise, an explicit "unknown-<runtime>" bucket — never the fallback
-//     file. This is the generalized refusal: any connection that isn't
-//     positively Claude Code lands here rather than silently stealing
-//     whatever Claude Code session happens to be active on the host.
+//  1. Codex's native x-codex-turn-metadata.session_id, sent on every
+//     tools/call independent of hooks.
+//  2. An explicit _meta.session_id: hookd injects it on the HTTP transport
+//     from the call's own PreToolUse (matched by tool_use_id), and scripts
+//     may send it directly.
+//  3. Otherwise an explicit "unknown-<runtime>" bucket. There is no guess
+//     from ~/.claude/current-session-id: every Claude process on the host
+//     rewrites that file, so under concurrent sessions it named whichever
+//     session wrote last. Mutating calls with no identity are refused at the
+//     transport (CheckStdioIdentity, hookd's injectWMSIdentity), so this
+//     bucket only ever holds reads and in-process callers.
 func resolveSessionID(m *Meta) {
 	if m.CodexTurn != nil && m.CodexTurn.SessionID != "" {
 		m.SessionID = m.CodexTurn.SessionID
 		return
 	}
 	if m.SessionID != "" {
-		return
-	}
-	if fallbackEligible() {
-		m.SessionID = readCurrentSessionID()
 		return
 	}
 	m.SessionID = "unknown-" + runtimeTag(m)
@@ -388,6 +363,10 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 	resolveSessionID(&p.Meta)
 	runtime := runtimeTag(&p.Meta)
 
+	if callErr := validateRequired(p.Name, p.Arguments); callErr != nil {
+		return Result{}, callErr
+	}
+
 	strArg := func(key string) string {
 		v, _ := p.Arguments[key].(string)
 		return strings.TrimSpace(v)
@@ -461,7 +440,7 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 				return Result{}, &CallError{Code: -32000, Message: err.Error()}
 			}
 		}
-		if err := store.TransitionEventRecord(ctx, entityType, entityID, newStatus, p.Meta.SessionID, p.Meta.AgentType, p.Meta.Host); err != nil {
+		if err := store.TransitionEventRecord(ctx, entityType, entityID, newStatus, p.Meta.SessionID, p.Meta.agent(), p.Meta.Host); err != nil {
 			// Status already persisted by UpdateXStatus above; log, don't fail.
 			slog.Warn("wms-mcp: transition event record failed",
 				"entity_type", entityType, "entity_id", entityID, "status", newStatus, "err", err)
@@ -479,7 +458,7 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 			OldStatus:  oldStatus,
 			NewStatus:  newStatus,
 			SessionID:  p.Meta.SessionID,
-			AgentName:  p.Meta.AgentType,
+			AgentName:  p.Meta.agent(),
 			Host:       p.Meta.Host,
 			Notes:      notes,
 		})
@@ -701,7 +680,14 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 		if err := store.RetireTag(ctx, tagKey); err != nil {
 			return Result{}, &CallError{Code: -32000, Message: err.Error()}
 		}
-		return TextResult(fmt.Sprintf("Retired tag %q (demoted: is_seed=0; bindings kept)", tagKey)), nil
+		return TextResult(fmt.Sprintf("Retired tag %q (retired=1, is_seed=0; bindings kept)", tagKey)), nil
+
+	case ToolUnretireTag, "wms.unretireTag":
+		tagKey := strArg("tagKey")
+		if err := store.UnretireTag(ctx, tagKey); err != nil {
+			return Result{}, &CallError{Code: -32000, Message: err.Error()}
+		}
+		return TextResult(fmt.Sprintf("Restored tag %q (retired=0, is_seed=1; bindings kept)", tagKey)), nil
 
 	case ToolDescribeTag, "wms.describeTag":
 		tagKey := strArg("tagKey")
@@ -791,7 +777,7 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 			Status:        strArgDefault("status", wms.StatusPending),
 			OriginHost:    p.Meta.Host,
 			OriginSession: p.Meta.SessionID,
-			OriginAgent:   p.Meta.AgentType,
+			OriginAgent:   p.Meta.agent(),
 		}
 		if err := store.CreateOutcome(ctx, o); err != nil {
 			return Result{}, &CallError{Code: -32000, Message: err.Error()}
@@ -811,7 +797,7 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 			eng.OnStatusChange(ctx, wms.StatusChange{ //nolint:errcheck
 				EntityType: wms.EntityOutcome, EntityID: o.ID,
 				OldStatus: wms.StatusPending, NewStatus: o.Status,
-				SessionID: p.Meta.SessionID, AgentName: p.Meta.AgentType, Host: p.Meta.Host,
+				SessionID: p.Meta.SessionID, AgentName: p.Meta.agent(), Host: p.Meta.Host,
 				Notes: fmt.Sprintf("created with initial status %s via %s", o.Status, p.Name),
 			})
 		}
@@ -824,7 +810,7 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 				}
 			}
 		}
-		store.OpenEventRecord(ctx, wms.EntityOutcome, o.ID, o.Status, p.Meta.SessionID, p.Meta.AgentType, p.Meta.Host) //nolint:errcheck
+		store.OpenEventRecord(ctx, wms.EntityOutcome, o.ID, o.Status, p.Meta.SessionID, p.Meta.agent(), p.Meta.Host) //nolint:errcheck
 		applyCreatorUserTag(ctx, store, wms.EntityOutcome, o.ID)
 		applyRuntimeTag(ctx, store, wms.EntityOutcome, o.ID, runtime)
 		tagErrors := applyInlineTags(ctx, store, wms.EntityOutcome, o.ID, p.Arguments["tags"])
@@ -868,6 +854,10 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 	case ToolUpdateOutcomeStatus:
 		entityID := strArg("id")
 		newStatus := strArg("status")
+		resolution := strings.TrimSpace(strArg("resolution"))
+		if resolution != "" && newStatus != wms.StatusDone {
+			return Result{}, &CallError{Code: -32602, Message: fmt.Sprintf("resolution is only accepted with status=%s (got status=%s); an abandoned outcome's status already records its disposition", wms.StatusDone, newStatus)}
+		}
 		o, err := store.GetOutcome(ctx, entityID)
 		if err != nil {
 			return Result{}, &CallError{Code: -32000, Message: err.Error()}
@@ -884,12 +874,17 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 		if !allowed {
 			return Result{}, &CallError{Code: -32000, Message: fmt.Sprintf("role %q not allowed: outcome %s→%s", role, oldStatus, newStatus)}
 		}
+		if resolution != "" {
+			if ce := checkResolutionValue(ctx, store, resolution); ce != nil {
+				return Result{}, ce
+			}
+		}
 		if err := store.UpdateOutcomeStatus(ctx, entityID, newStatus); err != nil {
 			return Result{}, &CallError{Code: -32000, Message: err.Error()}
 		}
 		// Status already persisted above; the event record is observability only,
 		// so log a failure rather than failing the call — but never swallow it.
-		if err := store.TransitionEventRecord(ctx, wms.EntityOutcome, entityID, newStatus, p.Meta.SessionID, p.Meta.AgentType, p.Meta.Host); err != nil {
+		if err := store.TransitionEventRecord(ctx, wms.EntityOutcome, entityID, newStatus, p.Meta.SessionID, p.Meta.agent(), p.Meta.Host); err != nil {
 			slog.Warn("wms-mcp: transition event record failed",
 				"entity_type", wms.EntityOutcome, "entity_id", entityID, "status", newStatus, "err", err)
 		}
@@ -901,12 +896,19 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 		eng.OnStatusChange(ctx, wms.StatusChange{ //nolint:errcheck
 			EntityType: wms.EntityOutcome, EntityID: entityID,
 			OldStatus: oldStatus, NewStatus: newStatus,
-			SessionID: p.Meta.SessionID, AgentName: p.Meta.AgentType, Host: p.Meta.Host,
+			SessionID: p.Meta.SessionID, AgentName: p.Meta.agent(), Host: p.Meta.Host,
 			Notes: outcomeNotes,
 		})
 		// Close-out backstop: surface discipline misses inline in the response.
 		// Advisory only — the transition already succeeded above.
 		msg := fmt.Sprintf("Updated outcome %s: %s → %s", entityID, oldStatus, newStatus)
+		if resolution != "" {
+			if err := store.TagEntity(ctx, wms.EntityOutcome, entityID, resolutionKey, resolution, "manual", ""); err != nil {
+				msg += fmt.Sprintf("\n\nresolution:%s was NOT applied (%v) — retry with wms_tagEntity.", resolution, err)
+			} else {
+				msg += fmt.Sprintf("; tagged %s:%s", resolutionKey, resolution)
+			}
+		}
 		msg += wms.FormatCloseoutWarnings(wms.CloseoutWarnings(ctx, store, entityID, newStatus))
 		return TextResult(msg), nil
 
@@ -997,12 +999,12 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 			OutcomeID:     outcomeID,
 			Title:         strArg("title"),
 			Description:   strArg("description"),
-			AgentID:       strArg("agentID"),
+			AgentID:       canonicalAgentID(strArg("agentID")),
 			Status:        strArgDefault("status", wms.StatusPending),
 			Brief:         strArg("brief"),
 			OriginHost:    p.Meta.Host,
 			OriginSession: p.Meta.SessionID,
-			OriginAgent:   p.Meta.AgentType,
+			OriginAgent:   p.Meta.agent(),
 		}
 		if err := store.CreateWorkUnit(ctx, wu); err != nil {
 			return Result{}, &CallError{Code: -32000, Message: err.Error()}
@@ -1016,11 +1018,11 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 			eng.OnStatusChange(ctx, wms.StatusChange{ //nolint:errcheck
 				EntityType: wms.EntityWorkUnit, EntityID: wu.ID,
 				OldStatus: wms.StatusPending, NewStatus: wu.Status,
-				SessionID: p.Meta.SessionID, AgentName: p.Meta.AgentType, Host: p.Meta.Host,
+				SessionID: p.Meta.SessionID, AgentName: p.Meta.agent(), Host: p.Meta.Host,
 				Notes: fmt.Sprintf("created with initial status %s via %s", wu.Status, p.Name),
 			})
 		}
-		store.OpenEventRecord(ctx, wms.EntityWorkUnit, wu.ID, wu.Status, p.Meta.SessionID, p.Meta.AgentType, p.Meta.Host) //nolint:errcheck
+		store.OpenEventRecord(ctx, wms.EntityWorkUnit, wu.ID, wu.Status, p.Meta.SessionID, p.Meta.agent(), p.Meta.Host) //nolint:errcheck
 		applyCreatorUserTag(ctx, store, wms.EntityWorkUnit, wu.ID)
 		applyRuntimeTag(ctx, store, wms.EntityWorkUnit, wu.ID, runtime)
 		tagErrors := applyInlineTags(ctx, store, wms.EntityWorkUnit, wu.ID, p.Arguments["tags"])
@@ -1093,7 +1095,7 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 		}
 		// Status already persisted above; the event record is observability only,
 		// so log a failure rather than failing the call — but never swallow it.
-		if err := store.TransitionEventRecord(ctx, wms.EntityWorkUnit, entityID, newStatus, p.Meta.SessionID, p.Meta.AgentType, p.Meta.Host); err != nil {
+		if err := store.TransitionEventRecord(ctx, wms.EntityWorkUnit, entityID, newStatus, p.Meta.SessionID, p.Meta.agent(), p.Meta.Host); err != nil {
 			slog.Warn("wms-mcp: transition event record failed",
 				"entity_type", wms.EntityWorkUnit, "entity_id", entityID, "status", newStatus, "err", err)
 		}
@@ -1105,7 +1107,7 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 		eng.OnStatusChange(ctx, wms.StatusChange{ //nolint:errcheck
 			EntityType: wms.EntityWorkUnit, EntityID: entityID,
 			OldStatus: oldStatus, NewStatus: newStatus,
-			SessionID: p.Meta.SessionID, AgentName: p.Meta.AgentType, Host: p.Meta.Host,
+			SessionID: p.Meta.SessionID, AgentName: p.Meta.agent(), Host: p.Meta.Host,
 			Notes: wuNotes,
 		})
 		msg := fmt.Sprintf("Updated workunit %s: %s → %s", entityID, oldStatus, newStatus)
@@ -1131,19 +1133,19 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 		return TextResult(fmt.Sprintf("Renamed workunit %s: %q → %q", entityID, oldTitle, newTitle)), nil
 
 	case ToolAssignWorkUnit:
-		if err := store.AssignWorkUnit(ctx, strArg("id"), strArg("agentID")); err != nil {
+		if err := store.AssignWorkUnit(ctx, strArg("id"), canonicalAgentID(strArg("agentID"))); err != nil {
 			return Result{}, &CallError{Code: -32000, Message: err.Error()}
 		}
 		return TextResult("Assigned work unit " + strArg("id") + " to " + strArg("agentID")), nil
 
 	case ToolClaimWorkUnit:
 		id := strArg("id")
-		agentID := p.Meta.AgentType
+		agentID := p.Meta.agent()
 		preClaimStatus, err := store.ClaimWorkUnit(ctx, id, agentID)
 		if err != nil {
 			var alreadyClaimed *storeTypes.AlreadyClaimedError
 			if errors.As(err, &alreadyClaimed) {
-				return Result{}, &CallError{Code: -32000, Message: fmt.Sprintf("work unit '%s' already claimed by @%s — ask the lead for another work unit", id, alreadyClaimed.Owner)}
+				return Result{}, &CallError{Code: -32000, Message: fmt.Sprintf("work unit '%s' already claimed by @%s — ask the lead for another work unit", id, canonicalAgentID(alreadyClaimed.Owner))}
 			}
 			var notClaimable *storeTypes.NotClaimableError
 			if errors.As(err, &notClaimable) {
@@ -1164,7 +1166,7 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 		focusInterval := "unchanged"
 		if preClaimStatus == wms.StatusPending {
 			focusInterval = "requested"
-			// agentID (p.Meta.AgentType) is empty by design for a lead claim
+			// agentID (p.Meta.agent()) is empty by design for a lead claim
 			// (CLAUDE.md's "claimed WorkUnit agent_id" convention) — leaving
 			// it in the fmt.Sprintf below would degrade to a note that reads
 			// like a truncation ("claimed by "), caught in adversarial
@@ -1174,14 +1176,14 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 			if claimNoteAgent == "" {
 				claimNoteAgent = "the lead (no agent type)"
 			}
-			if err := store.TransitionEventRecord(ctx, wms.EntityWorkUnit, id, wms.StatusActive, p.Meta.SessionID, p.Meta.AgentType, p.Meta.Host); err != nil {
+			if err := store.TransitionEventRecord(ctx, wms.EntityWorkUnit, id, wms.StatusActive, p.Meta.SessionID, p.Meta.agent(), p.Meta.Host); err != nil {
 				slog.Warn("wms-mcp: transition event record failed",
 					"entity_type", wms.EntityWorkUnit, "entity_id", id, "status", wms.StatusActive, "err", err)
 			}
 			eng.OnStatusChange(ctx, wms.StatusChange{ //nolint:errcheck
 				EntityType: wms.EntityWorkUnit, EntityID: id,
 				OldStatus: wms.StatusPending, NewStatus: wms.StatusActive,
-				SessionID: p.Meta.SessionID, AgentName: p.Meta.AgentType, Host: p.Meta.Host,
+				SessionID: p.Meta.SessionID, AgentName: p.Meta.agent(), Host: p.Meta.Host,
 				Notes: fmt.Sprintf("claimed by %s", claimNoteAgent),
 			})
 		}
@@ -1230,8 +1232,8 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 		if wu.Status != wms.StatusActive && wu.Status != wms.StatusReview {
 			return Result{}, &CallError{Code: -32000, Message: fmt.Sprintf("work unit '%s' is not active or in review (status: %s) — cannot deliver a result", id, wu.Status)}
 		}
-		caller := p.Meta.AgentType
-		if caller != "" && wu.AgentID != caller {
+		caller := p.Meta.agent()
+		if caller != "" && !sameAgent(wu.AgentID, caller) {
 			return Result{}, &CallError{Code: -32000, Message: fmt.Sprintf("work unit '%s' is owned by %q, not %q — only the owner or the lead may deliver", id, wu.AgentID, caller)}
 		}
 
@@ -1293,14 +1295,14 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 		if err := store.UpdateWorkUnitStatus(ctx, id, newStatus); err != nil {
 			return Result{}, &CallError{Code: -32000, Message: err.Error()}
 		}
-		if err := store.TransitionEventRecord(ctx, wms.EntityWorkUnit, id, newStatus, p.Meta.SessionID, p.Meta.AgentType, p.Meta.Host); err != nil {
+		if err := store.TransitionEventRecord(ctx, wms.EntityWorkUnit, id, newStatus, p.Meta.SessionID, p.Meta.agent(), p.Meta.Host); err != nil {
 			slog.Warn("wms-mcp: transition event record failed",
 				"entity_type", wms.EntityWorkUnit, "entity_id", id, "status", newStatus, "err", err)
 		}
 		eng.OnStatusChange(ctx, wms.StatusChange{ //nolint:errcheck
 			EntityType: wms.EntityWorkUnit, EntityID: id,
 			OldStatus: oldStatus, NewStatus: newStatus,
-			SessionID: p.Meta.SessionID, AgentName: p.Meta.AgentType, Host: p.Meta.Host,
+			SessionID: p.Meta.SessionID, AgentName: p.Meta.agent(), Host: p.Meta.Host,
 			Notes: summary,
 		})
 		return TextResult(fmt.Sprintf("Delivered result for work unit %s: %s → %s", id, oldStatus, newStatus)), nil
@@ -1567,7 +1569,7 @@ func HandleToolCall(store wms.Store, eng wms.Engine, rawParams json.RawMessage) 
 			return Result{}, &CallError{Code: -32602, Message: fmt.Sprintf("unknown relation kind %q — valid kinds: %s", kind, strings.Join(validKinds, ", "))}
 		}
 
-		if err := relStore.AddRelation(ctx, kind, fromType, fromID, toType, toID, p.Meta.AgentType, "manual", note); err != nil {
+		if err := relStore.AddRelation(ctx, kind, fromType, fromID, toType, toID, p.Meta.agent(), "manual", note); err != nil {
 			return Result{}, &CallError{Code: -32000, Message: err.Error()}
 		}
 		return TextResult(fmt.Sprintf("Added relation: %s %s %s", fromID, kind, toID)), nil
@@ -2197,7 +2199,30 @@ func rollbackTags(ctx context.Context, store wms.Store, batchID string) (reverte
 // documented, shipped ritual instructing an agent to set it by hand — so
 // they are reported as an open question rather than reclassified on
 // suspicion alone (see the deliverable).
-var ritualManagedKeys = map[string]bool{"resolution": true}
+var ritualManagedKeys = map[string]bool{resolutionKey: true}
+
+const resolutionKey = "resolution"
+
+// checkResolutionValue rejects a resolution that is not a live value of the
+// resolution key, so the inline close-out argument cannot mint a new value
+// the way a free-form wms_tagEntity call would.
+func checkResolutionValue(ctx context.Context, store wms.Store, value string) *CallError {
+	tags, err := store.SearchTags(ctx, resolutionKey, "")
+	if err != nil {
+		return &CallError{Code: -32000, Message: err.Error()}
+	}
+	valid := make([]string, 0, len(tags))
+	for _, t := range tags {
+		if t.Key != resolutionKey {
+			continue
+		}
+		if t.Value == value {
+			return nil
+		}
+		valid = append(valid, t.Value)
+	}
+	return &CallError{Code: -32602, Message: fmt.Sprintf("invalid resolution %q; valid values: %s", value, strings.Join(valid, ", "))}
+}
 
 // splitRitualManaged pulls ritualManagedKeys out of a freshly-built
 // TagManifest's EngineManaged list into their own top-level field, without
@@ -2530,11 +2555,22 @@ var ToolDefs = []map[string]interface{}{
 	},
 	{
 		"name":        ToolRetireTag,
-		"description": "DEMOTE a key out of the declared vocabulary (is_seed=0). NON-DESTRUCTIVE: the tag rows and ALL existing entity_tags bindings survive, and the key can be re-promoted later via wms_defineTag or the yaml vocabulary. Only user-vocabulary keys (e.g. project, priority, scope, team, release) can be retired; writer-coupled lifecycle keys (phase, work-type, resolution, lifecycle) are owned by migrations and the store REJECTS retiring them with an error.",
+		"description": "RETIRE a key (retired=1 and is_seed=0 on every row), removing it from tag search, the required-tag checks and the classifier. NON-DESTRUCTIVE: the tag rows and ALL existing entity_tags bindings survive, and the key can be restored with wms_unretireTag (or `d` on a retired key in the tag editor). wms_defineTag and the yaml vocabulary do NOT clear the retired flag: a retired key that is re-declared stays retired until it is restored. Only user-vocabulary keys (e.g. project, priority, scope, team, release) can be retired; writer-coupled lifecycle keys (phase, work-type, resolution, lifecycle) are owned by migrations and the store REJECTS retiring them with an error. A key marked required is also refused (retiring it would silently drop it from the required-tag checks): clear it first with wms_defineTag required:false.",
 		"inputSchema": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"tagKey": map[string]interface{}{"type": "string", "description": "The vocabulary key to demote, e.g. scope."},
+				"tagKey": map[string]interface{}{"type": "string", "description": "The vocabulary key to retire, e.g. scope."},
+			},
+			"required": []string{"tagKey"},
+		},
+	},
+	{
+		"name":        ToolUnretireTag,
+		"description": "RESTORE a key retired by wms_retireTag: every row of the key is set retired=0 and is_seed=1, so it returns to tag search, the required-tag checks and the classifier. The inverse of wms_retireTag. Bindings are untouched. NOTE: this also clears the retired flag on values that were retired individually beforehand. Refuses system-managed lifecycle keys (phase, work-type, resolution, lifecycle) and errors if the key does not exist.",
+		"inputSchema": map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"tagKey": map[string]interface{}{"type": "string", "description": "The retired vocabulary key to restore, e.g. scope."},
 			},
 			"required": []string{"tagKey"},
 		},
@@ -2651,9 +2687,10 @@ var ToolDefs = []map[string]interface{}{
 		"inputSchema": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"id":     map[string]interface{}{"type": "string"},
-				"status": map[string]interface{}{"type": "string"},
-				"notes":  map[string]interface{}{"type": "string", "description": "Optional reason for the transition, recorded on the audit-trail journal row. When omitted, an honest default naming this tool is recorded instead of leaving the column blank."},
+				"id":         map[string]interface{}{"type": "string"},
+				"status":     map[string]interface{}{"type": "string"},
+				"notes":      map[string]interface{}{"type": "string", "description": "Optional reason for the transition, recorded on the audit-trail journal row. When omitted, an honest default naming this tool is recorded instead of leaving the column blank."},
+				"resolution": map[string]interface{}{"type": "string", "description": "Optional, status=done only: tags the outcome resolution:<value> in the same call (e.g. achieved), so close-out needs no separate wms_tagEntity and no missing-resolution warning fires. Must be an existing resolution value; anything else is rejected before the transition."},
 			},
 			"required": []string{"id", "status"},
 		},

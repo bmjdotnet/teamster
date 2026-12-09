@@ -70,3 +70,23 @@ etc/teamster.yaml
 # Private development artifacts — never publish
 .tm-worktree
 plans/
+
+# go build artifacts dropped in their own package dir
+/src/cmd/activity-mcp/activity-mcp
+/src/cmd/backup/backup
+/src/cmd/classify/classify
+/src/cmd/codex-scraper/codex-scraper
+/src/cmd/ctop/ctop
+/src/cmd/demogen/demogen
+/src/cmd/feed/feed
+/src/cmd/health-collector/health-collector
+/src/cmd/health-mcp/health-mcp
+/src/cmd/hookd/hookd
+/src/cmd/mcp-scraper/mcp-scraper
+/src/cmd/relay/relay
+/src/cmd/rollup/rollup
+/src/cmd/roster-mcp/roster-mcp
+/src/cmd/teamster/teamster
+/src/cmd/teamster-install/teamster-install
+/src/cmd/token-scraper/token-scraper
+/src/cmd/wms-mcp/wms-mcp

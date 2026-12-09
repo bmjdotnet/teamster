@@ -11,6 +11,9 @@ dependencies:
     - type: "mcp"
       value: "activity"
       description: "Activity feed narration (reportActivity/setOverallIntent/completeActivity)"
+    - type: "mcp"
+      value: "roster"
+      description: "Team-name registration (registerPeer/getRosterEntry)"
 
 policy:
   allow_implicit_invocation: false

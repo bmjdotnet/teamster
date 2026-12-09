@@ -115,6 +115,10 @@ func TestEmitLedgerRowCacheWriteBillsAtTheFiveMinuteRate(t *testing.T) {
 	if row.InputTokens != 700 || row.CacheWriteTokens != 100 {
 		t.Errorf("row tokens = input %d cache_write %d, want 700/100", row.InputTokens, row.CacheWriteTokens)
 	}
+	// drift and repoint recompute from cache_write_5m, so it must carry what was priced
+	if row.CacheWrite5m != 100 {
+		t.Errorf("row cache_write_5m = %d, want 100", row.CacheWrite5m)
+	}
 }
 
 // The event's own timestamp selects the rate in effect then.

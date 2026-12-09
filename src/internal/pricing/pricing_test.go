@@ -6,6 +6,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"github.com/bmjdotnet/teamster/internal/store"
 )
 
 func TestComputeCostUnknownModel(t *testing.T) {
@@ -134,6 +136,9 @@ func TestComputeCostOpenAIModels(t *testing.T) {
 		{"gpt-5.4-mini", 0.00000075, 0.0000045, 0.000000075, 0},
 		{"gpt-5.4-nano", 0.0000002, 0.00000125, 0.00000002, 0},
 		{"gpt-5.3-codex", 0.00000175, 0.000014, 0.000000175, 0},
+		{"gpt-6.2-astra", 0.000008, 0.00004, 0.0000004, 0.00001},
+		{"gpt-6.2-sol", 0.000002, 0.00001, 0.0000001, 0.0000025},
+		{"gpt-6.1-terra", 0.000001, 0.000005, 0.00000005, 0.00000125},
 	}
 	for _, c := range cases {
 		got := ComputeCost(c.model, 1000, 500, 200, 100, 0)
@@ -323,7 +328,7 @@ func TestComputeCostFable5WP1RegressionFixture(t *testing.T) {
 // entries in Known. Confirm the gap is still loud, not silent, so a
 // regression here is caught rather than masked.
 func TestComputeCostUnpricedRealModelsLogLoudly(t *testing.T) {
-	for _, model := range []string{"gpt-5.1-codex", "gpt-5.2-codex", "o3", "o4-mini"} {
+	for _, model := range []string{"gpt-5.1-codex", "gpt-5.2-codex", "o3", "o4-mini", "gpt-6.2-terra"} {
 		var buf bytes.Buffer
 		orig := slog.Default()
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
@@ -351,11 +356,13 @@ func TestComputeCostPublishedRates20261003(t *testing.T) {
 	}{
 		{"claude-haiku-4-5", 1, 5, 0.10, 1.25, 2},
 		{"claude-sonnet-5", 2, 10, 0.20, 2.50, 4},
-		{"claude-sonnet-5-5", 2, 10, 0.20, 2.50, 4},
+		{"claude-sonnet-5-5", 2, 10, 0.10, 2.50, 4},
 		{"claude-opus-5", 5, 25, 0.50, 6.25, 10},
 		{"claude-opus-5-5", 4, 20, 0.20, 5, 8},
 		{"claude-fable-5", 10, 50, 1, 12.50, 20},
 		{"claude-fable-5-1", 10, 50, 0.25, 12.50, 20},
+		{"claude-fable-5-2", 8, 40, 0.20, 10, 16},
+		{"claude-haiku-5-5", 0.10, 0.50, 0.01, 0.125, 0.20},
 	}
 	for _, c := range cases {
 		for _, b := range []struct {
@@ -376,7 +383,7 @@ func TestComputeCostPublishedRates20261003(t *testing.T) {
 }
 
 // claude-fable-5 is a prefix of claude-fable-5-1, and claude-opus-5 of
-// claude-opus-5-5. priceFor's prefix match has no boundary, so only the
+// claude-opus-5-5. a prefix match ends at a name-segment boundary, and the
 // longest-prefix rule keeps the newer, differently-priced models from being
 // silently priced as their shorter-named neighbors (the latent hazard the
 // dedicated entries exist to close).
@@ -385,8 +392,12 @@ func TestLongestPrefixKeepsNewerVersionsApart(t *testing.T) {
 	cacheRead := func(model string) float64 { return ComputeCost(model, 0, 0, mtok, 0, 0) }
 	input := func(model string) float64 { return ComputeCost(model, mtok, 0, 0, 0, 0) }
 	for model, want := range map[string]float64{
-		"claude-fable-5":            1.00,
+		"claude-fable-5": 1.00,
+		// A dated fable-5 id must not be claimed by the claude-fable-5-2 key: the
+		// prefix match ends at a name-segment boundary.
 		"claude-fable-5-20260801":   1.00,
+		"claude-fable-5-2":          0.20,
+		"claude-fable-5-2-20261201": 0.20,
 		"claude-fable-5-1":          0.25,
 		"claude-fable-5-1-20261001": 0.25,
 	} {
@@ -424,15 +435,63 @@ func TestSonnet55HasItsOwnEntryAtPublishedRates(t *testing.T) {
 	for name, got := range map[string]float64{
 		"input":      ComputeCost("claude-sonnet-5-5", mtok, 0, 0, 0, 0) / 2,
 		"output":     ComputeCost("claude-sonnet-5-5", 0, mtok, 0, 0, 0) / 10,
-		"cache_read": ComputeCost("claude-sonnet-5-5", 0, 0, mtok, 0, 0) / 0.20,
+		"cache_read": ComputeCost("claude-sonnet-5-5", 0, 0, mtok, 0, 0) / 0.10,
 		"cw5m":       ComputeCost("claude-sonnet-5-5", 0, 0, 0, mtok, 0) / 2.50,
 		"cw1h":       ComputeCost("claude-sonnet-5-5", 0, 0, 0, 0, mtok) / 4,
 	} {
 		if math.Abs(got-1) > 1e-9 {
-			t.Errorf("sonnet-5-5 %s is not at the published $2/$10/$0.20/$2.50/$4 rate (ratio %v)", name, got)
+			t.Errorf("sonnet-5-5 %s is not at the published $2/$10/$0.10/$2.50/$4 rate (ratio %v)", name, got)
 		}
 	}
 	if strings.Contains(buf.String(), "same-class fallback") {
 		t.Errorf("sonnet-5-5 priced via the class fallback: %q", buf.String())
+	}
+}
+
+// The boundary rule must not change how any model the cards already price
+// resolves: for every embedded key (and every seed row), the key itself and the
+// dated / suffixed forms resolve to that same key, exactly as the old plain
+// string-prefix match did.
+func TestPrefixBoundaryKeepsEveryKnownKeyResolving(t *testing.T) {
+	longest := func(model string, match func(string, string) bool, keys []string) string {
+		best := ""
+		for _, k := range keys {
+			if match(model, k) && len(k) > len(best) {
+				best = k
+			}
+		}
+		return best
+	}
+	var keys []string
+	for k := range Known {
+		keys = append(keys, k)
+	}
+	for _, r := range store.ModelPricingSeedV1() {
+		if r.MatchKind == store.RateMatchPrefix {
+			keys = append(keys, r.ModelKey)
+		}
+	}
+	for _, r := range store.ModelPricingSeedV2() {
+		if r.MatchKind == store.RateMatchPrefix {
+			keys = append(keys, r.ModelKey)
+		}
+	}
+	for _, k := range keys {
+		for _, suffix := range []string{"", "-20260101", "-20251001", "@20260101", "[1m]", ":0", "-preview"} {
+			m := k + suffix
+			if got := longest(m, store.PrefixMatch, keys); got != k {
+				t.Errorf("%s resolves to %q under the boundary rule, want %q", m, got, k)
+			}
+		}
+	}
+	for model, want := range map[string]bool{
+		"claude-fable-5-20260801": false, // vs key claude-fable-5-2
+		"claude-fable-5-2":        true,
+		"gpt-5.50":                false,
+	} {
+		key := map[string]string{"claude-fable-5-20260801": "claude-fable-5-2", "claude-fable-5-2": "claude-fable-5-2", "gpt-5.50": "gpt-5.5"}[model]
+		if store.PrefixMatch(model, key) != want {
+			t.Errorf("PrefixMatch(%q, %q) = %v, want %v", model, key, !want, want)
+		}
 	}
 }

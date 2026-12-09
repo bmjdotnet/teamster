@@ -49,18 +49,23 @@ func (t *FocusTimeline) FocusAt(agentName string, ts time.Time) (FocusEvent, boo
 	return evs[i-1], true
 }
 
+// AgentNamer returns the roster's agent_name for an agent_id in a session, or ""
+// when the roster has no row for it. It is the identity resolver's answer; this
+// package only reads transcripts.
+type AgentNamer func(sessionID, agentID string) string
+
 // SetFocusTimeline locates the transcript(s) for sessionID under projectsDir and
 // returns the ordered per-thread intended-focus timeline. projectsDir == "" uses
 // the default $HOME/.claude/projects. It reads both the main session file
 // (<projectsDir>/<*>/<sessionID>.jsonl) and any teammate transcripts in the
-// sibling <sessionID>/subagents/agent-*.jsonl, stamping each subagent thread's
-// agent_name from its agent-<id>.meta.json ("agentType", canonicalized to "@Name"
-// to match token_ledger.agent_name and wms_intervals.agent_name).
+// sibling <sessionID>/subagents/agent-<id>.jsonl. Each subagent thread is keyed
+// by the same rule hookd uses for token_ledger.agent_name: the roster's name for
+// <id> (names), else the raw sidecar agentType as "@Name". names may be nil.
 //
 // A missing transcript is not an error: the returned timeline is simply empty
 // (every FocusAt yields ok=false), so the recovery pass leaves that session's
 // cost unallocated rather than failing the whole pass.
-func SetFocusTimeline(projectsDir, sessionID string) (*FocusTimeline, error) {
+func SetFocusTimeline(projectsDir, sessionID string, names AgentNamer) (*FocusTimeline, error) {
 	if projectsDir == "" {
 		projectsDir = filepath.Join(os.Getenv("HOME"), ".claude", "projects")
 	}
@@ -81,7 +86,7 @@ func SetFocusTimeline(projectsDir, sessionID string) (*FocusTimeline, error) {
 		// teammate thread stamped from its sibling meta.
 		subs, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(main, ".jsonl"), "subagents", "agent-*.jsonl"))
 		for _, sub := range subs {
-			if err := appendFocusEvents(tl, sub, agentNameFor(sub)); err != nil {
+			if err := appendFocusEvents(tl, sub, threadName(sessionID, sub, names)); err != nil {
 				return nil, err
 			}
 		}
@@ -161,13 +166,26 @@ func stringField(m map[string]any, key string) string {
 	return ""
 }
 
-// agentNameFor reads the agentType from a subagent's sibling agent-<id>.meta.json
-// and canonicalizes it to the "@"-prefixed form used in token_ledger.agent_name
-// and wms_intervals.agent_name. Mirrors the token-scraper's agentNameFor so the
-// focus timeline keys agree with the ledger the recovery pass joins against.
-// Returns "" when the meta is missing/unreadable, which maps the events onto the
-// lead thread — a deliberately conservative fallback.
-func agentNameFor(subPath string) string {
+// threadName keys a subagent transcript's focus thread. The roster name for its
+// agent_id wins (hookd numbers same-type siblings, e.g. @Explore-5, and keys the
+// ledger by that name); sidecarAgentHint is the fallback for an agent_id the
+// roster does not know, the same fallback hookd's telemetry ingest applies to
+// the token-scraper's hint, so both sides stay joinable.
+func threadName(sessionID, subPath string, names AgentNamer) string {
+	agentID := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(subPath), "agent-"), ".jsonl")
+	if names != nil {
+		if n := names(sessionID, agentID); n != "" {
+			return n
+		}
+	}
+	return sidecarAgentHint(subPath)
+}
+
+// sidecarAgentHint reads the raw agentType from a subagent's sibling
+// agent-<id>.meta.json as "@Name", or "" when the meta is missing/unreadable
+// (the events then map onto the lead thread, a deliberately conservative
+// fallback). It is a hint, not an identity decision: see threadName.
+func sidecarAgentHint(subPath string) string {
 	metaPath := strings.TrimSuffix(subPath, ".jsonl") + ".meta.json"
 	data, err := os.ReadFile(metaPath)
 	if err != nil {

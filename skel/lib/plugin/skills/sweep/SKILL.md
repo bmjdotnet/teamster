@@ -525,7 +525,7 @@ The systemd timer runs this after the deterministic sweep:
 ```bash
 cd /path/to/teamster/repo && \
   claude --print -p "/teamster:sweep" \
-  --allowedTools "Bash,Read,Write,mcp__wms__*,mcp__activity__*"
+  --allowedTools "Bash,Read,Write,mcp__wms__*,mcp__activity__*,mcp__roster__*"
 ```
 
 Or equivalently with the prompt inlined:

@@ -59,7 +59,7 @@ func runWMSAdopt(args []string) int {
 	fmt.Println("To adopt this entity in a new session, use the WMS MCP tools:")
 	fmt.Printf("  wms_setFocus(entityType=%q, entityID=%q, focus=\"...\")\n", entityType, entityID)
 	if entityType == "workunit" {
-		fmt.Printf("  wms_claimWorkUnit(id=%q, agentID=\"@<your-agent>\")\n", entityID)
+		fmt.Printf("  wms_claimWorkUnit(id=%q)\n", entityID)
 	}
 	return 0
 }

@@ -51,7 +51,9 @@ teamster pricing list --at 2026-09-01                  # in effect at an instant
 teamster pricing list --all --json                     # full history
 ```
 
-A new model with no earlier row needs only `add`. A model that already has an
+A prefix key matches a model name only at a name-segment boundary: the model
+equals the key, or the next character is `-`, `@`, `:` or `[`. So `claude-fable-5-2`
+does not claim `claude-fable-5-20260801`. A new model with no earlier row needs only `add`. A model that already has an
 open row is a rate change: use section 2.
 
 ## 2. Change a rate (close-and-insert)
@@ -86,6 +88,17 @@ Rules:
   priced afterwards (e.g. late-arriving transcripts).
 - Seed rows (v73 seed) are frozen migration history. Rate changes are new
   rows, never edits to the seed.
+- The 2026-12 delta (mysql v84 / sqlite v83 `model-pricing-2026-12`, from
+  `ModelPricingSeedV2`) is frozen history too. It adds claude-haiku-5-5,
+  claude-fable-5-2, gpt-6.2-astra, gpt-6.2-sol and gpt-6.1-terra (valid_from =
+  epoch), and corrects claude-sonnet-5-5 cache reads ($0.20 to $0.10) by closing
+  the v73 row at 2026-12-05 and inserting a corrected row from that instant. A
+  host that already got the same rows from `pricing add` (same key and
+  valid_from; for sonnet-5-5 exactly `close <id> --at 2026-12-05` and
+  `--valid-from 2026-12-05`) makes the migration a no-op; any other dates leave
+  overlapping open rows. Known limits: prompt-length tiers (Haiku 5.5 over 100K,
+  gpt-6.x over 272K) and OpenAI Fast/Ultrafast are not representable, and
+  `reprice --reprice-repoint` (section 5) moves history stamped to the old sonnet-5-5 row. The delta also carries a history row for `claude-sonnet-5-5` from epoch+1s to 2026-12-05 that shadows the v73 row (later `valid_from` wins; the unique key forbids a second row at the epoch itself), so earlier timestamps resolve to $0.10.
 
 ## 3. Validate after a change
 
@@ -160,3 +173,49 @@ Models with no matching rate are left NULL and listed as
 `--reprice-apply` requires `--reprice-reason`, and every stamped row is
 journaled to `reprice_journal` with `old_rate_id` NULL and equal old/new cost.
 Run the backfill before relying on drift validation for history.
+
+## 5. Repoint booked rows to the correct rate
+
+`--reprice-apply` only recomputes cost against a row's existing `rate_id`, so it
+cannot fix rows stamped to the wrong rate row (for example a model that had no
+row of its own and priced through a shorter prefix or class row, or rows booked
+on a row after it was closed). `--reprice-repoint` moves them:
+
+```bash
+rollup --reprice --reprice-repoint                                   # dry run (default), all models
+rollup --reprice --reprice-repoint --reprice-model claude-sonnet-5-5 # one model
+rollup --reprice --reprice-repoint --reprice-apply \
+  --reprice-reason "sonnet-5-5 cache read 0.20 -> 0.10 (rate 35)" --reprice-model claude-sonnet-5-5
+```
+
+For every row with a non-NULL, non-sentinel `rate_id`, the target is the rate
+the normal resolver chain (exact, longest prefix, class) selects for the row's
+runtime and model at the row's OWN timestamp; there is no way to name a rate id.
+Only rows whose stamped id differs move. A row whose target is a class estimate
+row, or that resolves to nothing, is counted (`skipped_class_target`,
+`unresolved`) and left alone. The cost is recomputed from the row's own token
+columns at the target rate. The dry run prints per (model, from_id, to_id):
+count, old total, new total, delta. Always run it unfiltered once first: it
+shows every row that would move, not just the model you meant.
+
+Apply updates `cost_usd` and `rate_id` together, only while the row still
+carries the rate id the plan saw (a concurrent change is skipped and counted),
+and journals old and new rate id and cost per row in `reprice_journal`, in one
+transaction. Filters are `--reprice-model`, `--reprice-session`,
+`--reprice-since`. The tool does not handle prompt-length tiers: a row is priced
+at the rate's single set of figures.
+
+Undo with the original reason string (exact match):
+
+```bash
+rollup --reprice --reprice-revert --reprice-reason "sonnet-5-5 cache read 0.20 -> 0.10 (rate 35)"            # dry run
+rollup --reprice --reprice-revert --reprice-apply --reprice-reason "<same string>"
+```
+
+Revert inverts the latest repoint journal entry per row under that reason, only
+for rows still at the journaled new `rate_id` (a row repointed again since is
+left alone), and journals the inverse under `revert: <reason>`. Backfill and
+plain drift entries are never inverted. The journal is the only record, so
+keep reasons unique per run. A revert restores the journaled cost even if the row's tokens grew since (an upsert that re-costed it is skipped at apply time, but one landing after a repoint is not undone); a mismatch shows up as drift on the next `--reprice` check.
+
+After any `--reprice-backfill`, run a repoint dry run: backfill resolves at the seed epoch, where only the seed-era row is in effect, so it can stamp a row to a since-shadowed rate. Repoint is idempotent, so re-running the dry run after adding rate rows is always safe.

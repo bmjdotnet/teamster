@@ -35,6 +35,11 @@ const DefaultEnvLabel = "clone"
 type TargetSpec struct {
 	Basedir  string // "" = let installrunner.sh default to ~/teamster
 	EnvLabel string // "" = DefaultEnvLabel ("clone")
+	// MailboxChannel is "on" or "off" to set the clone's mailbox waker channel
+	// (--mailbox-channel); "" emits nothing, so the clone keeps the installer's
+	// default (off). It is never read from the source: the clone does not copy
+	// the source's teamster.yaml (I1), so the choice has to be made for the target.
+	MailboxChannel string
 }
 
 // Translate produces the exact lib/installrunner.sh argv (excluding the
@@ -88,6 +93,9 @@ func Translate(src SourceConfig, tgt TargetSpec) ([]string, error) {
 	if tgt.Basedir != "" {
 		flags = append(flags, "--basedir="+tgt.Basedir)
 	}
+	if tgt.MailboxChannel != "" {
+		flags = append(flags, "--mailbox-channel="+tgt.MailboxChannel)
+	}
 
 	// A clone target has no prior install to merely stage-and-inspect —
 	// this is the "replace global state" path, same as any fresh hub
@@ -105,6 +113,11 @@ func Translate(src SourceConfig, tgt TargetSpec) ([]string, error) {
 // shared between a source and its clone targets is a deployment fact, not
 // a constant this package can hardcode.
 func validateTargetSpec(tgt TargetSpec, forbiddenPrefixes []string) error {
+	switch tgt.MailboxChannel {
+	case "", "on", "off":
+	default:
+		return fmt.Errorf("clonetopology: mailbox channel must be \"on\" or \"off\", got %q", tgt.MailboxChannel)
+	}
 	if tgt.Basedir == "" {
 		return nil
 	}

@@ -1,0 +1,42 @@
+name: python-windows
+
+on:
+  push:
+    paths:
+      - "skel/lib/**"
+      - ".github/workflows/python-windows.yml"
+      - "scripts/test-python.sh"
+      - "lib/installrunner.sh"
+  pull_request:
+    paths:
+      - "skel/lib/**"
+      - ".github/workflows/python-windows.yml"
+      - "scripts/test-python.sh"
+      - "lib/installrunner.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - name: Keep LF line endings on checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run skel/lib/scripts unit tests
+        shell: bash
+        env:
+          PYTHON: python
+        run: |
+          scripts/test-python.sh

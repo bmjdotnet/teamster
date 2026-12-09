@@ -3,6 +3,7 @@ package clone
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -98,5 +99,59 @@ func TestDirtyRefusalMessage_ContainsKeyFacts(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal message missing %q:\n%s", want, msg)
 		}
+	}
+}
+
+func TestEnumerateDirtyFiles_NestedGitRepoIsDirectoryEntry(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := newGitRepo(t)
+	nested := filepath.Join(dir, "nested-repo")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, nested, "init", "-q", "-b", "main")
+	writeFile(t, nested, "inner.txt", "inner content\n")
+	runGit(t, nested, "add", ".")
+	runGit(t, nested, "commit", "-q", "-m", "inner commit")
+
+	run := testRunner()
+	files, err := EnumerateDirtyFiles(ctx, run, dir)
+	if err != nil {
+		t.Fatalf("EnumerateDirtyFiles: %v", err)
+	}
+	found := false
+	for _, f := range files {
+		if f == "nested-repo/" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected directory entry nested-repo/ in %v", files)
+	}
+
+	expected, err := SourceFingerprintDirty(ctx, run, dir, files)
+	if err != nil {
+		t.Fatalf("SourceFingerprintDirty: %v", err)
+	}
+
+	tarball := filepath.Join(t.TempDir(), "nested-dir.tar.gz")
+	if err := archiveDirty(ctx, dir, files, tarball); err != nil {
+		t.Fatalf("archiveDirty: %v", err)
+	}
+
+	targetDir := t.TempDir()
+	if out, err := exec.Command("tar", "xzf", tarball, "-C", targetDir).CombinedOutput(); err != nil {
+		t.Fatalf("tar extract: %v: %s", err, out)
+	}
+
+	actual, err := TargetFingerprint(ctx, localScriptRunner, "unused", targetDir)
+	if err != nil {
+		t.Fatalf("TargetFingerprint: %v", err)
+	}
+	if err := CompareFingerprints(expected, actual); err != nil {
+		t.Errorf("fingerprint mismatch: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "nested-repo", "inner.txt")); err == nil {
+		t.Error("nested repo content should NOT be in the dirty archive")
 	}
 }

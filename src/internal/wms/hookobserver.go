@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -46,10 +45,10 @@ type HookObserver struct {
 //
 // Returns *HookObserver which satisfies Observer.
 func NewHookObserver(serverURL, host string) *HookObserver {
+	// The envelope fallback for an event with no per-call session id. Not
+	// ~/.claude/current-session-id: read once here it named whichever session
+	// last wrote it when this process started, for the process's lifetime.
 	sessionID := os.Getenv("TEAMSTER_SESSION_ID")
-	if sessionID == "" {
-		sessionID = readCurrentSessionID()
-	}
 	if sessionID == "" {
 		sessionID = "wms"
 	}
@@ -162,17 +161,4 @@ func (h *HookObserver) post(record map[string]interface{}) bool {
 		return false
 	}
 	return true
-}
-
-// readCurrentSessionID reads ~/.claude/current-session-id written by the hook client.
-func readCurrentSessionID() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	data, err := os.ReadFile(filepath.Join(home, ".claude", "current-session-id"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
 }

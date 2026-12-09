@@ -1,0 +1,30 @@
+ agent     @lead                  model     fable-5-2              liveness  ● live                 
+ relation  lead                   runtime   claude_code            pressure  ok                     
+ roster    6357d80b-e636-4f2a-9…  host      chunk                  collector fresh                  
+ session   70ed6005-306b-4c11-9…  parent    06a8f6be-8a46-4b3d-8…  cost      $0.06 · $12 session    
+ tokens    6 in · 973 out         tools     166 calls              team      #transcriber           
+ focus     Phase 2 transcript breakdown                                                             
+ last req  6 in · 60.4k cache read · 86 cache write · 302 out                                       
+ context   █▊░░░░░░░░░░░░░░░░░░░░░░░░░░    6.1%   60.5k / 1.0M   906k free   via mod · 4s ago   [1m]
+ output    ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓   text 13% · tool_use 24% · thinking 54% · reading 9%       
+                                                                                                    
+ CONTEXT BREAKDOWN  [exact] via mod                                                         400 used
+ category            tokens    used  share of used                                            window
+ weird_new_thing        300   75.0%  █████████████████████████████████████████▎░░░░░░░░░░░░░   30.0%
+ messages               100   25.0%  █████████████▊░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   10.0%
+ ───────────────────────────────────────────────────────────────────────────────────────────────────
+ free                   550          ██████████████████████████████▎░░░░░░░░░░░░░░░░░░░░░░░░   55.0%
+ odd                     50          sideways                                                       
+                                                                                                    
+ TOOL CALLS  this session          calls                share                                       
+ activity·reportActivity              41  ███░░░░░░░░░    25%                                       
+ Read                                 33  ██▍░░░░░░░░░    20%                                       
+ Bash                                 27  ██░░░░░░░░░░    16%                                       
+ Edit                                 12  ▉░░░░░░░░░░░     7%                                       
+ Grep                                  9  ▋░░░░░░░░░░░     5%                                       
+ mailbox·checkin                       8  ▋░░░░░░░░░░░     5%                                       
+ mailbox·queue                         8  ▋░░░░░░░░░░░     5%                                       
+ Write                                 7  ▌░░░░░░░░░░░     4%                                       
+ Glob                                  6  ▍░░░░░░░░░░░     4%                                       
+ wms·setFocus                          5  ▍░░░░░░░░░░░     3%                                       
+ +4 more                              10                   6%                                       

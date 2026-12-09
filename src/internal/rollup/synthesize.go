@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/bmjdotnet/teamster/internal/store"
+	"github.com/bmjdotnet/teamster/internal/transcript"
 )
 
 const (
@@ -32,7 +33,7 @@ type OrphanSession struct {
 func (r *Runner) OrphanSessions(ctx context.Context, opts RecoverOptions) ([]OrphanSession, error) {
 	src := opts.Source
 	if src == nil {
-		src = defaultTranscriptSource
+		src = defaultTranscriptSource(opts.AgentNames)
 	}
 
 	sessions, err := r.rec.UnallocatedSessions(ctx, store.UnallocatedFilter{})
@@ -86,6 +87,7 @@ type SynthesizeOptions struct {
 	User        string
 	DryRun      bool
 	Source      FocusTimelineSource
+	AgentNames  transcript.AgentNamer
 }
 
 // SynthesizeStats summarizes one synthesis pass.
@@ -129,7 +131,7 @@ func (r *Runner) SynthesizeFocus(ctx context.Context, opts SynthesizeOptions) (S
 
 	src := opts.Source
 	if src == nil {
-		src = defaultTranscriptSource
+		src = defaultTranscriptSource(opts.AgentNames)
 	}
 
 	var stats SynthesizeStats

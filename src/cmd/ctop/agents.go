@@ -20,10 +20,13 @@ const (
 	sortFill
 	sortName
 	sortLast
+	sortStart
 )
 
 func (s sortMode) label() string {
 	switch s {
+	case sortStart:
+		return "start"
 	case sortFill:
 		return "fill"
 	case sortName:
@@ -156,8 +159,13 @@ type agentsModel struct {
 	// kept around so cycleAgePreset/cycleSort can re-derive the display
 	// instantly without waiting for the next poll.
 	allRows []Agent
-	groups  []agentGroup // grouped by session, filtered, sorted
-	rows    []Agent      // flattened groups — every agent, header or member; used for grid-wide aggregates (agentColWidth, the TOTAL row, status-bar counts), not for cursor navigation
+	// lineageRows is the complete, unfiltered last fetch the lineage index is
+	// built from; nil falls back to allRows. Filtering narrows what is shown,
+	// never what identity is computed from.
+	lineageRows []Agent
+	lin         lineageIndex // parent_ref resolver, rebuilt with the groups
+	groups      []agentGroup // grouped by session, filtered, sorted
+	rows        []Agent      // flattened groups — every agent, header or member; used for grid-wide aggregates (agentColWidth, the TOTAL row, status-bar counts), not for cursor navigation
 
 	// expanded tracks which sessions the operator has opened, keyed by
 	// sessionID. Absent (including nil map) means collapsed — the default.
@@ -238,11 +246,23 @@ func sessionPrefix8(sessionID string) string {
 func sanitizeActivity(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\t", " ")
+	s = stripControl(s)
 	s = strings.ReplaceAll(s, "**", "")
 	for strings.Contains(s, "  ") {
 		s = strings.ReplaceAll(s, "  ", " ")
 	}
 	return strings.TrimSpace(s)
+}
+
+// rootSession is the canonical colour salt for r: its lineage root's full
+// session id, degrading to r's own when the index has no rows (or r is its
+// own root).
+func (m *agentsModel) rootSession(r Agent) string {
+	if root := m.lin.rootSession(r); root != "" {
+		return root
+	}
+	return r.SessionID
 }
 
 // recordActivity updates the tracker from an incoming SSE record. Records
@@ -377,7 +397,7 @@ func activityStateColor(state activityState, tagColor [3]int) [3]int {
 // activityGlyph renders the ACTIVITY column's leading 1-char work-state
 // glyph in rgb (see activityStateColor for how callers pick rgb), using the
 // same "◉"/"○" (FISHEYE/WHITE CIRCLE) filled/hollow pair as the STATUS
-// column's healthDot/runtimeDot, per an explicit operator request to make
+// column's healthDot, per an explicit operator request to make
 // the two columns visually consistent — this supersedes an earlier
 // decision to use "⬤"/"◯" (BLACK LARGE CIRCLE/LARGE CIRCLE) here
 // specifically because they render at a closer visual weight than ◉/○ in
@@ -416,8 +436,8 @@ func (m *agentsModel) activityCellFor(r Agent) string {
 // activityGlyphAndTextFor computes the ACTIVITY column's state glyph and
 // display text as two separate pieces — activityCellFor concatenates them
 // into the AGENT view's single combined cell; the Fleet view (fleet_view.go)
-// instead renders the glyph as its own leading column and the text as a
-// separate one, so it calls this directly. Tag+display text always come
+// instead renders the glyph inside the AGENT cell, directly before the
+// @name, and the text as its own column, so it calls this directly. Tag+display text always come
 // from resolvedActivity (health API poll, overlaid by a newer SSE event) —
 // one rendering path regardless of source, so it's never possible for one
 // source to render tag-colored and the other dim/default. "Processing"
@@ -441,7 +461,7 @@ func (m *agentsModel) activityGlyphAndTextFor(r Agent) (glyph, text string) {
 	tc := display.TagColor(tag)
 	glyph = activityGlyph(state, activityStateColor(state, tc), now)
 	c := display.RGB(tc[0], tc[1], tc[2])
-	return glyph, c + display.RenderDisplay(sanitizeActivity(txt), tc, r.SessionID) + display.RESET
+	return glyph, c + display.RenderDisplay(sanitizeActivity(txt), tc, m.rootSession(r)) + display.RESET
 }
 
 func pressureRank(level string) int {
@@ -481,7 +501,7 @@ func (m *agentsModel) memberLess(rows []Agent) func(i, j int) bool {
 			}
 			return rows[i].AgentName < rows[j].AgentName
 		}
-	default: // sortPressure: critical>warning>ok, then fill desc, then name
+	default: // sortPressure: critical>warning>ok, then fill desc, then start, then name
 		return func(i, j int) bool {
 			pi, pj := pressureRank(rows[i].PressureLevel), pressureRank(rows[j].PressureLevel)
 			if pi != pj {
@@ -489,6 +509,24 @@ func (m *agentsModel) memberLess(rows []Agent) func(i, j int) bool {
 			}
 			if rows[i].ContextFillPct != rows[j].ContextFillPct {
 				return rows[i].ContextFillPct > rows[j].ContextFillPct
+			}
+			ti, tj := parseTelemetryTs(rows[i].SessionFirstSeen), parseTelemetryTs(rows[j].SessionFirstSeen)
+			if ti.IsZero() != tj.IsZero() {
+				return !ti.IsZero()
+			}
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return rows[i].AgentName < rows[j].AgentName
+		}
+	case sortStart: // session start ascending (unknown last), then name
+		return func(i, j int) bool {
+			ti, tj := parseTelemetryTs(rows[i].SessionFirstSeen), parseTelemetryTs(rows[j].SessionFirstSeen)
+			if ti.IsZero() != tj.IsZero() {
+				return !ti.IsZero()
+			}
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
 			}
 			return rows[i].AgentName < rows[j].AgentName
 		}
@@ -518,10 +556,6 @@ func pinLeadsFirst(rows []Agent) {
 	copy(rows[len(leads):], rest)
 }
 
-// maxLineageHops bounds the parent_ref walk in groupBySession; real fleets
-// nest lead -> teammate -> subagent, so this only ever trips on a cycle.
-const maxLineageHops = 16
-
 // groupBySession partitions rows into fleet groups by lineage. Each row's
 // group is the session of the root of its parent_ref chain (parent_ref is a
 // roster_id into this same snapshot). On macOS each Agent-Teams teammate is
@@ -531,34 +565,14 @@ const maxLineageHops = 16
 // cycles stops at the last resolvable row. Team names are deliberately NOT a
 // join key: they are reused across sessions for a project's whole lifetime.
 func groupBySession(rows []Agent) []agentGroup {
-	byRoster := make(map[string]Agent, len(rows))
-	for _, r := range rows {
-		if r.RosterID != nil && *r.RosterID != "" {
-			byRoster[*r.RosterID] = r
-		}
-	}
-	rootSession := func(r Agent) string {
-		cur := r
-		visited := map[string]bool{}
-		if r.RosterID != nil && *r.RosterID != "" {
-			visited[*r.RosterID] = true
-		}
-		for hop := 0; hop < maxLineageHops; hop++ {
-			if cur.ParentRef == nil || *cur.ParentRef == "" {
-				break
-			}
-			parent, ok := byRoster[*cur.ParentRef]
-			if !ok {
-				break
-			}
-			if visited[*cur.ParentRef] {
-				return r.SessionID
-			}
-			visited[*cur.ParentRef] = true
-			cur = parent
-		}
-		return cur.SessionID
-	}
+	return groupBySessionWith(newLineageIndex(rows), rows)
+}
+
+// groupBySessionWith groups rows using lin, which must be built from the
+// unfiltered snapshot (see lineageIndex's invariant) — rows may be a filtered
+// subset of it.
+func groupBySessionWith(lin lineageIndex, rows []Agent) []agentGroup {
+	rootSession := lin.rootSession
 
 	order := make([]string, 0, len(rows))
 	byKey := make(map[string][]Agent, len(rows))
@@ -702,17 +716,33 @@ func (m *agentsModel) sortGroupMembers(g *agentGroup) {
 	pinLeadsFirst(g.rows)
 }
 
-// sortGroupsByRecency orders groups by groupRecency, most recent first, so
-// the currently-active session is always at the top. Ties fall back to
-// sessionID — without this, two sessions with equal recency (common when the
-// health-collector and a StatusLine POST land in the same second) reorder
-// between polls purely because the API's own response order isn't stable,
-// making rows visibly oscillate even though nothing about them changed.
-func (m *agentsModel) sortGroupsByRecency(groups []agentGroup) {
+// groupStart is the group's start time: the earliest session_first_seen
+// across its rows (zero when no row carries one, e.g. an older hub).
+func groupStart(g agentGroup) time.Time {
+	var start time.Time
+	for _, r := range g.rows {
+		if ts := parseTelemetryTs(r.SessionFirstSeen); !ts.IsZero() && (start.IsZero() || ts.Before(start)) {
+			start = ts
+		}
+	}
+	return start
+}
+
+// sortGroupsByStart orders groups by start time, oldest-started first, so a
+// session's position never moves as activity arrives — the only changes are
+// a new session appearing at the bottom or an old one aging out. (Ordering by
+// recent activity made the blocks swap places on every poll.) Groups with an
+// unknown start sort after known ones, and every tie falls back to sessionID,
+// so the order is a pure function of the data rather than the API's
+// poll-to-poll response order.
+func sortGroupsByStart(groups []agentGroup) {
 	sort.SliceStable(groups, func(i, j int) bool {
-		ti, tj := m.groupRecency(groups[i]), m.groupRecency(groups[j])
+		ti, tj := groupStart(groups[i]), groupStart(groups[j])
+		if ti.IsZero() != tj.IsZero() {
+			return !ti.IsZero()
+		}
 		if !ti.Equal(tj) {
-			return ti.After(tj)
+			return ti.Before(tj)
 		}
 		return groups[i].sessionID < groups[j].sessionID
 	})
@@ -811,13 +841,18 @@ func (m *agentsModel) buildVisRows(groups []agentGroup) []visRow {
 // out of the filter disappears promptly rather than only at the next 5s
 // poll).
 func (m *agentsModel) recomputeRows() {
-	groups := groupBySession(m.allRows)
+	if m.lineageRows != nil {
+		m.lin = newLineageIndex(m.lineageRows)
+	} else {
+		m.lin = newLineageIndex(m.allRows)
+	}
+	groups := groupBySessionWith(m.lin, m.allRows)
 	groups = m.filterGroupsByMaxAge(groups)
 	groups = m.filterStaleClosedMembers(groups)
 	for i := range groups {
 		m.sortGroupMembers(&groups[i])
 	}
-	m.sortGroupsByRecency(groups)
+	sortGroupsByStart(groups)
 	m.groups = groups
 	m.rows = flattenGroups(groups)
 	m.visRows = m.buildVisRows(groups)
@@ -892,7 +927,7 @@ func (m *agentsModel) last() {
 }
 
 func (m *agentsModel) cycleSort() {
-	m.sort = (m.sort + 1) % 4
+	m.sort = (m.sort + 1) % 5
 	m.recomputeRows()
 }
 
@@ -1395,13 +1430,13 @@ func (m *agentsModel) renderRow(r Agent, selected bool, cs colSet, agentW int, c
 	dim := rowDimLevel(r.Liveness, inactive)
 
 	// Dual-salt convention for entity identity coloring:
-	// - Agent name (non-team): salt by own session_id (r.SessionID) to match
-	//   fleet_view.go:1068 and render.go:131. Ensures one agent renders the
+	// - Agent name (non-team): salt by the full lineage-root session id (m.rootSession) to
+	//   match fleet_view.go and render.go. Ensures one agent renders the
 	//   same color across fleet tree, activity grid, and feed.
 	// - Team name (prefixed with "#"): salt by empty string (""), un-prefixed name.
 	//   A team spans multiple sessions by construction, so session-salting or
 	//   using the "#"-prefixed form would break cross-view consistency.
-	ac := display.EntityColor(r.AgentName, r.SessionID)
+	ac := display.EntityColor(r.AgentName, m.rootSession(r))
 	if strings.HasPrefix(r.AgentName, "#") {
 		ac = display.EntityColor(strings.TrimPrefix(r.AgentName, "#"), "")
 	}
@@ -1534,13 +1569,19 @@ func rightAnchorTrailing(s, trailing string, width int) string {
 // currently loaded (every session's every agent, header or member), not
 // just the visible slice. The normally-blank TEAM/HOST/MODEL/ST/CTX span
 // shows the most-recently-active session's current_focus instead of dead
-// space, when one is available: m.groups is sorted by recency
-// (sortGroupsByRecency), so m.groups[0]'s rows[0] — the lead, per
-// pinLeadsFirst — IS that session.
+// space, when one is available: that session's rows[0] is the lead, per
+// pinLeadsFirst.
 func (m *agentsModel) renderTotalRow(cs colSet, agentW, width int) string {
 	var focus string
-	if len(m.groups) > 0 && len(m.groups[0].rows) > 0 {
-		focus = m.groups[0].rows[0].CurrentFocus
+	var latest time.Time
+	picked := false
+	for _, g := range m.groups {
+		if len(g.rows) == 0 {
+			continue
+		}
+		if rec := m.groupRecency(g); !picked || rec.After(latest) {
+			focus, latest, picked = g.rows[0].CurrentFocus, rec, true
+		}
 	}
 	return renderSummaryRow("TOTAL", m.rows, cs, agentW, focus, width)
 }

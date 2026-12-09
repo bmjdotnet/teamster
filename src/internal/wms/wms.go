@@ -155,6 +155,8 @@ type TagKeySummary struct {
 	AutoExtract    string   `json:"auto_extract"`
 	Interview      string   `json:"interview"`
 	FacetSource    string   `json:"facet_source"`
+	IsSeed         bool     `json:"is_seed"`
+	Retired        bool     `json:"retired"` // every row of this key is retired=1
 }
 
 // EntityTag is a tag binding resolved for one entity: the vocabulary fields
@@ -257,13 +259,21 @@ type Writer interface {
 	// existing tag's description is preserved if already set.
 	DefineTag(ctx context.Context, spec TagSpec) error
 
-	// RetireTag demotes a key from the seed vocabulary (is_seed=0). It is
-	// non-destructive: the tag rows and all entity_tags bindings survive, so the
-	// key can be re-promoted later via DefineTag or the yaml vocabulary.
+	// RetireTag retires a key: every one of its rows is set retired=1 and
+	// is_seed=0. It is non-destructive: the tag rows and all entity_tags bindings
+	// survive, so the key can be restored later (store UnretireTag) or re-promoted
+	// via DefineTag. Retired keys drop out of SearchTags, ListRequiredTagKeys and
+	// the classifier's required-lifecycle gate.
 	RetireTag(ctx context.Context, tagKey string) error
 
+	// UnretireTag is the exact inverse of RetireTag: every row of the key is set
+	// retired=0 and is_seed=1, which also clears the retired flag on values that
+	// were retired individually beforehand. Returns a not-found error when the
+	// key has no rows and refuses system-managed keys.
+	UnretireTag(ctx context.Context, tagKey string) error
+
 	// RetireTagValue marks a single (tagKey, tagValue) row retired (retired=1),
-	// the value-level peer of RetireTag's key-level demotion.
+	// the value-level peer of RetireTag's key-level retirement.
 	RetireTagValue(ctx context.Context, tagKey, tagValue string) error
 
 	// UpdateTagValueDescription overwrites the description on ONE (tagKey,

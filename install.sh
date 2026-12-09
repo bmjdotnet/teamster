@@ -37,6 +37,7 @@ set -u
 # both side-by-side.
 DEBUG_LOG=""
 DEBUG_LOG_DIR=""    # parent dir of DEBUG_LOG, used as side-file home for subprocess stdout/stderr
+FORCE_DOWNLOAD=0    # --force-download: forwarded to lib/installrunner.sh (hub mode only)
 
 # Locked format with @installer:
 #   <RFC3339-UTC>  <LEVEL5>  <component>  <freeform>[ k=v ...]
@@ -64,8 +65,8 @@ dtrace_exit() {
 }
 
 # parse_flags ARGS...
-# Parses install.sh's own CLI. Currently only --debug-log=<path>.
-# Sets DEBUG_LOG and DEBUG_LOG_DIR globals. Dies loudly on unwritable path
+# Parses install.sh's own CLI: --debug-log=<path> and --force-download.
+# Sets DEBUG_LOG, DEBUG_LOG_DIR and FORCE_DOWNLOAD globals. Dies loudly on unwritable path
 # (per [[no-silent-failures]] — never swallow log-write failures).
 parse_flags() {
     while (($#)); do
@@ -82,9 +83,15 @@ parse_flags() {
                 DEBUG_LOG="$2"
                 shift 2
                 ;;
+            --force-download)
+                FORCE_DOWNLOAD=1
+                shift
+                ;;
             -h|--help)
-                printf 'Usage: %s [--debug-log=<path>]\n' "$0"
+                printf 'Usage: %s [--debug-log=<path>] [--force-download]\n' "$0"
                 printf '\n'
+                printf '  --force-download     re-download prometheus and otelcol-contrib even when the binary\n'
+                printf '                       already installed meets the pinned version floor\n'
                 printf '  --debug-log=<path>   write structured instrumentation trace to <path>\n'
                 printf '                       (append-only; parent dir is created if missing;\n'
                 printf '                        forwarded to lib/installrunner.sh as --debug-log=<path>)\n'
@@ -186,6 +193,7 @@ BACKUP_SCHEDULE=""       # --backup-schedule
 # Detected backup config (from teamster.yaml on upgrade)
 DETECTED_BACKUP_DIR=""
 DETECTED_BACKUP_SCHEDULE=""
+DETECTED_MAILBOX_CHANNEL=""   # "on" when the existing teamster.yaml has mailbox.subscribe.enabled and mailbox.wake.mod both true
 
 # Per-service endpoint URLs (only set when mode=external or managed with custom URL)
 OTELCOL_ENDPOINT=""      # --otelcol-endpoint=URL
@@ -197,6 +205,9 @@ RELAY_MODE=""            # --relay-mode=none|install
 RELAY_TARGET=""          # --relay-target=URL
 REPL_PUSH_REMOTE=""      # --repl-push-remote=user@host
 HOOKD_READ_ONLY=0        # --hookd-read-only (replica deployments)
+
+# Mailbox waker channel (hub mode). Empty → no flag emitted → installer keeps the existing teamster.yaml values.
+MAILBOX_CHANNEL=""       # --mailbox-channel=on|off
 
 # Plane integration (opt-in). Empty → no flags emitted → no Plane sync.
 PLANE_URL=""             # --plane-url=URL    → settings.json TEAMSTER_PLANE_URL
@@ -685,6 +696,27 @@ try:
     emit('repl_push',         sections.get('relay', {}).get('repl_push_remote', ''))
     emit('backup_dir',        sections.get('backup', {}).get('backup_dir', ''))
     emit('backup_schedule',   sections.get('backup', {}).get('schedule', ''))
+    # mailbox.subscribe.enabled / mailbox.wake.mod are three levels deep and the
+    # flat parse above cannot tell wake.enabled from subscribe.enabled, so walk
+    # the indentation for exactly those two paths.
+    stack = []
+    found = {}
+    for line in data.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        ind = len(line) - len(line.lstrip(' '))
+        km = re.match(r'^\s*([\w-]+):\s*(.*)$', line)
+        if not km:
+            continue
+        while stack and stack[-1][0] >= ind:
+            stack.pop()
+        stack.append((ind, km.group(1)))
+        path = tuple(k for _, k in stack)
+        val = km.group(2).split('#')[0].strip().strip('"\'').lower()
+        if path in (('mailbox', 'subscribe', 'enabled'), ('mailbox', 'wake', 'mod')):
+            found[path] = val
+    if found.get(('mailbox', 'subscribe', 'enabled')) == 'true' and found.get(('mailbox', 'wake', 'mod')) == 'true':
+        print('mailbox_channel=on')
 except Exception as e:
     import sys as _s; print(f'err={e}', file=_s.stderr)
 PY
@@ -711,6 +743,7 @@ PY
                 repl_push)        yaml_repl_push="$_v" ;;
                 backup_dir)       DETECTED_BACKUP_DIR="$_v" ;;
                 backup_schedule)  DETECTED_BACKUP_SCHEDULE="$_v" ;;
+                mailbox_channel)  DETECTED_MAILBOX_CHANNEL="$_v" ;;
             esac
         done <<< "$_parsed"
     fi
@@ -1184,6 +1217,18 @@ interview() {
         fi
     fi
 
+    # Mailbox waker channel (hub mode only). Re-running the installer is how it is
+    # turned on or off; nothing needs a hand-edited unit or config file.
+    section "Mailbox waker channel"
+    info "Lets hookd wake an idle in-process teammate the moment mail is queued for it,"
+    info "through the Teamster plugin's mod, instead of asking the sender to poke it."
+    info "Needs Claude Code 2.1.319 or newer on this host; hub-local sessions only."
+    local _mbx_yn=0 _mbx_default="N"
+    [[ "$DETECTED_MAILBOX_CHANNEL" == "on" ]] && _mbx_default="Y"
+    ask_yn _mbx_yn "Enable the mailbox waker channel?" "$_mbx_default"
+    if [[ "$_mbx_yn" -eq 1 ]]; then MAILBOX_CHANNEL="on"; else MAILBOX_CHANNEL="off"; fi
+    dlog INFO  wizard.interview "decided MAILBOX_CHANNEL=$MAILBOX_CHANNEL detected=\"$DETECTED_MAILBOX_CHANNEL\""
+
     # Backup configuration (hub mode only)
     section "Backup"
     info "Teamster's backup service snapshots MySQL, OTel config, and Teamster state"
@@ -1463,6 +1508,7 @@ build_install_args() {
     [[ -n "$RELAY_TARGET" ]]      && INSTALL_ARGS+=("--relay-target=$RELAY_TARGET")
     [[ -n "$REPL_PUSH_REMOTE" ]]  && INSTALL_ARGS+=("--repl-push-remote=$REPL_PUSH_REMOTE")
     [[ "$HOOKD_READ_ONLY" -eq 1 ]] && INSTALL_ARGS+=("--hookd-read-only")
+    [[ -n "$MAILBOX_CHANNEL" ]]   && INSTALL_ARGS+=("--mailbox-channel=$MAILBOX_CHANNEL")
 
     [[ -n "$RETENTION" ]]       && INSTALL_ARGS+=("--prometheus-retention=$RETENTION")
     [[ -n "$ENV_LABEL" ]]       && INSTALL_ARGS+=("--env=$ENV_LABEL")
@@ -1471,6 +1517,7 @@ build_install_args() {
     [[ -n "$BACKUP_DIR" ]]      && INSTALL_ARGS+=("--backup-dir=$BACKUP_DIR")
     [[ -n "$BACKUP_SCHEDULE" ]] && INSTALL_ARGS+=("--backup-schedule=$BACKUP_SCHEDULE")
     [[ $WIRE -eq 1 ]]           && INSTALL_ARGS+=("--wire")
+    [[ $FORCE_DOWNLOAD -eq 1 ]] && INSTALL_ARGS+=("--force-download")
     dlog INFO  wizard.build "args_built mode=hub argv=[${INSTALL_ARGS[*]}]"
 }
 
@@ -1506,6 +1553,7 @@ show_summary() {
         info "  grafana mode:    ${GRAFANA_MODE:-<unset>}${GRAFANA_ENDPOINT:+ ($GRAFANA_ENDPOINT)}"
         info "  relay mode:      ${RELAY_MODE:-none}${RELAY_TARGET:+ ($RELAY_TARGET)}"
         info "  hookd read-only: $([[ "$HOOKD_READ_ONLY" -eq 1 ]] && echo yes || echo no)"
+        info "  mailbox channel: ${MAILBOX_CHANNEL:-<unchanged>}"
         info "  backup dir:      ${BACKUP_DIR:-<not configured>}"
         info "  backup schedule: ${BACKUP_SCHEDULE:-1h}"
         info ""

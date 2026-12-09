@@ -143,7 +143,7 @@ quality:
   vague ones. "the CLI" is a problem; "The `teamster` CLI and its subcommands
   — NOT the MCP servers, which are `component:mcp`" is a rule.
 - **Near-duplicates.** Are two values splitting hairs the operator doesn't
-  care about? Propose a merge — retire one with `wms_retireTag`, fold its
+  care about? Propose a merge — retire the redundant value with `teamster tags retire-value` (`wms_retireTag` retires whole keys), fold its
   meaning into the survivor's description with `wms_describeTag` (the
   refinement tool; see Stage 3).
 - **Gaps.** Is there a dimension value with no home? ("You tag
@@ -348,8 +348,8 @@ you finish a batch — nothing extra to write:
   all.
 
 If the audit surfaced required-ness or new-key decisions, persist those too:
-mark a key required or add values with `mcp__wms__wms_defineTag`; demote an
-obsolete value with `mcp__wms__wms_retireTag` (non-destructive — it stays in
+mark a key required or add values with `mcp__wms__wms_defineTag`; retire an
+obsolete KEY with `mcp__wms__wms_retireTag` (a key-level retire, not a single value; undo it with `mcp__wms__wms_unretireTag`; non-destructive — it stays in
 history, just leaves the active keyspace).
 
 ## Rollback
@@ -383,9 +383,17 @@ not a rollback.
 | Apply tags to entities | `mcp__wms__wms_tagEntity` with source `steward`, or a dispatched plan |
 | Propose new tag values | `mcp__wms__wms_defineTag` (context keys) with a description; `wms_tagEntity` records a description only on first introduction |
 | Mark a key required | `mcp__wms__wms_defineTag` with the `required` flag (per-KEY) |
-| Retire a value | `mcp__wms__wms_retireTag` — non-destructive demotion |
+| Retire a key | `mcp__wms__wms_retireTag` — non-destructive key-level retire (drops it from search and required checks) |
+| Restore a retired key | `mcp__wms__wms_unretireTag` — inverse of retire; also clears individually retired values. `wms_defineTag`/yaml re-declaring a retired key does NOT restore it (it stays retired, shown dim `[retired]`) |
 | Snapshot before a batch | `mcp__wms__wms_snapshotEntityTags` |
 | Roll back a batch | `mcp__wms__wms_rollbackTags` |
+
+Retire is **sticky**: re-declaring a retired key via `wms_defineTag` or the
+yaml vocabulary never restores it; only `wms_unretireTag` does. Both retire and
+unretire refuse the system-managed lifecycle keys (`phase`, `work-type`,
+`resolution`, `lifecycle`). Binding an entity to a retired key or value is not
+refused, but does not restore it. `teamster tags delete` is permanent and
+cascades to entity bindings, so prefer retire for any key with history.
 
 The steward works on **tags only**. It must NOT touch entity titles,
 descriptions, status, or schema — and it never runs SQL directly against the

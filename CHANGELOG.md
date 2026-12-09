@@ -3,6 +3,104 @@
 All notable changes to Teamster are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## v0.4.0 (2026-12-09)
+
+v0.3.2 was never released (no tag or release); this release follows v0.3.1, and upgrade notes are written from v0.3.1.
+
+### Upgrade notes
+- **Restart every running Claude Code session after upgrading.** WMS and roster writes from the old stdio MCP servers are now refused.
+- **Outcome cost figures will drop.** Dashboards no longer count an outcome's spend once per ancestor.
+- **`outcome_true_cost_rollup` is retired** (renamed `archived_v3_outcome_true_cost_rollup`); move custom queries and panels off it before a later release drops it.
+- **Every agent's `@nickname` colour shifts once** as identity colouring is unified.
+- **The health-collector `/metrics` port is configurable** (`health-collector.metrics_port`, default 9126).
+- **Schema migrates to v84 on MySQL and v83 on SQLite.**
+- **`subagentStatusLine` is removed from `settings.json` on Claude Code 2.1.319 and later**, replaced by the Teamster mod; your own previous command is restored.
+- **History booked at the old rates is corrected only by `rollup --reprice-repoint`** (see [docs/pricing-runbook.md](docs/pricing-runbook.md)).
+
+### Added
+- Added a durable per-agent mailbox for intra-team messages that wakes the recipient, with nudges and `[MAIL]` activity events (Claude only).
+- Added an optional mailbox waker channel (`--mailbox-channel`) that wakes idle in-process teammates as soon as mail is queued.
+- Added a nudge steering agents that put content in a `SendMessage` to a teammate toward the mailbox.
+- Added a MAIL column to ctop and the Fleet View showing each agent's queued mail and pending STOP.
+- Added native Windows remote support to `teamster install-remote` for Claude Code and Codex.
+- Added runtime glyphs with state, name-first Codex model labels and team age to ctop and the Fleet View.
+- Added a goal column to ctop session headers, which now line up across sessions.
+- Added per-agent context reporting through the Teamster mod, with the engine's real window size.
+- Added estimated per-category context breakdowns for every agent, rebuilt from its transcript (exact for the lead via the mod).
+- Added a ctop `d` detail pane with context breakdown and per-agent tool-call tables.
+- Added `f` in ctop to pin the activity log to the agent under the cursor, including its history from the hub.
+- Added `m` in ctop to read an agent's pending mail without marking it delivered.
+- Added own-cost, descendant and rework columns to the outcome dashboards.
+- Added a nudge for team-mode leads that have not registered a team name.
+- Added each agent's own model to the roster.
+- Added the effective `teammateMode` to the install summary and `teamster status`.
+- Added `rollup --reprice-repoint` to re-price booked rows at the rate in force at their timestamp.
+- Added rates for gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, haiku-5-5 and fable-5-2.
+- Added `sqlite3` and `jq` to installed prerequisites.
+
+### Changed
+- WMS, roster and health MCP servers are served over HTTP by hookd, identifying each call from its own hook event (Claude only).
+- All Teamster MCP servers are registered for Codex, on the hub and on remotes.
+- Inclusive outcome cost is computed from an outcome closure at read time instead of a stored rollup.
+- Only team names registered through `registerPeer` are shown; Claude Code's implicit `session-<hex>` names are ignored.
+- Redesigned the `teamster setup tags` editor with a tree layout, detail pane and in-place retire/un-retire.
+- Agent doctrine is claim-first (`wms_claimWorkUnit`), and every shipped agent type gets the tools it needs.
+- Outcome close-out sets its resolution in one call.
+- Lifecycle tags named for an Outcome are applied to its work units instead, in Claude and Codex.
+- The agent protocol in `~/.claude/CLAUDE.md` is kept current on every install, hub and remote, inside a managed block.
+- Installer upgrades preserve unknown `teamster.yaml` keys and prune plugin files the release no longer ships.
+- Upgrades keep an installed Prometheus or otelcol at or above the pinned version and no longer abort when its download fails.
+- The statusline is now stdlib Python, so remotes no longer need `jq` or `curl`.
+- Fresh mod or statusline context reports take priority over estimates.
+- ctop and the Fleet View keep sessions in start order instead of reshuffling them on activity.
+- ctop's status bar shows `d detail`, `m mail` and `f filter` and fits narrow terminals.
+- `health_getAgentSnapshot` returns a `pending` snapshot instead of a 404 for a registered agent with no gauge yet.
+- Spend dashboards show every series in its own colour instead of folding the rest into `(other)`.
+- Dashboards show short names for GPT and Codex models, as they do for Anthropic models.
+- ctop agent rows lead with the model; the runtime glyph is on the session header.
+- CI and local release checks run the Python suite through one shared runner, `scripts/test-python.sh`, under a throwaway venv.
+- Windows legs of the Python test workflow now fail the build; they were advisory.
+
+### Fixed
+- Fixed remote Codex setup aborting when `~/.codex/AGENTS.md` is not UTF-8 (for example UTF-16 from PowerShell): UTF-16 is converted to UTF-8 (original kept as a .bak), line endings and any UTF-8 BOM are kept, and an unreadable encoding is skipped with a warning in the setup summary.
+- Fixed hubs trusting forged `session_root`, `team` and `agent_id` fields in `/event` payloads.
+- Fixed terminal escape sequences in hub-supplied strings reaching ctop, `feed`, the web dashboard and Grafana.
+- Fixed mailbox and WMS callers being able to choose their own identity.
+- Fixed concurrent sessions on one host recording WMS claims, focus, cost and roster data under the wrong session.
+- Fixed pane (tmux/macOS) teammates being attributed as `general-purpose` or losing their names.
+- Fixed pane teammates that never call a tool not being registered on the roster.
+- Fixed pane teammates under a focused lead triggering the orphan-dispatch warning.
+- Fixed a pane teammate's context report landing on a phantom lead row.
+- Fixed short-lived in-process teammates losing their parent link.
+- Fixed live agents' roster rows and team names being swept mid-session (#43, #15).
+- Fixed ctop and `feed` showing one agent in different colours and session ids, and missing `#team` labels (#20, partial).
+- Fixed remote callers of the roster and health tools being scoped to the hub's session.
+- Fixed remote Codex WMS and roster writes over HTTP being refused.
+- Fixed remote subagent cost being attributed to `general-purpose` instead of the agent's name.
+- Fixed remote sessions ignoring solo mode and the no-team nudge.
+- Fixed client-mode installs missing the statusline script and Codex context subscriber.
+- Fixed claims made over HTTP never opening or closing focus intervals.
+- Fixed WMS tools accepting missing required arguments, which created empty-id outcomes and work units.
+- Fixed stale context breakdowns lingering for idle agents.
+- Fixed ctop's team tree misaligning guide lines and listing parentless teammates beside their lead.
+- Fixed a context report occasionally being overwritten by the health-collector.
+- Fixed context estimates diverging for agents that read images or PDFs.
+- Fixed ctop tool-call counts being shared across sessions on a host and reset on hookd restart.
+- Fixed Codex sessions being relabelled as Claude Code, and Codex agents showing no ctop detail.
+- Fixed Codex guardian-review threads appearing as extra agents; their cost now goes to the parent.
+- Fixed distinct nameless Codex subagents merging into one agent.
+- Fixed a bug where Codex solo runs did not register a team name.
+- Fixed Codex tools, newer Claude built-ins and PowerShell calls showing as generic `[TOOL]` in the feed.
+- Fixed Codex OTEL not being forwarded to remotes of a hub with a managed collector.
+- Fixed gpt-6.2-astra and gpt-6.1-terra being costed at $0, and sonnet-5-5 cache reads at twice the published rate.
+- Fixed dated Claude model IDs being priced at the wrong rate on remotes.
+- Fixed `rollup --sweep --dry-run` writing data and calling the LLM, and `--reallocate` being ignored under `--sweep`.
+- Fixed the remote-orphan sweep failing on SQLite.
+- Fixed editing a tag key's description showing a value's description (#42).
+- Fixed the installer skipping the Grafana dashboard step for default and external Grafana modes.
+- Fixed `teamster clone --allow-dirty` failing on repos containing nested git repos.
+- Fixed `test_remote_basedir` depending on the interpreter that runs it.
+
 ## v0.3.1
 
 ### Added

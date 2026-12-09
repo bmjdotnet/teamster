@@ -364,6 +364,26 @@ func TestRosterListWithFilters(t *testing.T) {
 		if len(codex) != 1 {
 			t.Fatalf("runtime filter: got %d entries", len(codex))
 		}
+
+		// Filter by session: every agent_name bound to it, none of another's.
+		sid3 := "s1"
+		if err := s.CreateRosterEntry(ctx, store.RosterEntry{RosterID: "r-l3", SessionID: &sid3, AgentName: "@sub", Host: "host-a", Runtime: "claude_code", Relationship: "teammate", Backend: store.BackendSubagent, CreatedAt: now.Add(2 * time.Second), BoundAt: &now}); err != nil {
+			t.Fatal(err)
+		}
+		bySession, err := s.ListRosterEntries(ctx, store.RosterFilter{SessionID: "s1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, e := range bySession {
+			got[e.RosterID] = true
+		}
+		if len(bySession) != 2 || !got["r-l1"] || !got["r-l3"] {
+			t.Fatalf("session filter s1: got %v", got)
+		}
+		if none, err := s.ListRosterEntries(ctx, store.RosterFilter{SessionID: "no-such-session"}); err != nil || len(none) != 0 {
+			t.Fatalf("session filter, unknown session: %d entries, err %v", len(none), err)
+		}
 	})
 }
 
@@ -979,6 +999,266 @@ func TestCreateRosterEntryWritesDescription(t *testing.T) {
 		got, err := s.GetRosterEntry(ctx, "r-cd")
 		if err != nil || got.Description != "created label" {
 			t.Fatalf("Description = %q err=%v", got.Description, err)
+		}
+	})
+}
+
+// TouchRoster is the heartbeat SweepStaleRoster ages rows by. It must move
+// updated_at and nothing else, and tolerate a row that is not registered.
+func TestTouchRosterAdvancesOnlyUpdatedAt(t *testing.T) {
+	run(t, func(t *testing.T, s store.Store) {
+		ctx := context.Background()
+		sid := "s-touch"
+		created := time.Now().UTC().Truncate(time.Microsecond)
+		if err := s.UpsertRosterEntry(ctx, store.RosterEntry{
+			RosterID: "r-touch", SessionID: &sid, AgentName: "@t", Host: "h", Runtime: "claude_code",
+			Model: "m", Relationship: "teammate", TeamName: "tm", BusTeam: "bus", CreatedAt: created,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := s.GetRosterEntry(ctx, "r-touch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if err := s.TouchRoster(ctx, sid, "@t"); err != nil {
+			t.Fatalf("TouchRoster: %v", err)
+		}
+		after, err := s.GetRosterEntry(ctx, "r-touch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !after.UpdatedAt.After(before.UpdatedAt) {
+			t.Fatalf("updated_at did not advance: %v -> %v", before.UpdatedAt, after.UpdatedAt)
+		}
+		if after.RosterID != "r-touch" || after.Host != "h" || after.Model != "m" || after.TeamName != "tm" ||
+			after.BusTeam != "bus" || after.Relationship != "teammate" {
+			t.Fatalf("TouchRoster changed more than updated_at: %+v", after)
+		}
+		if err := s.TouchRoster(ctx, "s-nobody", "@x"); err != nil {
+			t.Fatalf("TouchRoster on a missing row must not error: %v", err)
+		}
+	})
+}
+
+// A roster row is derived from its session: the sweep never deletes the row of
+// a session that is not closed (however old updated_at is), and still deletes
+// the rows of closed sessions and of rows with no session — otherwise it is a
+// no-op.
+func TestRosterSweepSparesOpenSessionsOnly(t *testing.T) {
+	run(t, func(t *testing.T, s store.Store) {
+		ctx := context.Background()
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		mk := func(id, sid, agent string) {
+			sidc := sid
+			if err := s.UpsertRosterEntry(ctx, store.RosterEntry{
+				RosterID: id, SessionID: &sidc, AgentName: agent, Host: "h", Runtime: "claude_code",
+				Relationship: "teammate", CreatedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sess := func(sid, agent string, status store.SessionStatus) {
+			if err := s.UpsertSession(ctx, store.Session{
+				SessionID: sid, AgentName: agent, Host: "h", Username: "u",
+				Status: status, Runtime: "claude_code", FirstSeen: now.Add(-5 * time.Hour), LastSeen: now.Add(-5 * time.Hour),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mk("r-open", "s-open2", "@open")
+		mk("r-shut", "s-shut2", "@shut")
+		mk("r-orphan", "s-orphan2", "@orphan")
+		if err := s.UpsertRosterEntry(ctx, store.RosterEntry{
+			RosterID: "r-unbound", AgentName: "@pre", Host: "h", Runtime: "claude_code",
+			Relationship: "peer", CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sess("s-open2", "@open", store.SessionStatusActive) // last_seen long ago, but not closed
+		sess("s-shut2", "@shut", store.SessionStatusClosed)
+
+		time.Sleep(20 * time.Millisecond)
+		if _, err := s.SweepStaleRoster(ctx, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetRosterEntry(ctx, "r-open"); err != nil {
+			t.Errorf("row of an open session was swept: %v", err)
+		}
+		for _, id := range []string{"r-shut", "r-orphan"} {
+			if _, err := s.GetRosterEntry(ctx, id); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("%s should have been swept, got err=%v", id, err)
+			}
+		}
+		if _, err := s.GetRosterEntry(ctx, "r-unbound"); err != nil {
+			t.Errorf("unbound pre-provisioned row was swept (no session means not arrived, not gone): %v", err)
+		}
+	})
+}
+
+func TestSetRosterTeamNameOverwritesOnlyTeamName(t *testing.T) {
+	run(t, func(t *testing.T, s store.Store) {
+		ctx := context.Background()
+		sid := "sess-set-team-any"
+		if err := s.UpsertRosterEntry(ctx, store.RosterEntry{
+			RosterID: "r-stn", SessionID: &sid, AgentName: "@a", Host: "h", Runtime: "claude_code",
+			Model: "m", Relationship: "teammate", TeamName: "session-ef421d59", BusTeam: "bus",
+			CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetRosterTeamName(ctx, "r-stn", "brainwright"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GetRosterEntry(ctx, "r-stn")
+		if err != nil || got.TeamName != "brainwright" || got.Host != "h" || got.Model != "m" ||
+			got.Relationship != "teammate" || got.BusTeam != "bus" {
+			t.Fatalf("got %+v err=%v; want team overwritten, rest untouched", got, err)
+		}
+		if err := s.SetRosterTeamName(ctx, "r-missing", "x"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("missing row: err=%v, want ErrNotFound", err)
+		}
+	})
+}
+
+// invariant 5 as a store rule: the harness's implicit "session-<prefix8>" team is
+// not a registered team. The single-purpose setters reject it; the bulk writers
+// normalise it to blank (so a legitimate metadata write that echoes a legacy
+// value is not failed, and a blank never overwrites a real name).
+func TestStoreRefusesHarnessAutoTeamName(t *testing.T) {
+	run(t, func(t *testing.T, s store.Store) {
+		ctx := context.Background()
+		sid := "sess-autoteam"
+		mk := func(id, agent, team string) {
+			sidc := sid
+			if err := s.UpsertRosterEntry(ctx, store.RosterEntry{
+				RosterID: id, SessionID: &sidc, AgentName: agent, Host: "h", Runtime: "claude_code",
+				Relationship: "teammate", TeamName: team, CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		team := func(id string) string {
+			e, err := s.GetRosterEntry(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return e.TeamName
+		}
+
+		// A bulk write carrying the auto name lands blank on a new row...
+		mk("r-auto-new", "@a", "session-ef421d59")
+		if got := team("r-auto-new"); got != "" {
+			t.Errorf("new row via UpsertRosterEntry stored %q, want blank", got)
+		}
+		// ...and CreateRosterEntry too.
+		sidc := sid
+		if err := s.CreateRosterEntry(ctx, store.RosterEntry{
+			RosterID: "r-auto-create", SessionID: &sidc, AgentName: "@c", Host: "h", Runtime: "claude_code",
+			Relationship: "teammate", TeamName: "session-ef421d59", CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := team("r-auto-create"); got != "" {
+			t.Errorf("new row via CreateRosterEntry stored %q, want blank", got)
+		}
+		// ...and never overwrites a real name.
+		mk("r-real", "@r", "brainwright")
+		mk("r-real", "@r", "session-ef421d59")
+		if got := team("r-real"); got != "brainwright" {
+			t.Errorf("real name overwritten by auto name: %q", got)
+		}
+		// The single-purpose setters reject it, and leave the row alone.
+		if err := s.SetRosterTeamName(ctx, "r-real", "session-ef421d59"); !errors.Is(err, store.ErrPrecondition) {
+			t.Errorf("SetRosterTeamName(auto) err=%v, want ErrPrecondition", err)
+		}
+		if got := team("r-real"); got != "brainwright" {
+			t.Errorf("rejected setter changed the row: %q", got)
+		}
+		if err := s.SetSessionTeam(ctx, sid, "session-ef421d59"); !errors.Is(err, store.ErrPrecondition) {
+			t.Errorf("SetSessionTeam(auto) err=%v, want ErrPrecondition", err)
+		}
+		// Sessions: bulk write normalises.
+		if err := s.UpsertSession(ctx, store.Session{
+			SessionID: sid, AgentName: "@sess", Host: "h", Username: "u", Status: store.SessionStatusActive,
+			Runtime: "claude_code", TeamName: "session-ef421d59",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GetSession(ctx, store.SessionKey{SessionID: sid, AgentName: "@sess"})
+		if err != nil || got.TeamName != "" {
+			t.Errorf("session via UpsertSession stored %q err=%v, want blank", got.TeamName, err)
+		}
+		// A real name still works through every path.
+		if err := s.SetRosterTeamName(ctx, "r-real", "other-team"); err != nil || team("r-real") != "other-team" {
+			t.Errorf("real name through SetRosterTeamName failed: err=%v got=%q", err, team("r-real"))
+		}
+		if err := s.SetSessionTeam(ctx, sid, "other-team"); err != nil {
+			t.Errorf("real name through SetSessionTeam: %v", err)
+		}
+	})
+}
+
+// The roster's model column only improves: an empty value never clears it and
+// a bare alias never replaces a full model id, through either write path.
+func TestRosterModelOnlyImproves(t *testing.T) {
+	run(t, func(t *testing.T, s store.Store) {
+		ctx := context.Background()
+		sid := "s-model"
+		upsert := func(model string) {
+			t.Helper()
+			if err := s.UpsertRosterEntry(ctx, store.RosterEntry{
+				RosterID: "r-model", SessionID: &sid, AgentName: "@m", Host: "h", Runtime: "claude_code",
+				Model: model, Relationship: "teammate", CreatedAt: time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		model := func() string {
+			t.Helper()
+			e, err := s.GetRosterEntry(ctx, "r-model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return e.Model
+		}
+		set := func(m string) {
+			t.Helper()
+			if err := s.SetRosterModel(ctx, sid, "@m", m); err != nil {
+				t.Fatalf("SetRosterModel(%q): %v", m, err)
+			}
+		}
+
+		upsert("")
+		set("")
+		if got := model(); got != "" {
+			t.Fatalf("empty writes: model = %q", got)
+		}
+		set("opus")
+		if got := model(); got != "opus" {
+			t.Fatalf("alias onto empty: model = %q, want opus", got)
+		}
+		set("claude-opus-5-5")
+		if got := model(); got != "claude-opus-5-5" {
+			t.Fatalf("full id onto alias: model = %q", got)
+		}
+		set("opus")
+		set("")
+		upsert("")
+		upsert("sonnet")
+		if got := model(); got != "claude-opus-5-5" {
+			t.Fatalf("alias/empty must not replace a full id: model = %q", got)
+		}
+		upsert("claude-sonnet-5-5")
+		if got := model(); got != "claude-sonnet-5-5" {
+			t.Fatalf("full id onto full id (a /model switch): model = %q", got)
+		}
+		set("claude-opus-5-5")
+		if got := model(); got != "claude-opus-5-5" {
+			t.Fatalf("SetRosterModel full onto full: model = %q", got)
+		}
+		if err := s.SetRosterModel(ctx, "s-nobody", "@x", "opus"); err != nil {
+			t.Fatalf("SetRosterModel on a missing row must not error: %v", err)
 		}
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/bmjdotnet/teamster/internal/display"
 	"github.com/bmjdotnet/teamster/internal/tui"
@@ -306,6 +307,11 @@ func TestModelShortPreservesLongContextSuffix(t *testing.T) {
 		"claude-fable-5[1m]": "fable-5[1m]",
 		"claude-sonnet-4-5":  "sonnet-4-5",
 		"gpt-5.1":            "gpt-5.1", // no claude- prefix, untouched
+		"gpt-6.2-astra":      "astra-6.2",
+		"gpt-6.1-terra":      "terra-6.1",
+		"gpt-6.2-sol[1m]":    "sol-6.2[1m]",
+		"codex-auto-review":  "codex-auto-review",
+		"":                   "",
 	}
 	for in, want := range tests {
 		if got := modelShort(in); got != want {
@@ -323,6 +329,8 @@ func TestModelAbbrev(t *testing.T) {
 		"claude-opus-4-6[1m]":   "o4.6[1m]",
 		"claude-sonnet-5[1m]":   "s5[1m]",
 		"gpt-5.1":               "gpt-5.1", // unrecognized family, untouched
+		"gpt-6.2-sol":           "sol-6.2",
+		"gpt-6.2-astra":         "ast~-6.2", // 8-cell column: name cut and marked, version kept
 		"claude-unknown-family": "claude-unknown-family",
 	}
 	for in, want := range tests {
@@ -390,8 +398,8 @@ func TestSessionAlias(t *testing.T) {
 func TestStatusDotsSpacesTheTwoGlyphs(t *testing.T) {
 	now := time.Now()
 	got := display.StripANSI(statusDots("closed", "claude_code", "ok", false, false, now))
-	if got != "○ ✦" {
-		t.Errorf("statusDots(closed, claude_code) = %q, want %q", got, "○ ✦")
+	if got != "○ "+claudeGlyph {
+		t.Errorf("statusDots(closed, claude_code) = %q, want %q", got, "○ "+claudeGlyph)
 	}
 	if w := lipglossVisibleLen(statusDots("live", "codex", "ok", false, false, now)); w != 3 {
 		t.Errorf("statusDots visible width = %d, want 3", w)
@@ -502,4 +510,21 @@ func TestTruncatePlain(t *testing.T) {
 // width measurement.
 func lipglossVisibleLen(s string) int {
 	return len([]rune(display.StripANSI(s)))
+}
+
+func TestRuntimeGlyphsAreSingleCell(t *testing.T) {
+	for _, g := range []string{claudeGlyph, codexGlyph, unknownGlyph} {
+		for _, ea := range []bool{false, true} {
+			c := runewidth.NewCondition()
+			c.EastAsianWidth = ea
+			if w := c.StringWidth(g); w != 1 {
+				t.Errorf("glyph %q width = %d (EastAsianWidth=%v), want 1", g, w, ea)
+			}
+		}
+	}
+	for runtime, want := range map[string]string{"claude_code": claudeGlyph, "codex": codexGlyph, "other": unknownGlyph} {
+		if got := display.StripANSI(runtimeDot(runtime)); got != want {
+			t.Errorf("runtimeDot(%q) = %q, want %q", runtime, got, want)
+		}
+	}
 }

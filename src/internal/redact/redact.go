@@ -119,6 +119,13 @@ var rules = []rule{
 		repl: `${1}${2}` + placeholder,
 	},
 
+	// CLAUDE_CODE_MESSAGING_SOCKET=… and any future CLAUDE_CODE_MESSAGING_* key.
+	// The _TOKEN rule above already covers TOKEN; this one covers the rest.
+	{
+		re:   regexp.MustCompile(`(CLAUDE_CODE_MESSAGING_[A-Z_]+=)('[^']*'|"[^"]*"|[^\s;&|]+)`),
+		repl: `${1}` + placeholder,
+	},
+
 	// HTTP Authorization header values (Bearer / Basic / any scheme), inside
 	// -H "Authorization: …" or a bare Authorization: … in the command.
 	{

@@ -177,7 +177,8 @@ AskUserQuestion with questions:
   them per-WorkUnit at dispatch time (see the mode skill's dispatch step), not
   on the strategic Outcome.
 - The operator can add tags via "Other" (free text) — parse additions and apply
-  them alongside the selected tags.
+  them alongside the selected tags. A `requiredLifecycle` key typed there
+  (e.g. `component:<x>`) does not go on the Outcome — see Step 4.
 
 ### Handling "Let's discuss this"
 
@@ -234,7 +235,10 @@ Assemble it now, before dispatching, so it can ride into Step 6's create
 call inline instead of being applied serially afterward:
 - The tags the operator selected in the multiSelect.
 - The auto-apply integration keys (git.branch, github.owner, etc.).
-- Any tags added via "Other" (parsed).
+- Any tags added via "Other" (parsed). Pull out any `requiredLifecycle` or
+  `scope: "workunit"` key and carry it to the dispatched skill to apply per
+  WorkUnit instead — session-protocol Step 7d, "A lifecycle key in the
+  operator's Outcome tags" (tell the operator in one line).
 - Reuse existing `(tag_key, tag_value)` pairs (case-insensitive). For
   genuinely new values, use the `{value, description}` form so the
   description rides in with the create call. For genuinely new keys, seed
@@ -247,6 +251,12 @@ Outcome (branches A/C). If the operator picked an existing Outcome at Q0
 (branch B — continuation), there is no create call to attach tags to;
 apply any tags not already present with serial `wms_tagEntity` calls per
 session-protocol Step 7d, exactly as documented today.
+
+**Carry the team name forward.** The team name for session-protocol Step
+4a/4b is the `team:<value>` from the confirmed tag map. The dispatched
+skill's Step 4b `registerPeer` call needs it as `team_name`, plus your
+`session_id`. If the tag map has no `team:` key, derive one from the focus
+slug per Step 4a's naming guidance before dispatching.
 
 **Dispatch by following the chosen skill INLINE — do NOT call the Skill tool.**
 `/teamster:solo` and the bootstrap skill both set `disable-model-invocation`,

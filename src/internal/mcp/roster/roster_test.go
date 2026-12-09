@@ -3,9 +3,13 @@ package roster_test
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	mcproster "github.com/bmjdotnet/teamster/internal/mcp/roster"
+	rosterutil "github.com/bmjdotnet/teamster/internal/roster"
 	"github.com/bmjdotnet/teamster/internal/store"
 	"github.com/bmjdotnet/teamster/internal/store/sqlite"
 )
@@ -54,6 +58,42 @@ func callAs(t *testing.T, s store.Store, sessionID, agentType, toolName string, 
 	return mcproster.HandleToolCall(s, raw)
 }
 
+// assertNoTokenIssued fails if registerPeer's response carries a credential or
+// the store holds any token for rosterID. Both halves matter: a response with
+// no field could still have minted one, and a store with no row could still
+// have returned one that was never stored. Its red is reachable: the tests in
+// this file registered peers through a path that mints, and the count below
+// is read from agent_tokens itself.
+func assertNoTokenIssued(t *testing.T, s store.Store, result mcproster.Result, rosterID string) {
+	t.Helper()
+	var raw map[string]interface{}
+	parseResult(t, result, &raw)
+	for k := range raw {
+		if strings.Contains(strings.ToLower(k), "token") {
+			t.Fatalf("registerPeer returned a credential field %q", k)
+		}
+	}
+	rx, ok := s.(store.RawExecutor)
+	if !ok {
+		t.Fatal("store has no RawExecutor; cannot count agent_tokens")
+	}
+	rows, err := rx.QueryRaw(context.Background(), "SELECT COUNT(*) FROM agent_tokens WHERE roster_id = ?", rosterID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var n int
+	if !rows.Next() {
+		t.Fatal("no count row")
+	}
+	if err := rows.Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("registerPeer minted %d token(s) for %s", n, rosterID)
+	}
+}
+
 func TestRegisterAndVerify(t *testing.T) {
 	s := openTestStore(t)
 
@@ -71,17 +111,22 @@ func TestRegisterAndVerify(t *testing.T) {
 	}
 
 	var reg struct {
-		RosterID    string `json:"roster_id"`
-		BearerToken string `json:"bearer_token"`
+		RosterID string `json:"roster_id"`
 	}
 	parseResult(t, result, &reg)
-	if reg.RosterID == "" || reg.BearerToken == "" {
-		t.Fatal("expected non-empty roster_id and bearer_token")
+	if reg.RosterID == "" {
+		t.Fatal("expected non-empty roster_id")
 	}
+	assertNoTokenIssued(t, s, result, reg.RosterID)
 
-	// Verify the token.
+	// verifyToken stays for compatibility: a token minted by the library (the
+	// tool no longer mints) still verifies.
+	token, err := rosterutil.MintToken(context.Background(), s, reg.RosterID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	result, callErr = call(t, s, "verifyToken", map[string]interface{}{
-		"token": reg.BearerToken,
+		"token": token,
 	})
 	if callErr != nil {
 		t.Fatalf("verifyToken: %v", callErr)
@@ -477,6 +522,197 @@ func TestListAgentsScopedToCallerSessionWhenNoTeam(t *testing.T) {
 	}
 }
 
+// TestListAgentsUnknownCallerPassesThrough: a session_id with no roster
+// entry (probe, harness, not-yet-registered remote) is not scoped to itself,
+// which would read as an outage; it sees the hub's unscoped view.
+func TestListAgentsUnknownCallerPassesThrough(t *testing.T) {
+	s := openTestStore(t)
+
+	for _, a := range []struct{ name, sess, team string }{
+		{"@alpha-lead", "sess-alpha", "alpha"},
+		{"@beta-lead", "sess-beta", "beta"},
+	} {
+		call(t, s, "registerPeer", map[string]interface{}{
+			"agent_name":   a.name,
+			"runtime":      "claude_code",
+			"relationship": "lead",
+			"team_name":    a.team,
+			"session_id":   a.sess,
+		})
+	}
+
+	result, callErr := callAs(t, s, "sess-ghost", "@ghost", "roster_listAgents", map[string]interface{}{})
+	if callErr != nil {
+		t.Fatalf("roster_listAgents: %v", callErr)
+	}
+	var views []struct {
+		AgentName string `json:"agent_name"`
+	}
+	parseResult(t, result, &views)
+	if len(views) != 2 {
+		t.Fatalf("expected unknown caller to see both agents unscoped, got %+v", views)
+	}
+}
+
+// TestListAgentsNoSessionNoFilePassesThrough: an HTTP-style caller with no
+// _meta session_id and no ~/.claude/current-session-id file (HOME is an empty
+// temp dir in call) is unscoped.
+func TestListAgentsNoSessionNoFilePassesThrough(t *testing.T) {
+	s := openTestStore(t)
+
+	for _, a := range []struct{ name, sess, team string }{
+		{"@alpha-lead", "sess-alpha", "alpha"},
+		{"@beta-lead", "sess-beta", "beta"},
+	} {
+		call(t, s, "registerPeer", map[string]interface{}{
+			"agent_name":   a.name,
+			"runtime":      "claude_code",
+			"relationship": "lead",
+			"team_name":    a.team,
+			"session_id":   a.sess,
+		})
+	}
+
+	result, callErr := call(t, s, "roster_listAgents", map[string]interface{}{})
+	if callErr != nil {
+		t.Fatalf("roster_listAgents: %v", callErr)
+	}
+	var views []struct {
+		AgentName string `json:"agent_name"`
+	}
+	parseResult(t, result, &views)
+	if len(views) != 2 {
+		t.Fatalf("expected anonymous caller to see both agents, got %+v", views)
+	}
+}
+
+// TestListAgentsSessionFileNeverScopes: ~/.claude/current-session-id names
+// whichever session last wrote it, so neither transport is scoped by it; a
+// caller with no session id of its own sees the roster unscoped.
+func TestListAgentsSessionFileNeverScopes(t *testing.T) {
+	s := openTestStore(t)
+
+	for _, a := range []struct{ name, sess, team string }{
+		{"@alpha-lead", "sess-alpha", "alpha"},
+		{"@beta-lead", "sess-beta", "beta"},
+	} {
+		call(t, s, "registerPeer", map[string]interface{}{
+			"agent_name":   a.name,
+			"runtime":      "claude_code",
+			"relationship": "lead",
+			"team_name":    a.team,
+			"session_id":   a.sess,
+		})
+	}
+
+	writeSessionFile(t, "sess-alpha")
+	raw, _ := json.Marshal(map[string]interface{}{
+		"name":      "roster_listAgents",
+		"arguments": map[string]interface{}{},
+		"_meta":     map[string]interface{}{"agent_type": "@alpha-lead"},
+	})
+
+	for name, handle := range map[string]func(store.Store, json.RawMessage) (mcproster.Result, *mcproster.CallError){
+		"stdio": mcproster.HandleToolCall, "http": mcproster.HandleToolCallHTTP,
+	} {
+		result, callErr := handle(s, raw)
+		if callErr != nil {
+			t.Fatalf("%s roster_listAgents: %v", name, callErr)
+		}
+		var views []struct {
+			AgentName string `json:"agent_name"`
+		}
+		parseResult(t, result, &views)
+		if len(views) != 2 {
+			t.Fatalf("%s caller was scoped by the shared session file: got %d agents, want 2", name, len(views))
+		}
+	}
+}
+
+func writeSessionFile(t *testing.T, sessionID string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", "current-session-id"), []byte(sessionID+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRegisterPeer_ConcurrentSessionsNeverBindTheFileSession is the roster
+// form of the 2026-11-03 race: two leads register at once while the shared
+// file names the OTHER one. A registration carrying its own identity binds its
+// own session; one with none is refused instead of binding the file's session.
+func TestRegisterPeer_ConcurrentSessionsNeverBindTheFileSession(t *testing.T) {
+	s := openTestStore(t)
+	writeSessionFile(t, "sess-beta")
+
+	reg := func(meta map[string]interface{}, name string) (mcproster.Result, *mcproster.CallError) {
+		raw, _ := json.Marshal(map[string]interface{}{
+			"name": "registerPeer",
+			"arguments": map[string]interface{}{
+				"agent_name": name, "runtime": "claude_code", "relationship": "lead", "team_name": "alpha",
+			},
+			"_meta": meta,
+		})
+		if ce := mcproster.CheckStdioIdentity(raw); ce != nil {
+			return mcproster.Result{}, ce
+		}
+		return mcproster.HandleToolCall(s, raw)
+	}
+
+	if _, ce := reg(map[string]interface{}{"session_id": "sess-alpha"}, ""); ce != nil {
+		t.Fatalf("identified registration refused: %v", ce)
+	}
+	id, err := s.ResolveRosterID(context.Background(), "sess-alpha", "")
+	if err != nil {
+		t.Fatalf("alpha lead not bound to its own session: %v", err)
+	}
+	if e, _ := s.GetRosterEntry(context.Background(), id); e.TeamName != "alpha" {
+		t.Fatalf("alpha lead team = %q", e.TeamName)
+	}
+
+	_, ce := reg(map[string]interface{}{"claudecode/toolUseId": "toolu_x"}, "@stray")
+	if ce == nil || ce.Code != -32001 {
+		t.Fatalf("unidentified registerPeer: got %v, want -32001", ce)
+	}
+	if _, err := s.ResolveRosterID(context.Background(), "sess-beta", "@stray"); err == nil {
+		t.Fatal("unidentified registration was bound to the shared file's session")
+	}
+}
+
+func TestCheckStdioIdentity_Roster(t *testing.T) {
+	params := func(name string, args, meta map[string]interface{}) json.RawMessage {
+		raw, _ := json.Marshal(map[string]interface{}{"name": name, "arguments": args, "_meta": meta})
+		return raw
+	}
+	noSess := map[string]interface{}{"agent_name": "", "runtime": "claude_code", "relationship": "lead"}
+	withSess := map[string]interface{}{"agent_name": "", "runtime": "claude_code", "relationship": "lead", "session_id": "s-1"}
+	cases := []struct {
+		name    string
+		raw     json.RawMessage
+		runtime string
+		refused bool
+	}{
+		{"registerPeer without any identity", params("registerPeer", noSess, nil), "", true},
+		{"registerPeer with explicit session_id arg", params("registerPeer", withSess, nil), "", false},
+		{"registerPeer with _meta.session_id", params("registerPeer", noSess, map[string]interface{}{"session_id": "s-1"}), "", false},
+		{"registerPeer from Codex turn", params("registerPeer", noSess, map[string]interface{}{"x-codex-turn-metadata": map[string]interface{}{"session_id": "c-1"}}), "", false},
+		{"registerPeer under TEAMSTER_RUNTIME=codex", params("registerPeer", noSess, nil), "codex", false},
+		{"read without identity", params("roster_listAgents", map[string]interface{}{}, nil), "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEAMSTER_RUNTIME", tc.runtime)
+			if ce := mcproster.CheckStdioIdentity(tc.raw); (ce != nil) != tc.refused {
+				t.Fatalf("refused = %v (%v), want %v", ce != nil, ce, tc.refused)
+			}
+		})
+	}
+}
+
 // TestRegisterPeerPropagatesTeamNameToSession confirms registerPeer's
 // team_name propagates onto the underlying sessions row (sessions.team_name
 // is unscoped by agent_name — see store.SetSessionTeam) so that auto-
@@ -581,10 +817,10 @@ func TestRegisterPeerDedupsExistingSessionAgent(t *testing.T) {
 		t.Fatalf("registerPeer (auto): %v", callErr)
 	}
 	var autoReg struct {
-		RosterID    string `json:"roster_id"`
-		BearerToken string `json:"bearer_token"`
+		RosterID string `json:"roster_id"`
 	}
 	parseResult(t, autoResult, &autoReg)
+	assertNoTokenIssued(t, s, autoResult, autoReg.RosterID)
 
 	// Bootstrap now calls registerPeer with the same session_id + agent_name
 	// to name the team.
@@ -599,17 +835,16 @@ func TestRegisterPeerDedupsExistingSessionAgent(t *testing.T) {
 		t.Fatalf("registerPeer (bootstrap): %v", callErr)
 	}
 	var bootReg struct {
-		RosterID    string `json:"roster_id"`
-		BearerToken string `json:"bearer_token"`
+		RosterID string `json:"roster_id"`
 	}
 	parseResult(t, bootResult, &bootReg)
 
 	if bootReg.RosterID != autoReg.RosterID {
 		t.Fatalf("expected dedup to reuse roster_id %q, got new roster_id %q", autoReg.RosterID, bootReg.RosterID)
 	}
-	if bootReg.BearerToken == "" || bootReg.BearerToken == autoReg.BearerToken {
-		t.Fatalf("expected a fresh non-empty bearer token, got %q (auto was %q)", bootReg.BearerToken, autoReg.BearerToken)
-	}
+	// The dedup path used to mint a fresh token for an EXISTING entry, so anyone
+	// who knew a session id could obtain a credential for it. It must not.
+	assertNoTokenIssued(t, s, bootResult, bootReg.RosterID)
 
 	entries, err := s.ListRosterEntries(ctx, store.RosterFilter{})
 	if err != nil {
@@ -765,5 +1000,149 @@ func parseResult(t *testing.T, result mcproster.Result, dest interface{}) {
 	}
 	if err := json.Unmarshal([]byte(text), dest); err != nil {
 		t.Fatalf("unmarshal result: %v (text: %s)", err, text)
+	}
+}
+
+func rawText(t *testing.T, result mcproster.Result) string {
+	t.Helper()
+	if len(result.Content) == 0 {
+		t.Fatal("empty result content")
+	}
+	text, ok := result.Content[0]["text"].(string)
+	if !ok {
+		t.Fatal("result content[0] has no text field")
+	}
+	return text
+}
+
+// A "found nothing" list must be the JSON array [], never null (#43, same
+// class as #34): null is indistinguishable from an error or a filtered result,
+// and a caller that reads it reports a wrong model of the system.
+func TestListTools_EmptyResultIsEmptyArrayNotNull(t *testing.T) {
+	s := openTestStore(t)
+
+	res, cerr := call(t, s, "roster_listAgents", map[string]interface{}{})
+	if cerr != nil {
+		t.Fatalf("roster_listAgents: %v", cerr)
+	}
+	if got := rawText(t, res); got != "[]" {
+		t.Errorf("roster_listAgents on an empty roster = %s, want []", got)
+	}
+
+	res, cerr = callAs(t, s, "remote-unknown-0000", "", "roster_listAgents", map[string]interface{}{})
+	if cerr != nil {
+		t.Fatalf("roster_listAgents (unknown caller): %v", cerr)
+	}
+	if got := rawText(t, res); got != "[]" {
+		t.Errorf("roster_listAgents scoped to nothing = %s, want []", got)
+	}
+
+	res, cerr = call(t, s, "getRosterEntry", map[string]interface{}{"bus_team": "no-such-team"})
+	if cerr != nil {
+		t.Fatalf("getRosterEntry bus_team: %v", cerr)
+	}
+	if got := rawText(t, res); got != "[]" {
+		t.Errorf("getRosterEntry(bus_team) with no match = %s, want []", got)
+	}
+}
+
+// The harness's implicit per-session team name (session-<8 hex>) is a
+// different namespace from a registered team name and must be refused at the
+// write boundary, on both registerPeer write paths, leaving the roster and
+// sessions rows blank (#43). Refusing loudly, not silently blanking, is
+// deliberate: the caller needs to learn what to pass instead.
+func TestRegisterPeerRejectsHarnessAutoTeamName(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	const sid = "sess-auto"
+	const auto = "session-8aec830c"
+
+	if err := s.CreateSession(ctx, store.Session{SessionID: sid, AgentName: "", Host: "host-a", Status: store.SessionStatusActive}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	args := func(team string) map[string]interface{} {
+		a := map[string]interface{}{"agent_name": "@lead", "runtime": "claude_code", "relationship": "lead", "session_id": sid}
+		if team != "" {
+			a["team_name"] = team
+		}
+		return a
+	}
+	assertBlank := func(where string) {
+		t.Helper()
+		sess, err := s.GetSession(ctx, store.SessionKey{SessionID: sid, AgentName: ""})
+		if err != nil {
+			t.Fatalf("%s: GetSession: %v", where, err)
+		}
+		if sess.TeamName != "" {
+			t.Errorf("%s: sessions.team_name = %q, want blank", where, sess.TeamName)
+		}
+		entries, err := s.ListRosterEntries(ctx, store.RosterFilter{})
+		if err != nil {
+			t.Fatalf("%s: ListRosterEntries: %v", where, err)
+		}
+		for _, e := range entries {
+			if e.TeamName != "" {
+				t.Errorf("%s: roster %s team_name = %q, want blank", where, e.RosterID, e.TeamName)
+			}
+		}
+	}
+
+	// Fresh-registration path: no roster row exists yet.
+	_, cerr := call(t, s, "registerPeer", args(auto))
+	if cerr == nil {
+		t.Fatal("fresh path: registerPeer accepted the harness's auto team name")
+	}
+	if !strings.Contains(cerr.Message, "implicit") || !strings.Contains(cerr.Message, "omit team_name") || !strings.Contains(cerr.Message, "Do not invent") {
+		t.Errorf("error should name the rule and what to pass instead, got %q", cerr.Message)
+	}
+	assertBlank("fresh path")
+
+	// Dedup path: a row for (session, agent) already exists.
+	if _, cerr := call(t, s, "registerPeer", args("")); cerr != nil {
+		t.Fatalf("registerPeer without team_name: %v", cerr)
+	}
+	if _, cerr := call(t, s, "registerPeer", args(auto)); cerr == nil {
+		t.Fatal("dedup path: registerPeer accepted the harness's auto team name")
+	}
+	assertBlank("dedup path")
+
+	// A real name still registers and propagates.
+	if _, cerr := call(t, s, "registerPeer", args("ops")); cerr != nil {
+		t.Fatalf("registerPeer with a real team name: %v", cerr)
+	}
+	sess, err := s.GetSession(ctx, store.SessionKey{SessionID: sid, AgentName: ""})
+	if err != nil || sess.TeamName != "ops" {
+		t.Errorf("real team name should still propagate, got %q (%v)", sess.TeamName, err)
+	}
+}
+
+// TestListAgents_ScopedByInjectedAgentName: hookd injects the bare resolved
+// name; a pane teammate whose agent_type is "general-purpose" still finds its
+// "@"-named roster row and is scoped to its own team.
+func TestListAgents_ScopedByInjectedAgentName(t *testing.T) {
+	s := openTestStore(t)
+	for _, a := range []struct{ name, sess, team string }{
+		{"@chunk-a", "sess-pane", "alpha"},
+		{"@beta-lead", "sess-beta", "beta"},
+	} {
+		call(t, s, "registerPeer", map[string]interface{}{
+			"agent_name": a.name, "runtime": "claude_code", "relationship": "teammate",
+			"team_name": a.team, "session_id": a.sess,
+		})
+	}
+	raw, _ := json.Marshal(map[string]interface{}{
+		"name": "roster_listAgents", "arguments": map[string]interface{}{},
+		"_meta": map[string]interface{}{"session_id": "sess-pane", "agent_type": "general-purpose", "agent_name": "chunk-a"},
+	})
+	result, callErr := mcproster.HandleToolCallHTTP(s, raw)
+	if callErr != nil {
+		t.Fatal(callErr)
+	}
+	var views []struct {
+		AgentName string `json:"agent_name"`
+	}
+	parseResult(t, result, &views)
+	if len(views) != 1 || views[0].AgentName != "@chunk-a" {
+		t.Fatalf("pane teammate saw %+v, want only its own team (@chunk-a)", views)
 	}
 }

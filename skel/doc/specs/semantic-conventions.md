@@ -16,11 +16,11 @@ the record is POSTed to hookd.
 |-------|------|-------------|--------|-----------|
 | `hook_event_name` | string enum | Claude Code hook event that triggered this record. Values: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `UserPromptSubmit`, `SubagentStart`, `SubagentStop`, `TeammateIdle`, `TaskCompleted`, `WMSStatusChange`, `WMSFocusChange` | Claude Code / hookobserver | stable |
 | `session_id` | string | Opaque Claude Code session identifier. Falls back to `"unknown"` if absent. | Claude Code | stable |
-| `tool_name` | string | Name of the Claude Code tool being called (e.g. `Bash`, `Read`, `SendMessage`). Absent on `Stop` and WMS synthetic events. | Claude Code | stable |
+| `tool_name` | string | Name of the Claude Code tool being called (e.g. `Bash`, `PowerShell`, `Read`, `SendMessage`; Codex adds `apply_patch`). Absent on `Stop` and WMS synthetic events. | Claude Code | stable |
 | `tool_input` | object\|string | Raw tool input as provided by Claude Code. May be a JSON object or a string-encoded JSON object. | Claude Code | stable |
 | `tool_response` | string | Tool output returned to Claude Code. Present on `PostToolUse` only. | Claude Code | stable |
 | `agent_id` | string | Opaque agent identifier assigned by Claude Code to a teammate. | Claude Code | stable |
-| `agent_type` | string | Human-readable agent name as set when the agent was spawned (e.g. `store`, `engine`). Used to derive `_agent_name`. On the hub/Linux this is inline in the payload; on macOS teammate payloads it is **absent** and the Python hook client backfills it from the transcript's `agentName` (see §1.1). | Claude Code / teamster.py | stable |
+| `agent_type` | string | Human-readable agent name as set when the agent was spawned (e.g. `store`, `engine`). Used to derive `_agent_name`. On the hub/Linux this is inline in the payload; on pane-backend teammate payloads (see §1.1) it is **absent** and the Python hook client backfills it from the transcript's `agentName` (see §1.1). | Claude Code / teamster.py | stable |
 | `cwd` | string | Working directory of the Claude Code process at the time of the hook event. | Claude Code | stable |
 | `transcript_path` | string | Filesystem path to the JSONL transcript for this session. Present on `Stop` events. | Claude Code | stable |
 | `stop_response` | string | Final assistant message from a `Stop` event, if available. | Claude Code | stable |
@@ -28,26 +28,38 @@ the record is POSTed to hookd.
 | `host` | string | Originating hostname, set by the Python hook client on remote installs. The Go client uses `_host` instead. | Python hook client | stable |
 | `ts` | string | RFC3339 UTC timestamp of the event (`2006-01-02T15:04:05Z`). Set by WMS synthetic events; Claude Code events carry their own timestamps. | hookobserver / hookd | stable |
 
-### 1.1 Agent identity: `agent_type` derivation (Linux vs macOS)
+### 1.1 Agent identity: `agent_type` derivation (in-process vs pane backend)
 
-How a teammate's identity reaches the stream differs by platform, because
-Claude Code's Agent-Teams runtime structures teammate sessions differently:
+How a teammate's identity reaches the stream differs by teammate backend,
+because Claude Code's Agent-Teams runtime structures teammate sessions
+differently depending on its `teammateMode` setting (`auto | tmux | iterm2 |
+in-process`), not on the operating system. `tmux` and `iterm2` select the pane
+backend; `auto` selects it only when the lead runs inside tmux/iTerm2 and
+otherwise resolves to in-process.
 
-- **Hub / Linux.** Dispatched teammates share the **lead's `session_id`**, and
+- **In-process backend** (the hub/Linux default). Dispatched teammates share the **lead's `session_id`**, and
   each teammate's hook payload carries an inline **`agent_type`** field. The
   lead has no `agent_type`. `_agent_name` is derived directly:
   `"@" + agent_type` (empty for the lead).
 
-- **macOS (remote).** Each teammate runs as a **separate top-level session** —
+- **Pane backend** (`teammateMode` `tmux`/`iterm2`, or `auto` inside
+  tmux/iTerm2; any OS — the Mac remotes simply had `teammateMode: "tmux"`
+  configured). Each teammate runs as a **separate top-level session** —
   its own `session_id`, its own transcript at
   `~/.claude/projects/<proj>/<session>.jsonl` (**not** under a `subagents/`
-  subdirectory) — and its hook payloads carry **no `agent_type`**. The teammate
-  name lives only in the transcript's top-level **`agentName`** field
+  subdirectory). Its payload's `agent_type` varies by Claude Code version:
+  absent in the earlier macOS captures, the spawn's **`subagent_type`** (e.g.
+  `general-purpose`) under Claude Code 2.1.319 tmux on Linux. Neither is the
+  teammate's name. The name is on the teammate process's argv
+  (`--agent-name`) and in the transcript's top-level **`agentName`** field
   (e.g. `{"agentName":"PizzaDude",...}` near the head of the file). Lead
   sessions have no `agentName`.
 
-  To keep the stream and cost attribution correct, the Python clients derive
-  identity from the transcript:
+  The Go hook client walks the process ancestry for the argv identity
+  (`parentargs.go`) and sets `_agent_name`, `_agent_name_src = "argv"` and
+  `_parent_session_id`; hookd never renames an argv-sourced name. To keep the
+  stream and cost attribution correct where that walk is unavailable, the
+  Python clients derive identity from the transcript:
 
   - **`teamster.py`** (hook client): when a payload has no `agent_type` but
     carries `transcript_path`, it scans the transcript head (bounded to
@@ -63,8 +75,15 @@ Claude Code's Agent-Teams runtime structures teammate sessions differently:
 
   Both scans are best-effort and never raise. Use `TEAMSTER_DEBUG_RAW=1`
   (which makes `teamster.py` dump verbatim hook stdin to
-  `~/teamster/var/raw-hook-debug.jsonl`) to confirm what a macOS payload
+  `~/teamster/var/raw-hook-debug.jsonl`) to confirm what a pane-backend payload
   actually contains.
+
+  hookd classifies the backend at registration time (`resolveIdentity` on the
+  PreToolUse/UserPromptSubmit path, inline classification on the SubagentStart
+  path; `src/internal/server/identity.go` defines the constants: in-process,
+  pane, subagent, lead) and stores it in the roster's `backend` column.
+  Consumers read the stored value rather than re-deriving identity from
+  `agent_type`, sidecars, argv or the transcript.
 
 ### 1.2 UserPromptSubmit `additionalContext` (nudge parity for remotes)
 
@@ -97,13 +116,13 @@ enrichment), the hub does not overwrite it.
 
 | Field | Type | Description | Source | Stability |
 |-------|------|-------------|--------|-----------|
-| `_agent_name` | string | Display-ready agent identity: `"@" + agent_type`. Example: `@store`. Empty for the lead (no `agent_type`). On macOS the `agent_type` is backfilled from the transcript's `agentName` before this is derived (see §1.1). | hook client / EnrichRecord | stable |
+| `_agent_name` | string | Display-ready agent identity: `"@" + agent_type`. Example: `@store`. Empty for the lead (no `agent_type`). On a pane backend the argv-derived name (`_agent_name_src = "argv"`) wins; a payload with no `agent_type` is backfilled from the transcript's `agentName` before this is derived (see §1.1). | hook client / EnrichRecord | stable |
 | `_host` | string | Canonical hostname for the originating machine. Derived from `os.Hostname()` on the hub client; WSL hosts append `-wsl`. On remotes, copied from the `host` field. | hook client / EnrichRecord | stable |
 | `_session_id` | string | Copy of `session_id`, normalized to `"unknown"` if blank. Written to `~/.claude/current-session-id` so wms-mcp can read it. | Go hook client | stable |
 | `_model` | string | Model identifier read from `~/.claude/settings.json`, or extracted from the session transcript on `Stop`. | hook client / EnrichRecord | stable |
 | `_tool_tag` | string | Display category tag (4-char code). One of the 19 values in the tag taxonomy (section 3). | hook client / EnrichRecord | stable |
 | `_tool_display` | string | Human-readable description of the tool call. May contain `__param__` markers (rendered in cyan by feed) and entity references (`@agent`, `#team`, `<model>`). Max 256 chars. | hook client / EnrichRecord | stable |
-| `_bash_cmd` | string | Raw shell command for a Bash tool call. Set alongside `_tool_display` for `bash_split` results (where description differs from command), or alone for `bash_exec_only`. | hook client / EnrichRecord | stable |
+| `_bash_cmd` | string | Raw shell command for a Bash or PowerShell tool call. Set alongside `_tool_display` for `bash_split` results (where description differs from command), or alone for `bash_exec_only`. | hook client / EnrichRecord | stable |
 | `_thought` | string | Activity message from `reportActivity` MCP tool. Represents what the agent is doing right now. | hook client / EnrichRecord | stable |
 | `_focus` | string | Mission text from `setOverallIntent` MCP tool, or from `wms_setFocus`. See note on two-focus distinction below. | hook client / EnrichRecord | stable |
 | `_done` | string | Completion message from `completeActivity` MCP tool. | hook client / EnrichRecord | stable |
@@ -112,6 +131,24 @@ enrichment), the hub does not overwrite it.
 | `_warn_msg` | string | Operator warning message. Emitted for orphan dispatch events (no WMS task tracked for the session). Rendered as `[WARN]` display line in feed. | server (dispatchObservability) | stable |
 | `cost_details` | object | Per-model USD cost breakdown computed from token counts via `knownModelPricing` / `computeCostDetails`. Fields: `input_cost_usd`, `output_cost_usd`, `cache_read_cost_usd`, `cache_write_cost_usd` (all float64). Written to WMS entities via `SetCost` on `Stop` events. | server (writeCostForSession) | stable |
 | `usage_details` | object | Token usage extracted from `_usage` on `Stop` events. Fields: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` (all float64). Written alongside `cost_details` to WMS entities. | server (extractUsageDetails) | stable |
+
+### Event-record identity fields (`session`, `session_full`, `session_root`, `team`)
+
+hookd stamps these on every JSONL / SSE record. `session` (12-char prefix) and
+`session_full` are the emitting agent's own session id and are unchanged. Two
+fields are resolved server-side from the roster and are **additive**:
+
+| Field | Meaning |
+|-------|---------|
+| `session_root` | Full session id of the lineage root (walk `parent_ref`, 16-hop cap; a broken chain stops at the last resolvable ancestor, a cycle keeps the row itself). A pane-backend teammate runs as its own top-level session, so this differs from `session_full`. |
+| `team` | The lineage root's registered team name: its roster row's `team_name`, else its sessions row's `team_name` (durable across a swept roster row). Never an auto `session-<prefix>` name (`roster.IsAutoTeamName`) and never a client hint: `--team-name` is Claude Code's implicit namespace, which never meets `registerPeer`'s. |
+
+**Absent means unresolved, not "no parent" and not a placeholder.** Both fields
+are omitted when hookd cannot resolve them (the emitter has no roster row yet,
+or the root has no registered team name; an auto name does not count), and consumers must resolve client-side from the
+roster/health snapshot. Records written by an older hub never carry them.
+Client-supplied `_session_root` / `_team` are discarded; the roster is
+authoritative.
 
 ### Two-focus distinction
 
@@ -180,16 +217,16 @@ blocks. See `CLAUDE.md`'s Key Conventions for the full mechanism.
 | `THNK` | 4 | `reportActivity` (MCP) | Transient activity report — what the agent is doing right now | 140,170,130 (sage) | stable |
 | `DONE` | 4 | `completeActivity` (MCP); `TaskUpdate` status=completed; `Stop`, `SubagentStop` (real), `TaskCompleted` events | Completion signal — task finished or turn concluded | 0,102,0 (deep green) | stable |
 | `RCAP` | 4 | Phantom `SubagentStop` event (no `agent_type`, recap heuristic match) | Idle recap — Claude Code's context summary after ~3 min inactivity | 100,160,180 (muted teal) | stable |
-| `READ` | 4 | `Read`, `Grep`, `Glob` | Passive file or code read | 0,0,255 (deep blue) | stable |
-| `EDIT` | 4 | `Edit`, `Write`, `NotebookEdit` | Active file write or edit | 128,128,0 (olive) | stable |
+| `READ` | 4 | `Read`, `Grep`, `Glob`; Codex `view_image`, `clock` `curr_time` | Passive file or code read | 0,0,255 (deep blue) | stable |
+| `EDIT` | 4 | `Edit`, `Write`, `NotebookEdit`; Codex `apply_patch` | Active file write or edit | 128,128,0 (olive) | stable |
 | `GREP` | 4 | (reserved; `Grep` maps to `READ`) | Search variant — reserved in color table | 120,140,200 (periwinkle) | experimental |
-| ` ACT` | 4 | `Bash` (with description) | Bash tool with intent description — human-readable action | 230,150,50 (amber) | stable |
-| `EXEC` | 4 | `Monitor` | Background process monitoring | 180,160,60 (olive dim) | stable |
-| `TEAM` | 4 | `Agent`; `SubagentStart` event | Agent lifecycle — spawning teammates | 180,120,220 (purple) | stable |
-| `COMM` | 4 | `SendMessage` | Inter-agent or agent-to-human communication | 150,140,210 (lavender) | stable |
-| `TASK` | 4 | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`; all `mcp__wms__*` tools | Work management operations | 240,110,170 (vivid pink) | stable |
-| ` WEB` | 4 | `WebSearch`, `WebFetch` | External web access | 210,130,180 (dusty rose) | stable |
-| ` ASK` | 4 | `AskUserQuestion` | Human attention required | 255,100,100 (coral red) | stable |
+| ` ACT` | 4 | `Bash`, `PowerShell` (with description); `Skill` | Shell tool with intent description — human-readable action | 230,150,50 (amber) | stable |
+| `EXEC` | 4 | `Monitor`; Codex `write_stdin` (mapping is dormant: Codex 0.174.0 fires no PreToolUse for it) | Background process monitoring | 180,160,60 (olive dim) | stable |
+| `TEAM` | 4 | `Agent`; `SubagentHandback`; `SubagentStart` event; Codex `spawn_agent` and `collaboration` `spawn_agent`/`wait_agent`/`list_agents`/`interrupt_agent` | Agent lifecycle — spawning teammates | 180,120,220 (purple) | stable |
+| `COMM` | 4 | `SendMessage`; Codex `collaboration` `send_message`/`followup_task`, `send_message_to_user_async` | Inter-agent or agent-to-human communication | 150,140,210 (lavender) | stable |
+| `TASK` | 4 | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop`; Codex `update_plan`; all `mcp__wms__*` tools | Work management operations | 240,110,170 (vivid pink) | stable |
+| ` WEB` | 4 | `WebSearch`, `WebFetch`; Codex `web` `run` | External web access | 210,130,180 (dusty rose) | stable |
+| ` ASK` | 4 | `AskUserQuestion`; Codex `request_user_input_async` | Human attention required | 255,100,100 (coral red) | stable |
 | `PLAN` | 4 | `EnterPlanMode`, `ExitPlanMode` | Plan mode entry/exit | 160,160,220 (cool lavender-grey) | stable |
 | `CHRM` | 4 | `mcp__claude-in-chrome__*`, `mcp__playwright__*`, `mcp__chrome-devtools__*` | Browser automation — three MCP servers unified under one namespace-level tag in `interceptors.yaml` | 80,180,220 (bright cyan) | stable |
 | ` GIT` | 4 | `mcp__github__*` | GitHub operations | 220,130,70 (burnt orange) | stable |
@@ -230,20 +267,35 @@ blocks. See `CLAUDE.md`'s Key Conventions for the full mechanism.
   check alone matched most well-formed English, including short suggested
   prompts like "Go ahead".
 - `SubagentStart`/`SubagentStop` fire for Agent-tool (Task tool) subagent
-  spawns — Agent Teams teammates do not fire these (see the main repo's
-  CLAUDE.md Pitfalls section). `TeammateIdle` (teammate idle transition) and
+  spawns and also for Agent Teams teammates. For a teammate both fire again on
+  every turn-resume (with `TeammateIdle` once per turn), so they are per turn,
+  not once per teammate. Their `agent_type` is the teammate's name, so it
+  cannot by itself tell a new entity from a known one resuming; hookd checks
+  the roster first (see the main repo's CLAUDE.md Pitfalls section).
+  `TeammateIdle` (teammate idle transition) and
   `TaskCompleted` (per in_progress task at turn end) carry `teammate_name`/
   `team_name` instead of `agent_type`; `TeammateIdle` sets no `_tool_tag` —
   its only effect is refreshing the health dashboard's per-agent turn state.
 - `ToolSearch` is explicitly skipped — it is internal plumbing and never
   produces a tag.
-- When a Bash tool call omits the `description` parameter (`bash_exec_only`
+- `PowerShell` (the native-Windows Claude Code shell tool) is the Windows
+  sibling of `Bash` and shares its mapping: same tag, same `bash_split` /
+  `bash_exec_only` behaviour, same `_bash_cmd`. Codex on any OS reports its
+  shell as `Bash`; its `apply_patch` maps to `EDIT` with the file names parsed
+  from the patch headers. Codex `collaboration` tool names are the namespace and tool name joined with no
+  separator (`collaborationspawn_agent`). `ToolSearch`, Codex `tool_search` and
+  events with no tool name are skipped.
+- When a Bash or PowerShell tool call omits the `description` parameter (`bash_exec_only`
   path), no `_tool_tag` is set. The event renders in the feed as `[EXEC]`-only
   (from `_bash_cmd`) with no `[ACT]` line. This is by-design — see field-guide
   lesson 19.
+  Exception: Codex never sends a description, so hookd's `EnrichRecord` (event
+  `_runtime == "codex"`) tags a descriptionless shell call ` ACT` with the first
+  non-blank command line (120 runes, `...` suffix) as `_tool_display`, alongside
+  `_bash_cmd`.
 - The `[EXEC]` display label appears in two contexts: (1) as a tag for
   `Monitor` tool calls, and (2) as a hardcoded display-layer label for the
-  `bash_cmd` field — rendered for ALL Bash tool calls regardless of tag,
+  `bash_cmd` field — rendered for ALL Bash and PowerShell tool calls regardless of tag,
   independently of the tag line.
 - `[WARN]` is a display-layer label (like `[EXEC]` for bash_cmd), not a
   `_tool_tag` value. It renders from the `warn_msg` JSONL field, which is
@@ -567,6 +619,518 @@ backlog by hand** — the population this sweep acts on and a one-time legacy
 drain's population overlap heavily, and Stage 1 parks are visible and
 reversible but still worth a first look before automating.
 
+### 4.9 Outcome cost tables: additive vs per-anchor
+
+**Normative rule.** Keywords MUST, MUST NOT and MAY are used as in RFC 2119.
+
+1. Outcome dollars are carried only by `token_ledger`, `cost_rollup` and
+   `outcome_cost_rollup`, all additive. `outcome_closure` carries no dollars.
+   An inclusive figure is `outcome_cost_rollup` joined to `outcome_closure`.
+   A query, panel or report MUST NOT apply `SUM` (or `AVG`, or any other
+   aggregate of dollars or tokens) to `outcome_cost_rollup` joined to
+   `outcome_closure` unless the join has one of four shapes, whatever else
+   the query groups or filters by:
+   - **anchored**: a top-level conjunct binds the closure to one anchor,
+     `outcome_closure.anchor = <one value>`;
+   - **decomposed table**: a per-anchor listing grouped by
+     `outcome_closure.anchor` that shows own spend (rule 2) beside the
+     inclusive figure and does not total the inclusive column (rule 3);
+   - **per-anchor bars**: the same per-anchor listing drawn as bars, one
+     bar per anchor, under the conditions of rule 3;
+   - **set-consumed**: the closure is consumed only as a set, via
+     `IN (SELECT node ...)` or `EXISTS`, or via a derived table or CTE
+     that selects `DISTINCT` over `outcome_closure.node` (or groups by
+     `node` alone, which is the same set) and projects no other closure
+     column, with the following limits. The derived table MAY
+     filter on closure columns (for example `pure_dag = 1`) as long as it
+     does not project them. It MAY also project a column of another table
+     only as a bucketing dimension, under all of the following conditions;
+     a set that fails any of them is not set-consumed.
+
+     - *What a bucketing dimension is.* A dimension of the admitting
+       taxable edge: the (remediator, target) relation through which the
+       node entered the taxable set T. That is `relation_kinds.kind`,
+       `relation_kinds.miss_class`, `outcome_relations.to_type` and
+       `outcome_relations.to_id`. Nothing else is one. A WorkUnit id joined
+       one-to-many to the node, for example, is not: grouping by it makes
+       every bucket the parent node's entire own spend, and the buckets sum
+       to a multiple of the tax. R10 licenses class and kind membership,
+       and the other dimensions listed belong to the same admitting edge;
+       another dimension needs an amendment to this section backed by a
+       counterexample.
+     - *Grouping.* Every such column MUST appear in the `GROUP BY` of every
+       scope that consumes the set (joins it to dollars), named by its
+       output name. `GROUP BY 1` (positional) and a consumer that re-aliases
+       the key fail closed: they do not count as grouping.
+     - *No re-aggregation.* The buckets MUST NOT be reduced across rows by
+       the consumer: no sum reducer or total, no pie chart (which presents
+       buckets as a partition of a total and hides the surplus), no total
+       legend calculation, no stacking, no table footer sum, no `GROUP BY
+       ... WITH ROLLUP` or `ROLLUP(...)` (its super-aggregate row is the
+       total), and no Grafana `transformations` entry that reduces, groups
+       or accumulates rows (rule 3 lists the ones the lint flags). Each
+       bucket is correct; the surplus that R10 licenses is safe only while
+       the buckets stay bars.
+     - *Limit of the gate.* The dashboard SQL lint checks that the
+       `GROUP BY` of each scope that joins the set names each projected
+       column as a whole item. It does not resolve qualifiers, so a
+       same-named column of another table (`z.bh` for the set's `bh`)
+       passes as the set's column. It does not see a sum taken one derived
+       table or CTE level outside the scope that joins the set, and it
+       cannot verify that the column is a bucketing dimension under the
+       definition above. These are the obligation of the author and of the
+       reviewer.
+
+     A projected column that is not grouped by (a `to_id`, a `bucket_hour`
+     or any timestamp) is a fan-out. This concerns a column projected into
+     the set. Grouping the consuming scope by the dollars table's own
+     `bucket_hour`, with a set that projects `node` alone, is legal, and is
+     how a fleet rework-tax time series is built.
+
+     `IN (SELECT ...)` and `EXISTS` need no further condition: they have
+     set semantics, so duplicate rows produced by a fan-out join inside the
+     subquery are discarded by the `IN` or `EXISTS` evaluation itself. A
+     derived table or CTE has no such protection, because its rows are
+     joined to the dollars as they are.
+
+     Why. `DISTINCT` over (`node`, extra column) keeps one row per pair, so
+     a node with several values of the extra column survives once per value
+     and the join to dollars counts its spend once per value in a single
+     figure. For example `SELECT DISTINCT c.node, r.to_id FROM
+     outcome_closure c JOIN outcome_relations r ON r.from_id = c.anchor`,
+     joined to `outcome_cost_rollup` and summed without grouping by `to_id`,
+     counts a node once per relation row: this is the fan-in of §4.9.3,
+     and it inflates the tax. The same holds for a timestamp or any other
+     multi-valued column, and for any closure column other than `node`
+     (`anchor`, `depth`, `pure_dag`, `dag_depth`, `any_rework`,
+     `rework_hops`, `c.*`), whose values differ for the same node under
+     different anchors. A projection of the closure that is not `DISTINCT`
+     fans out the same way.
+
+     An exception to this rule is a correctness change, not a convenience.
+     The hazard has returned through its own safeguards more than once, and
+     twice in the same shape: a correct result set wrongly re-summed by its
+     consumer. An exemption MUST come with a counterexample showing that the
+     shape it admits cannot fan out, and the rule concerns the presentation
+     of a figure as much as the SQL that produces it.
+
+   A join restricted to the self row (`c.depth = 0`) adds no node and is
+   additive. Aggregates that do not add up dollars or tokens, such as
+   `COUNT(DISTINCT node)` or `MAX(depth)`, are not covered by this rule.
+   Any query over `outcome_cost_rollup` that never references
+   `outcome_closure` is additive and unrestricted.
+2. Own spend of an Outcome is its `outcome_cost_rollup` rows; in a closure
+   join, the self row (`c.depth = 0`, always qualified by the closure
+   alias). `c.node = c.anchor` selects the same row, but `c.depth = 0` is
+   the form the dashboard SQL lint recognises as own spend. Own spend is
+   additive across Outcomes.
+3. An inclusive figure for an anchor is valid only when bound to that
+   single anchor. A per-anchor listing MAY show one inclusive figure per
+   anchor, and MUST NOT total them: a table footer sum, a `GROUP BY ...
+   WITH ROLLUP` (or `ROLLUP(...)`) whose super-aggregate row is the total,
+   and a totalling transformation all total them. `anchor IN (...)` with
+   more than one value is not anchored. Such a listing MAY bucket by
+   `anchor` and be drawn as bars (operator ruling R15, 2026-11-01): an
+   un-totalled, un-stacked barchart or bargauge grouped by
+   `outcome_closure.anchor` alone (no other `GROUP BY` key), one bar per
+   anchor and each bar that anchor's inclusive figure. The query MUST NOT
+   join a table that gives a node more than one row (a WorkUnit table, for
+   example), since each bar would then count that node's spend once per
+   row. The bars MUST NOT be presented through anything that re-aggregates
+   them: a total, a `ROLLUP` row, a legend sum, stacking, a pie chart, a
+   stat or gauge reducing the rows, or a Grafana `transformations` entry that
+   reduces, groups or accumulates rows. Why: the bars overlap whenever one
+   anchor's closure contains another anchor, as when a remediator sits
+   inside another remediator's subtree or a parent is listed beside its
+   child, so the same node's spend stands under every anchor that reaches
+   it. The figure on each bar is valid and their sum is not. This is
+   the principle of rule 7 (R10) applied to anchors: the bars MAY sum to more
+   than any total, and that is safe only while they stay bars. The dashboard
+   SQL lint admits this shape as the named exemption `anchor-bucket`. The
+   transformations it flags are `reduce`, `groupingToMatrix`, `groupBy` and
+   `groupToNestedTable` with an aggregation, `timeSeriesTable` with a
+   summarising statistic, and `calculateField` in `reduceRow`,
+   `cumulativeFunctions` or `windowFunctions` mode. Any other transformation
+   that reduces, groups or accumulates rows is forbidden all the same. The
+   lint does not examine a join that gives a node more than one row under
+   a single anchor bar, and it does not resolve qualifiers: a column named
+   `anchor` from a subquery or another table passes as the closure's
+   `anchor`. Nor does it inspect `fieldConfig.overrides`, so stacking or a
+   reducer set per field through an override passes. These are the
+   obligation of the author and of the reviewer.
+4. A fleet-wide or multi-Outcome figure of Outcome spend MUST be read from
+   `outcome_cost_rollup` (or `cost_rollup`), or from a set-consumed join
+   under rule 5.
+5. The rework tax over more than one Outcome is the sum of
+   `outcome_cost_rollup.cost_usd` over the taxable node set T (§4.9.3): the
+   `DISTINCT` set of nodes with `pure_dag = 1` under some remediator anchor.
+   It MUST NOT be a sum of per-anchor figures (such as a sum of Q1′ rework
+   figures), and it MUST NOT exclude a remediator's descendants.
+6. `depth` is distance, for display and for the recursion cap, and MUST NOT
+   be used to classify rework. `rework_hops` classifies it: `1` is direct
+   rework and `>= 2` is transitive. `pure_dag` selects an anchor's
+   decomposition subtree and `any_rework` marks a node as rework for an
+   anchor. A row with both `pure_dag = 1` and `any_rework = 1` is booked as
+   rework in a per-anchor partition (any-path taint, operator ruling R6; see
+   the recorded decisions below).
+7. Per-class and per-kind rework bars (Q4′) count a node once in each class
+   (or kind) it is taxable under (operator ruling R10; for one remediator
+   carrying edges of two classes, design §6.4), and so MAY sum to more than
+   the rework tax. That is correct, not a double-count, and a consumer MUST
+   NOT "fix" it.
+
+**Source.** The contract originates in the design package
+`WP3-relations-reporting.md` (§5.1, §5.3, §6.1, §6.2, §6.4, §8.2), which is
+not in this repository; quoted passages below are from it, quoted rather
+than paraphrased on purpose. Four points depart from or extend the design
+package by operator ruling of 2026-10-31: the rework tax includes a
+remediator's subtree (R1); a mixed-path node is rework, any-path taint (R6);
+a node taxable under two classes is counted in each class bar (R10); and the
+closure holds no dollars (R2). The reference consumer of the original
+design is the stage-2 `outcome-true-cost.json` dashboard:
+`git show 9d69810:skel/etc/grafana/dashboards/outcome-true-cost.json`.
+
+**State of the schema.** `outcome_closure` exists from MySQL schema v80
+(SQLite v79). The same migration renames the earlier dollars-carrying table
+`outcome_true_cost_rollup` to `archived_v3_outcome_true_cost_rollup` and a
+later migration (planned as v81) is to drop it. In the interval the renamed
+table is still in the schema, is no longer built, and is not granted to
+Grafana. It is summable and wrong to sum: a consumer MUST NOT read it.
+
+#### 4.9.1 Which outcome cost tables are additive
+
+| Table | Additive across rows? | What a row is |
+|---|---|---|
+| `token_ledger` | Yes | One priced message. |
+| `cost_rollup` | Yes | Attributed cost per (hour, `entity_type`, `entity_id`, agent, model). Each message is attributed to its most specific covering entity (§7.2), so an Outcome's WorkUnit cost is in the WorkUnit's row, not also in the Outcome's. |
+| `outcome_cost_rollup` | Yes | `cost_rollup` regrouped by Outcome: `source_type='direct'` (cost attributed to the Outcome itself) and `source_type='workunit'` (a WorkUnit's cost, keyed to the WorkUnit's Outcome). Each `cost_rollup` row lands in exactly one row. **No child-Outcome rows.** |
+| `outcome_closure` | n/a, no dollars | One row per (anchor, node) reachable from the anchor through the Outcome DAG and taxable relations. The join key for every inclusive read. |
+
+The design package's own account of why inclusive cost must not live in the
+additive table (§5.1): "`outcome_cost_rollup` keeps its exact meaning
+permanently, zero panel edits, and true cost gets new panels that can be
+titled honestly from day one." The inclusive figure is therefore computed at
+read time from `outcome_closure` and `outcome_cost_rollup`, so that exactly
+one table of Outcome dollars exists, and it is additive.
+
+#### 4.9.2 Reading a row of `outcome_closure`
+
+`BuildOutcomeClosure` (`internal/store/mysql/allocation.go`, with a SQLite
+twin) rebuilds the table by `AtomicReplace` on every rollup pass. For each
+Outcome (the anchor) it walks the Outcome DAG (`outcome_edges`, parent to
+child, transitively) and the taxable `outcome_relations` edges (§4.6,
+backwards from the reworked Outcome to its remediator), and writes one row
+per node reached. A node reachable by several paths (a diamond) is one row.
+The walk stops at 20 hops: a node further than 20 hops from an anchor is
+absent from that anchor's closure.
+
+| Column | Meaning |
+|---|---|
+| `anchor` | The Outcome whose inclusive view this row belongs to. |
+| `node` | An Outcome reachable from the anchor; the anchor itself on the self row. |
+| `depth` | The minimum over all paths of total hops, DAG and rework hops alike. `0` only on the self row. Display and the recursion cap only. |
+| `pure_dag` | `1` when some path from the anchor to the node uses `outcome_edges` hops only, that is, the node is in the anchor's decomposition subtree. `1` on the self row. |
+| `dag_depth` | The minimum number of hops over pure-DAG paths; `NULL` when `pure_dag = 0`. |
+| `any_rework` | `1` when some path crosses at least one taxable `outcome_relations` edge. |
+| `rework_hops` | The minimum number of taxable edges over such paths; `0` when `any_rework = 0`. |
+
+Invariants of every row: `node = anchor` if and only if `depth = 0`, and
+that self row has `pure_dag = 1`, `dag_depth = 0`, `any_rework = 0`;
+`pure_dag = 1` if and only if `dag_depth` is not `NULL`, and then
+`depth <= dag_depth`; `any_rework = 1` if and only if `rework_hops > 0`;
+`any_rework = 0` implies `depth = dag_depth`; at least one of `pure_dag` and
+`any_rework` is `1`.
+
+`pure_dag` and `any_rework` are independent path properties and can both be
+`1` in one row: a node that is a child of a remediator R and also of a
+descendant Y of the anchor X is both X's decomposition descendant and inside
+a remediated subtree. The closure carries no relation kind and no miss
+class. Those are properties of a remediator's own taxable edges
+(`outcome_relations`), not of the hop that reached a node under some anchor,
+and they are read from `outcome_relations` at query time (§4.9.3).
+
+`depth` and `rework_hops` are independent. For an ancestor P of a reworked
+X, X's remediator R is at `depth 2` and `rework_hops 1`, which is direct
+rework for P. R's descendants are tainted too, since taint is inherited down
+the DAG walk: they have the same `rework_hops` as R and a greater `depth`.
+Their `pure_dag` under P and X is `0` when every path to them crosses a
+rework hop; it is `1` as well (a mixed row) when another path reaches them
+through DAG hops only.
+
+For a drill-down, a three-way label can be derived at read time:
+`CASE WHEN depth = 0 THEN 'self' WHEN any_rework = 0 THEN 'descendant' WHEN
+pure_dag = 0 THEN 'rework' ELSE 'both' END`. It is an expression, not a
+column, so that it cannot drift from the facts.
+
+Worked example (`A -> B -> C` in `outcome_edges`, own spend A=1, B=20,
+C=300, constructed). Every row has `any_rework = 0`:
+
+| anchor | rows (`node`, `depth`, `pure_dag`) |
+|---|---|
+| A | A 0, 1; B 1, 1; C 2, 1 |
+| B | B 0, 1; C 1, 1 |
+| C | C 0, 1 |
+
+Joined to `outcome_cost_rollup` and anchored, the inclusive figures are
+A=321, B=320, C=300. The same join with no anchor predicate sums to 941
+against a real total of 321. That is the non-additivity demonstration: it
+is a property of the query, not of a stored table. The primary key
+`(anchor, node)` guarantees one row per node within an anchor only; across
+anchors, the set reduction of rule 1 is the guard. A parent with no own
+spend and a single child reads the same inclusive figure as that child; both
+are correct, which is why a flat list of anchors with no own-spend column is
+not safe to total.
+
+#### 4.9.3 Rework: the taxable node set
+
+Rework (§4.6) is added to a closure by following taxable `outcome_relations`
+edges backwards from every node already in it: if R remediates X, R is in
+X's closure; if P is an ancestor of X, R is in P's closure too. R's own
+descendants are in the closure of each of those anchors, tainted. R's
+dollars therefore appear under every such anchor. That repetition is why
+per-anchor rework figures are unsafe to total across anchors, and why the
+rework tax is a set.
+
+**Definitions.**
+
+- Remediators M: the distinct `from_id` of `outcome_relations` rows whose
+  `from_type` is `outcome` and whose kind is taxable (`relation_kinds.taxable
+  = 1`).
+- Taxable node set T: the distinct `node` of `outcome_closure` rows whose
+  `anchor` is in M and whose `pure_dag` is `1`, that is, the union of the
+  remediators' decomposition subtrees. A node reached from a remediator only
+  through a rework hop has `pure_dag = 0` there. It is itself a remediator
+  and enters T through its own anchor.
+- Rework tax: the sum of own spend (`outcome_cost_rollup`) over T.
+- Taxable (node, class) set TC: the distinct pairs (`node`, `miss_class`)
+  with `node` in the `pure_dag = 1` subtree of a remediator that carries a
+  taxable edge of that class; TK is the same for `relation_kind`. A bar for
+  a class is the sum of own spend over the nodes paired with that class.
+
+A remediator is in T only if it has a row in `outcomes`, because closure
+anchors are the rows of `outcomes`. A remediator whose id has no `outcomes`
+row has no anchor, so its `outcome_cost_rollup` spend is outside the tax and
+the class and kind bars; the earlier own-spend definition counted it. That is
+the same class of gap as spend attributed to an Outcome that does not exist
+(`rollup-orphan-id-spend-gap`), and is tracked there.
+
+A node in two remediators' subtrees, or a remediator inside another
+remediator's subtree, is one element of T. No per-anchor inclusive figure
+is formed, so none can be summed.
+
+Constructed example. `P -> X` in `outcome_edges`; R remediates X; R has a
+child Outcome C. Own spend P=1, X=20, R=300, C=40. The closure of R has C
+with `pure_dag = 1`; the closures of X and P have R and C with `pure_dag =
+0`, `any_rework = 1`, `rework_hops = 1`. T = {R, C} and the tax is 340.
+Anchored at X, `rework_direct` is 340; anchored at P, it is also 340. The
+sum of the per-anchor rework figures is 680, twice the tax.
+
+Why T selects `pure_dag = 1` and why the classes are read from each
+remediator's own edges: R remediates X (class `code`); D is a child of R; W
+remediates D (class `design`); Wc is a child of W. The `code` bar is
+own(R) + own(D) and the `design` bar is own(W) + own(Wc); the tax counts
+R, D, W and Wc once each. In the closure of R, W and Wc are reached through
+a rework hop (`pure_dag = 0`), so they are not in R's subtree and do not
+land in the `code` bar. They are in W's subtree, which is where the `design`
+bar counts them.
+
+**The sanctioned rework-tax figure** (Q2′), a set-consumed join:
+
+```sql
+WITH remediators AS (
+  SELECT DISTINCT r.from_id AS outcome_id
+    FROM outcome_relations r JOIN relation_kinds k ON k.kind = r.kind AND k.taxable = 1
+   WHERE r.from_type = 'outcome'
+),
+taxable_nodes AS (                       -- a SET: DISTINCT is load-bearing
+  SELECT DISTINCT c.node
+    FROM outcome_closure c JOIN remediators m ON m.outcome_id = c.anchor
+   WHERE c.pure_dag = 1
+),
+tax AS (
+  SELECT COALESCE(SUM(ocr.cost_usd), 0) AS c
+    FROM outcome_cost_rollup ocr JOIN taxable_nodes t ON t.node = ocr.outcome_id
+   WHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()
+),
+tot AS (
+  SELECT COALESCE(SUM(cost_usd), 0) AS c FROM cost_facts
+   WHERE timestamp BETWEEN $__timeFrom() AND $__timeTo()
+)
+SELECT ROUND(tax.c, 2) AS rework_tax_usd, ROUND(tot.c, 2) AS total_spend_usd,
+       ROUND(100 * tax.c / NULLIF(tot.c, 0), 3) AS pct_of_all_spend
+FROM tax, tot;
+```
+
+The design's notes on the tax carry over: "**Two denominators exist. Publish
+one and name it.**" (`cost_facts`: share of all spend;
+`SUM(outcome_cost_rollup.cost_usd)`: share of delivered work.) The residual
+for `to_type='external'` targets (design §6.3, Q3′) is the same construction
+with `r.to_type = 'external'` selecting the remediators.
+
+**Superseded definition.** Design §6.2 computed the tax over the
+remediators' own `outcome_cost_rollup` rows only, and so left out a
+decomposed remediator's child Outcomes. It is superseded by an operator
+ruling R1, 2026-10-31 (a remediator's subtree counts toward the tax); Q2′
+above is the special case of §6.2 when no remediator has a child. §6.2's
+reasons for the `DISTINCT` stand, in its words: "DISTINCT is load-bearing.
+An outcome that remediates three originals is ONE piece of remediation
+spend, not three." The failure that motivates it was measured (design §8.2):
+a remediation outcome pointing at two originals, joined directly, gave
+$4.50 against $2.25 for the distinct set, "the single most likely way this
+report ships broken."
+
+**Miss class and relation kind.** The split of the tax by `miss_class` (and
+by `relation_kind`) is also a set-consumed join (Q4′), over the set TC of
+(`node`, class) pairs:
+
+```sql
+WITH taxable_class AS (                  -- a SET of (node, class) pairs
+  SELECT DISTINCT c.node, k.miss_class
+    FROM outcome_closure c
+    JOIN outcome_relations r ON r.from_type = 'outcome' AND r.from_id = c.anchor
+    JOIN relation_kinds k    ON k.kind = r.kind AND k.taxable = 1
+   WHERE c.pure_dag = 1
+)
+SELECT tc.miss_class, ROUND(SUM(ocr.cost_usd), 2) AS cost_usd
+  FROM taxable_class tc JOIN outcome_cost_rollup ocr ON ocr.outcome_id = tc.node
+ WHERE ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo()
+ GROUP BY tc.miss_class;
+```
+
+For `relation_kind`, select `k.kind` in place of `k.miss_class`.
+
+A node is counted once per class (and once per kind). A node whose
+remediators carry taxable edges of two classes is in both buckets. Design
+§6.4: "an outcome with taxable edges of both classes is counted in each.
+Unlike Q2 the DISTINCT cannot save you here, because the row is genuinely in
+both buckets." That sentence covers one remediator carrying edges of two
+classes. Before R1 it was the only way a node could be taxable under two
+classes. Since a remediator's subtree counts, a node can also sit in the
+subtrees of two different remediators of different classes, and the operator
+ruled (R10) that it is counted in each class bar. So the class bars and the
+kind bars MAY sum to more than the rework tax. Examples (constructed):
+(i) W remediates D1 (`remediates`, class `code`) and D2
+(`addresses-limitation`, class `design`); W's own spend is $300. The tax is
+300, the `code` bar is 300, the `design` bar is 300, and the bars sum to 600.
+(ii) D is a child of both R (class `code`) and R2 (class `design`); D's own
+spend is $50. D is in T once, and contributes $50 to the `code` bar and $50
+to the `design` bar. In both cases the result is correct, not a
+double-count, and a consumer MUST NOT "fix" it.
+
+The behaviours of R1, R6 and R10 are specified by fixtures, not by live
+data. A data set may not exercise them (no decomposed remediator, no node
+under two classes), in which case a figure computed under them agrees with
+the figure computed without them. That agreement is neither required nor
+evidence that the rule is unnecessary. A
+panel showing the bars MUST be titled "cost of outcomes carrying each miss
+class" (or kind), not "cost split by miss class", and MUST say that the bars
+need not sum to the tax. That the bars equal the tax on a given data set is
+a property of that data (no remediator then carries two classes), not a
+guarantee.
+
+**Divergence from design §6.4.** Design §6.4's query joins
+`outcome_relations` to `outcome_cost_rollup` with no `DISTINCT`, so a
+remediator with several taxable edges of the *same* `miss_class` (or the same
+`relation_kind`) is counted once per edge within that bucket. A consumer
+MUST count a node once per `miss_class` and once per `relation_kind`, by
+deduplicating (`node`, class or kind) pairs before joining to
+`outcome_cost_rollup`. Minimal demonstration: R remediates X1 and X2 and
+reverts X3 (all class `code`), R's own spend $300. The §6.4 form reports
+`code` = 900; the deduplicated form reports 300. The §6.4 form returns a
+plausible positive number, not an error, so agreement with another figure
+on some data set is not evidence that the deduplication is unnecessary; do
+not revert it on that basis.
+
+#### 4.9.4 Sanctioned per-anchor read, and rules for consumers
+
+Design §6.1 (Q1, "true cost of ONE Outcome") is the sanctioned inclusive
+read, here re-expressed over `outcome_closure` (Q1′). The four buckets
+partition the anchor's closure, so they sum to `true_cost_total`.
+`WHERE c.anchor = <one>` is part of the query, not an optional filter:
+
+```sql
+SELECT
+  ROUND(SUM(CASE WHEN c.depth = 0                              THEN ocr.cost_usd ELSE 0 END), 2) AS build_cost,
+  ROUND(SUM(CASE WHEN c.depth > 0 AND c.any_rework = 0         THEN ocr.cost_usd ELSE 0 END), 2) AS build_cost_children,
+  ROUND(SUM(CASE WHEN c.any_rework = 1 AND c.rework_hops = 1   THEN ocr.cost_usd ELSE 0 END), 2) AS rework_direct,
+  ROUND(SUM(CASE WHEN c.any_rework = 1 AND c.rework_hops >= 2  THEN ocr.cost_usd ELSE 0 END), 2) AS rework_transitive,
+  ROUND(SUM(ocr.cost_usd), 2)                                                                     AS true_cost_total,
+  MAX(c.depth) AS max_depth, MAX(c.rework_hops) AS max_rework_hops
+FROM outcome_closure c
+JOIN outcome_cost_rollup ocr ON ocr.outcome_id = c.node
+WHERE c.anchor = '$outcome_id'
+  AND ocr.bucket_hour BETWEEN $__timeFrom() AND $__timeTo();
+```
+
+The accepted query shapes are Q1′ (anchored), Q2′, Q3′ and Q4′
+(set-consumed), a per-anchor listing grouped by `c.anchor` with own spend
+beside the inclusive figure (decomposed table), and the same listing drawn
+as un-totalled bars (per-anchor bars, rule 3 of §4.9). Under the operator's
+any-path-taint ruling (R6), a mixed row (`pure_dag = 1` and `any_rework =
+1`) is booked as `rework` here, by the `any_rework = 1` test, so the
+buckets partition. `rework_direct` for X includes R's whole decomposition subtree
+(`rework_hops = 1` at any `depth`).
+
+1. A fleet or multi-Outcome total of Outcome spend is
+   `SUM(outcome_cost_rollup.cost_usd)`. Never an unanchored sum over a
+   closure join.
+2. A per-Outcome table of inclusive figures MUST show own spend
+   (`c.depth = 0`) beside the inclusive figure, so that equal parent and
+   child rows are explainable, and MUST NOT total the inclusive column.
+   The same listing drawn as per-anchor bars (rule 3 of §4.9) needs no
+   own-spend column and is bound by that rule's conditions instead.
+3. A rework figure over more than one Outcome comes from §4.9.3 (rule 5),
+   never from summing per-anchor rework figures.
+4. Denominate in `cost_usd`, never `tokens`; `cost_rollup.tokens` is
+   context-window occupancy, "not cost-shaped" (design §9d).
+5. A templating variable used as an anchor predicate must not offer an
+   "All" position (`includeAll: false`, `multi: false`): "All" turns an
+   anchored read into a fleet-wide inclusive sum.
+6. A consumer being replaced must be compared against this section before
+   the replacement, and a brief that rewrites a consumer must point at this
+   section rather than restate it. Design Q1 is "true cost of ONE outcome";
+   a brief that restates it as a fleet-wide figure has changed the question.
+
+**History of the inclusive table.** From 3cc7052 (2026-08-16) until schema
+v80, where it was renamed `archived_v3_outcome_true_cost_rollup` (see "State
+of the schema" above; the archived table is not granted and MUST NOT be
+read), inclusive cost was materialised as dollars in `outcome_true_cost_rollup`,
+one row per anchor and contributing node, in a shape indistinguishable from
+the additive tables. That table is why this section exists: a sum over it
+across anchors read as obviously right and was wrong. It was replaced by the
+dollar-free `outcome_closure` because the only thing it added over a
+read-time join was a summable column. The position stated in
+`internal/rollup/rollup.go`'s `entitySpecificity` comment, "ancestor rollup
+is a read-time concern", is true again: `outcome_cost_rollup` and
+`cost_rollup` attribute each message to the most specific entity and
+ancestor rollup happens at read time. The codex-scraper ruling in `a0aaf1f`
+(session-identity resolution stays at the scraper; no rollup-side
+child-to-parent mapping, because of "double-attribution risk") concerns
+session identity, not the Outcome DAG, and names the same hazard: a second
+layer that restates spend the first layer already booked.
+
+**Recorded decisions and ambiguities.**
+
+- *Any-path taint (operator ruling R6, 2026-10-31; a reversal).* A node
+  reachable from an anchor both as a plain descendant and inside a
+  remediator's subtree is `rework` for that anchor. This reverses the
+  earlier build-pass guard (`via_rework = 1 AND is_child = 0`, "descendant
+  wins"), on which the design's acceptance text and its own SQL disagreed.
+  The reason is consistency with T: a node in any remediator's subtree is
+  taxable in the fleet-wide figure, and a per-anchor read that classified
+  the same node as build would disagree with it. Do not restore the earlier
+  guard on the grounds that it was the design's "conservative direction":
+  the operator was shown the reversal and chose this. The consequence that
+  stays: a node that is a child of a remediator R and also of a descendant
+  Y of the anchor X is reported as rework under X even though part of its
+  work was build work for Y. The alternative (a node is rework only if every
+  path is tainted) was rejected.
+- *Historical note: the design never stated that a cross-anchor `SUM` is
+  invalid.* Its §5.1 describes a bare `SUM(cost_usd)` that "silently
+  becomes true cost" as the hazard of adding `source_type` values to the
+  additive table; it does not say the same `SUM` over the separate table is
+  wrong. The normative rule at the top of this section supplies it.
+
 ---
 
 ## 5. Entity Naming Conventions
@@ -870,7 +1434,7 @@ removed before being promoted to stable.
 |-------|------|-------------|--------|-----------|
 | `duration_ms` | int | Wall-clock duration of a tool call in milliseconds, measured from `PreToolUse` timestamp to `PostToolUse` timestamp for the same tool invocation. Requires the hook client to correlate Pre/Post events by tool invocation ID, which it does not currently do. | hook client | experimental |
 | `agent_model` | string | Model ID of the agent that made the tool call (e.g. `claude-sonnet-4-6`). Disambiguates when multiple teammates with different models share a session. Derived from `settings.json` at startup, scoped to the individual agent rather than the session (cf. `_model`). | hook client / EnrichRecord | experimental |
-| `agent_kind` | string enum | Whether the issuing agent is the session lead or a teammate. Values: `lead` (no `agent_type` in payload), `teammate` (`agent_type` present). Purely derived — no new payload field is needed from Claude Code. **Caveat:** on macOS, teammate payloads also lack `agent_type` until backfilled from the transcript `agentName` (§1.1), so this derivation must run *after* that backfill, not directly off the raw payload. | hook client / EnrichRecord | experimental |
+| `agent_kind` | string enum | Whether the issuing agent is the session lead or a teammate. Values: `lead` (no `agent_type` in payload), `teammate` (`agent_type` present). Purely derived — no new payload field is needed from Claude Code. **Caveat:** on a pane backend, a teammate payload may lack `agent_type` until backfilled from the transcript `agentName` (§1.1), so this derivation must run *after* that backfill, not directly off the raw payload. | hook client / EnrichRecord | experimental |
 | `entity_phase` | string enum | The agent's current execution-loop phase. Values: `implement`, `validate`, `review`, `commit`. Intended to be set explicitly via an MCP tool call, or inferred from surrounding activity patterns. Provides coarser rollup state than `_thought` for dashboard aggregation. | MCP tool (proposed) / inferred | experimental |
 | `sync_source` | string enum | How a WMS state change was triggered. Values: `wms` (via wms-mcp tool call), `manual` (direct database write). Present on `WMSStatusChange` events only. Allows consumers to distinguish agent-driven transitions from administrative ones. | hookobserver | experimental |
 
@@ -887,14 +1451,24 @@ attached via `entity_tags`.
 
 Three tag keys are marked **required** (`required=1` in the tags table). The
 sweep, classifier, cost dashboards, and recovery pipeline depend on
-them. A fresh install seeds all three as required. Users can retire them via
-`wms_retireTag` but should understand the consequences:
+them. A fresh install seeds all three as required. `work-type` and `phase` are
+system-managed lifecycle keys, which `wms_retireTag` and `wms_defineTag` refuse
+to reshape; `product` can be retired (`wms_retireTag`, `teamster tags retire`),
+which drops it from tag search, the required-tag checks and the classifier
+(existing bindings and cost history are untouched), so understand the
+consequences first:
 
 | Key | Category | What depends on it |
 |-----|----------|-------------------|
 | `work-type` | lifecycle | Cost-by-work-type dashboards, classifier derivation, bootstrap dispatch tagging. Without it, cost cannot be faceted by kind of work. |
 | `phase` | lifecycle | Cost-by-phase dashboards, classifier phase derivation, `admin` warmup phase, sweep phase reporting. Without it, cost-by-phase views are empty. |
 | `product` | context | Cost-by-product dashboards, bootstrap interview, the primary faceting dimension for "how much did product X cost." Without it, all cost appears product-less. |
+
+The store refuses to clear `required` on the engine-managed keys (`phase`,
+`work-type`, `resolution`, `lifecycle`; matched by name, not category) from every surface, since the
+classifier's done-gate depends on them; setting it back on is always allowed.
+Retire is **sticky**: an install-time reconcile will not resurrect a key the
+operator retired. See §9.6 for the retirement model.
 
 The `required` flag is a **soft constraint**: the WMS engine warns when a
 required tag is missing on a workunit (`warnings` field in createWorkUnit
@@ -960,7 +1534,57 @@ via `teamster setup tags` (TUI wizard with checkboxes per integration).
 - **single**: at most one value per entity per key. Setting a new value replaces the old one.
 - **multi**: multiple values per entity per key (e.g. `github.issue` can have several values).
 
+### 9.5 Key and Value Descriptions
+
+A key carries a `key_description` (what the dimension is for); each value carries its own `description` (when to apply that value). `teamster tags describe` and the tag editor's key form write the former; `wms_describeTag` and the editor's value form write the latter. Writing one never touches the other.
+
 ---
+
+### 9.6 Retirement
+
+The `tags` table carries a `retired` column on every row, including the
+`tag_value=''` sentinel row that holds key-level metadata. There is no
+separate key-level retired column: a key's retired state is **derived** as
+`MIN(retired)` across its rows, so a key reads as retired when every one of its
+rows is retired. This is a derivation, not an invariant. "The operator retired
+this key" and "the operator retired every one of its values individually" are
+indistinguishable, and both are treated as a retired key (the tag editor's `d`
+restores either).
+
+- **Retire** (`wms_retireTag`, `teamster tags retire`, tag editor `d` on a key
+  with bindings) sets `retired=1` and `is_seed=0` on every row of the key. It is
+  non-destructive: `entity_tags` bindings, rollups and cost history are kept.
+  `teamster tags retire-value` and tag editor `d` on a value retire a single
+  value.
+- **Effect.** A retired key drops out of `SearchTags`, `ListRequiredTagKeys` and
+  the classifier's required-lifecycle gate. The tag editor shows retired keys
+  and values dim with a `[retired]` suffix; `teamster tags list` hides them
+  unless `--show-retired` is passed.
+- **Unretire** (`wms_unretireTag`, `teamster tags unretire`, tag editor `d` on a
+  retired key) sets `retired=0` and `is_seed=1` on every row. Because both
+  states live in one column, this also clears the retired flag on values that
+  were retired individually beforehand. It also sets `is_seed=1` on every row it
+  restores, so a key or value originally added by an operator or minted by
+  tagging (`is_seed=0`) comes back as seed; retire zeroed the original flag, so
+  it is not recoverable. Both are accepted trade-offs of the shared column. The tag editor asks for confirmation
+  first when the key is still `is_seed=1` and has retired values; this uses
+  `is_seed` as a heuristic, since the data cannot distinguish the cases. A retired key that the shipped yaml declares is
+  `retired=1, is_seed=1` after any reconcile, so for such keys this confirm
+  is the permanent, expected behaviour, not an edge case.
+- **Sticky.** `wms_defineTag` and the yaml vocabulary reconcile set `is_seed=1`
+  but do not clear `retired`, so a key the shipped yaml declares but the operator
+  retired stays declared-but-retired. Only unretire restores it.
+- **Inheritance.** Adding a value to a retired key, or binding an entity to a
+  not-yet-existing value of one, creates the value retired, so these cannot
+  silently un-retire the key.
+- **Refused.** Retire and unretire refuse the system-managed lifecycle keys
+  (`phase`, `work-type`, `resolution`, `lifecycle`). `DeleteTagKey` refuses them
+  too; the tag editor additionally refuses `required` keys, which must have
+  required cleared first. The editor deletes a key outright only when it has no
+  *current* bindings (bindings are removed on untag, so this does not prove the
+  key was never used), and the delete cascades to `entity_tags`.
+- **Known limitation.** `TagEntity` still accepts a retired key or value; the
+  binding does not restore it.
 
 ## 10. Codex Runtime Conventions
 
@@ -1039,17 +1663,44 @@ parent session so it attributes exactly like a Claude Code teammate:
   non-empty OR `thread_source` (`threadSource`) is `"subagent"`. A root
   thread's `agent_name` is `""` (the lead row). A subagent's `agent_name` is
   `"@" + name`, where `name` is the first non-empty of `agent_nickname`,
-  `agent_role`, then the first 8 characters of the thread id. Each candidate is
+  `agent_role`, then the **last** 8 characters of the thread id (the random
+  tail of a UUIDv7; the first 8 are a millisecond timestamp, so threads started
+  seconds apart shared a prefix and merged into one row). Each candidate is
   trimmed before the fallback applies, so a whitespace-only nickname falls
   through to the role. Whitespace means exactly the ASCII set space, tab, LF,
   CR, FF and VT (not Unicode spaces, not `\x1c`-`\x1f`), and each run of it
-  collapses to `-` (`Avicenna the 2nd` -> `@Avicenna-the-2nd`).
+  collapses to `-` (`Avicenna the 2nd` -> `@Avicenna-the-2nd`). Test vector:
+  id `01a2455c-4d37-7e8f-9a1b-2c3d4e5f6a7b` with no nickname or role gives
+  `@4e5f6a7b`; an id shorter than 8 characters is used whole.
   Nickname outranks role because role is an optional classifier shared by
   siblings, while the nickname is a per-agent handle that Codex keeps unique
   among a tree's active agents and that both the rollout and the app-server
   expose. The `sessions` primary key is `(session_id, agent_name)`, so a
   subagent's `(root, @nickname)` row coexists with the root's `(root, "")` row,
   exactly like a hub Claude Code teammate.
+- **Guardian threads (Codex 0.174.0+).** A thread whose `thread_source`
+  (app-server `threadSource`) is exactly `"guardian_review"` (case-sensitive,
+  untrimmed, independent of `parent_thread_id`) is an auto-review thread. It is
+  NOT a subagent: it gets no `sessions`, roster or gauge row of its own, and
+  every model field in its rollout is the sentinel `codex-auto-review`, which
+  is not a model. `codex-scraper` (Go and Python) folds it into its parent: its
+  ledger rows keep the root `session_id` and the file's own `message_id` key,
+  but carry the **parent thread's** `agent_name` (`""` for a root parent,
+  `@<name>` for a subagent parent) and are priced at the parent thread's
+  latest model (operator ruling 2026-12-05; the real guardian model is not
+  recorded anywhere, an estimate, and its 258400-token window matches
+  `gpt-6.2-astra`). The parent is found by `parent_thread_id` among the
+  scraper's cursors. If the parent has not been scanned yet (or has no model),
+  the guardian's row is not booked and the cursor does not advance past it: the
+  scraper logs once, and retries in the same poll after all files are scanned,
+  then every later poll. A row is never booked under a guessed name.
+  A guardian also posts no `/context` row, in the context subscriber or the
+  rollout tailer: its window is not the parent's, so its reading would
+  overwrite the parent's gauge. hookd also reconciles a Codex `agent_id` that a
+  hook event registered under its role name (e.g. `@lan_builder`) before
+  `/session` delivered the nickname: the role row is renamed to the nickname
+  keeping its `roster_id`, and the hook path never creates a second row for an
+  `agent_id` already registered under another name.
 - **Roster row.** A subagent thread registers via hookd `POST /session` with
   `relationship: "subagent"` and `agent_id` = its thread id; hookd derives
   `parent_ref` and `team_name` from the root thread's roster row (see
@@ -1070,13 +1721,332 @@ intermediate subagent. Remote hosts run only the Python scraper (no
 subscriber), so their subagents register with up to 10 minutes of latency. A
 resumed or forked subagent given a preferred nickname bypasses Codex's
 uniqueness check, so two threads can then share one row (cost is never lost).
-A rollout file whose scraper cursor predates the identity change is never
-re-identified, because neither scraper re-reads `session_meta` once past it. A
-subagent file mid-scrape at upgrade time therefore keeps its old name (`""` or
-`@<role>`) for its remaining rows while the context subscriber posts
-`@<nickname>`; only files in progress at the moment of upgrade are affected.
+A scraper cursor saved before the guardian/last-8 rules is re-derived once
+from the file's first line (`identity_v2`), so files mid-scrape at upgrade fold
+correctly from then on; rows already booked under the old identity stay until
+the backfill (`review/GUARDIAN-BACKFILL-PLAN.md`) is applied.
 
 Cost then flows through the standard attribution methods in §7.2 — there is no
 Codex-specific `usage_attribution.method` value; a subagent message resolves as
 a `temporal_join` (or `temporal_join_lead_session_fallback`) hit in the parent
 session like any other message.
+
+---
+
+## 11. Read-API List Responses: `[]`, Never `null`
+
+Applies to the roster and health list surfaces: the MCP tools `roster_listAgents`,
+`getRosterEntry` (the `bus_team` form), `health_listAgents` and
+`health_getPressureAlerts`, and the HTTP routes that share their handlers
+(`GET /health/api/agents`, `GET /health/api/alerts`).
+
+A zero-result response is the empty JSON array `[]`. It is never `null`. A nil Go
+slice marshals to `null`, which a caller cannot tell apart from an error or a
+filtered-away result, and a caller that reads it reports a wrong model of the
+system as fact (GitHub #43; the same class as #34 for the WMS list tools). The
+handlers therefore normalise nil to an empty slice immediately before
+`JSONResult`. The contract is pinned by
+`TestListTools_EmptyResultIsEmptyArrayNotNull` (`internal/mcp/roster`,
+`internal/mcp/health`) and `TestHealthAlertsAPI_NoAlerts_EmptyArray`
+(`internal/server`); any new list handler in these packages follows the same
+rule and adds the same assertion on the raw text (a decode-then-check-length
+test also accepts `null` and proves nothing).
+
+**Clients must still tolerate `null`.** A mixed-version fleet is the normal state:
+an older hub still answers `null`. ctop (Go: decoding `null` into a slice yields a
+nil slice) and the web UI (`data || []`) do, and must keep doing so.
+
+**`[]` means "no results", not "no access".** Roster and health MCP list tools
+scope results to the caller's team or session (`scopeRosterEntries`,
+`callerAllowsRow`), and a caller scoped away from every row receives the same
+`[]` as a caller for whom the roster is genuinely empty. The response does not
+say which. Do not read an empty list from these tools as proof that no agents
+exist; the unscoped HTTP surfaces (`/health/api/*`) are the operator's view.
+Operator ruling (2026-10-30): the scoping is a relevance filter, never a
+security boundary. A caller with no session id, or whose session id has no
+roster entry, passes through unscoped; only a registered caller scoped away
+from every row sees `[]`, and that is the intended behaviour, so no "you were
+scoped" signal is added to the response.
+
+## 12. Liveness Clock (agent identity rows)
+
+An agent's identity is held in five places: `sessions`, `agent_roster`,
+`agent_health_gauge`, `agent_tokens` (the credentials of a roster row), and the
+identity stamped on event records. `agent_tokens` is listed so the enumeration is
+honest, not because it is governed: it has no foreign key and **no lifecycle yet**
+(nothing deletes a token when its roster row goes); whether it is a derived row is
+an open question. They once kept
+four independent staleness rules; the roster row of a live agent was deleted
+two hours after its registration (GitHub #43). One rule replaces them.
+
+**Invariants**
+
+1. **`sessions` owns the clock.** `sessions.last_seen` is written on every
+   agent's events; `sessions.status` is set `closed` only by the reaper
+   (`internal/server/reaper.go`, `TEAMSTER_GC_STALE_HOURS`, with its
+   live-lead exemption). Nothing else decides that an agent is gone.
+2. **Roster and gauge rows are derived.** A row in either table lives at least as
+   long as its session is not `closed`. A sweep may delete it only in one of
+   two terminal cases, and only once the row's `updated_at` is older than the
+   shared retention window (`derivedRowRetention`,
+   `cmd/health-collector/main.go`): its session is `closed`, or its `sessions`
+   row is gone (a bound row whose session disappeared). The window is
+   measured from the row's last write, **not from the end of its session**:
+   `updated_at` freezes when `last_seen` does, and the reaper closes the
+   session `GCStaleHours` later, so the grace after closure is
+   `max(0, derivedRowRetention - GCStaleHours)` — zero whenever
+   `GCStaleHours` is at least `derivedRowRetention` (both 2h by default), and
+   the row goes on the next sweep tick (the two clocks are not yet decoupled
+   from one knob). A third
+   case is **not terminal and is never swept**: an
+   **unbound** roster row (`session_id` NULL, e.g. an unbound `registerPeer`
+   registration or a pre-provisioned peer). There "no session" means *has not
+   arrived yet*, not *gone*; it cannot be heartbeated either, because
+   `TouchRoster` keys on `session_id`, so it must not be aged out on `updated_at`
+   alone. `SweepStaleRoster` and `GaugeStore.SweepOffline` enforce this in SQL.
+   Nothing reclaims an unbound row, on any clock, ever; only a manual delete
+   removes one. This is a known gap: unbound rows have no lifecycle, and neither
+   does the other ungoverned table, `agent_tokens`.
+3. **`updated_at` on a derived row is a retention timer, not a liveness
+   signal.** It counts from the last time the row was written; the heartbeat
+   (`TouchRoster`, called from the same throttled refresh path as
+   `UpsertSession`) keeps it in step with the session, and metadata writes also
+   advance it (extending retention is the safe direction). No decision that an agent is live may rest
+   on it alone.
+4. **Presentation is derived, never stored.** `ComputeLiveness` reads the
+   session. A stamped event field (`session_root`, `team`) is a hint the
+   consumer may re-derive, never an authority.
+5. **A team name has one source.** `registerPeer` writes `agent_roster.team_name`
+   and `sessions.team_name`; the latter survives the roster row. The harness's
+   `--team-name` is Claude Code's implicit `session-<prefix8>` and is never a
+   source. The store enforces it on write (`store.IsAutoTeamName`: the single-purpose
+   setters reject, bulk writers store blank); migration v79 / sqlite v78 blanked the
+   legacy values, journalling each in `team_name_cleanup_journal`. The read-side
+   `IsAutoTeamName` filter in `registeredTeamFor` must nonetheless stay
+   forever: `RestoreMySQL` (`internal/backup/restore.go`) and `teamster clone`'s
+   data leg load dumps at SQL level, bypassing the store guard, so a restore
+   from a pre-migration backup reintroduces exactly the rows v79 removed.
+   Writers of `team_name`: `registerPeer`, then `propagateSessionTeam`
+   (siblings and `parent_ref` descendants), then inheritance via
+   `registeredTeamFor` at registration; nothing else.
+
+**Caution: absence of a record is not evidence of an end state.** Distinguish
+"never arrived" from "departed" before any sweep or cascade acts on a missing
+row or a NULL column. A nil `parent_ref` is not "no parent", and a NULL
+`session_id` or a missing `sessions` row is not "session ended"; each has been
+misread that way once in this area (#43).
+
+**Writers of `agent_roster.updated_at`.** The registration upsert, which fires
+whenever the in-memory tracker sees an agent as new: for a lead that is every
+`UserPromptSubmit` after an idle gap longer than `SessionTimeout`, so a lead row
+is refreshed incidentally; for a teammate it is only its first event, because
+`SubagentStart` pre-registers it in the tracker. `TouchRoster` (the throttled
+refresh path, lead and teammates alike). `BindRosterSession`,
+`ClaimRosterAgentID`, `SetRosterDescription`, `SetRosterTeamName` and the
+parent/description self-heal upserts. Nothing in the `/context` (statusLine)
+path writes the roster.
+
+**Before adding a writer or a sweep.** Name which of the five stores it writes,
+and show that its lifetime is bound to the session by invariant 2. A new
+cutoff, TTL or hard-coded duration on a derived row is a second clock; refuse
+it. Check the test that proves a live session's row survives
+(`TestRosterSweepSparesOpenSessionsOnly`, `TestGaugeSweepSparesRowsOfOpenSessions`).
+
+**Known limits.** With the reaper disabled (`TEAMSTER_GC_STALE_HOURS=0`) no
+session closes, so derived rows are never swept. Idle teammates stay `active`
+while their lead is live, so their rows persist until the lead's session closes.
+`mcp/health`'s roster fallback still filters on roster `updated_at`
+(`rosterFallbackMaxAge`); that is a read-side window over the retention timer in
+invariant 3, kept consistent only by the heartbeat.
+
+## 13. Mailbox Conventions
+
+Authoritative detail is in `architecture.md`, "Agent mailbox". Conventions a
+consumer of the JSONL or the tools must know:
+
+- **Names.** Canonical form is trimmed, no leading `@`, lowercase; the lead is
+  `team-lead`. Display strings add the `@` once (`__@store__`); a name stored
+  or passed with its own `@` is normalised, never doubled.
+- **Sender.** `from` on an item is the caller's `agent_name` (unique roster
+  name), else `agent_type`, else `team-lead`.
+- **`MailboxEvent` records** (posted by queue, checkin and inspect only). `hook_event_name: "MailboxEvent"`, `_tool_tag:
+  "MAIL"`, `tool_name` is the mailbox tool, `_tool_display` is always set, and
+  the fields `mailbox_to` (queue), `mailbox_agent` (checkin/inspect),
+  `mailbox_mail_id`, `mailbox_depth`, `mailbox_class`, `mailbox_delivered`,
+  `mailbox_has_stop` appear where they apply.
+- **Errors.** `VALIDATION_ERROR` (-32602), `NOT_FOUND`, and `FORBIDDEN`
+  (-32003, a check-in for a mailbox other than the caller's).
+- **History bodies.** `mailbox_history` returns a body only to the mailbox
+  owner or `team-lead`; others get `body_withheld: true` and no `body`.
+- **Poke.** A structured `{to, message}` object (`to` keeps the caller's case), never a `SendMessage(...)`
+  expression. It appears only when `wake` is `unreachable` and the recipient is addressable.
+- **Wake.** `mailbox_queue` responses carry `wake` (`sent`, `in_flight`, `busy`, `unreachable`)
+  and `wake_reason`. A `Stop` hook response may carry `decision:"block"` with a `reason`
+  (the `mailbox: N item(s) waiting` line) while mail is waiting.
+
+---
+
+## 14. Context Reports (`POST /context`)
+
+`agent_health_gauge.context_source` says which signal last wrote an agent's
+context fields. Values: `statusline` (Claude Code's statusLine command; the
+lead's exact, plan-aware window), `mod` (the plugin's mod, which reports the lead
+and every other agent; replaces the deprecated `subagentStatusLine`),
+`transcript` (derived by the hub collector from the agent's own transcript),
+`scraper` (a remote token-scraper's transcript-derived post; the collector's
+`transcript` is a different producer), `fallback`, `token_ledger`, `unavailable`,
+`heuristic`, `codex_appserver`. `statusline`, `mod` and `scraper` are reported
+sources: while fresh they win over every derived value, on lead and non-lead
+rows alike. Fresh means younger than 60 s for `statusline` and `mod`, and younger
+than 150 s for `scraper` (the scraper posts about every 60 s).
+
+Wire fields added for the mod (all optional; a post without them is a legacy
+statusline report and is stored as `statusline`):
+
+| Field | Meaning |
+|-------|---------|
+| `source` | `""` (legacy statusline report, stored `statusline`), `"mod"` (stored `mod`) or `"transcript"` (a store-less reporter's transcript-derived post, stored `scraper`). Any other value is a 400, as is `mod` or `transcript` with `runtime=codex`, and `source` together with `context_source` (they are mutually exclusive). |
+| `agent_id` | Claude Code's agent id (equals the hook payload's `agent_id`). hookd replaces `agent_name` with the roster's name for `(session_id, agent_id)`; the posted name is the fallback. With neither, the answer is `200 {"status":"skipped","reason":"agent not resolved"}` and nothing is written (the mod retries). |
+| `context_breakdown` | JSON object, at most 8 KiB, stored verbatim in `context_breakdown_json`. A breakdown that is not an object, is too large, or (for `source:"transcript"`) does not itself carry `source:"transcript"`, or is an `engine` breakdown for an `agent_id`-resolved or explicitly named row (engine breakdowns belong to top-level agents: the lead, and a pane teammate whose lead-shaped report is re-attributed to it), is dropped, never a 400: the totals are stored and the answer is `200 {"status":"ok","breakdown":"dropped_invalid"|"dropped_too_large"|"dropped_source_mismatch"|"dropped_engine_not_lead"}`. The collector treats a pane-backend row (roster `backend`) like a lead (engine breakdown kept, transcript children attached); an engine breakdown on any other non-lead row is replaceable by its transcript envelope, and a `source:"transcript"` post replaces it likewise. |
+
+Two producers write `context_breakdown_json`; the `source` inside it names
+which. The engine breakdown is posted by the mod for the lead only:
+
+```json
+{"source":"engine","measured_at":"2026-11-22T15:38:21.000Z","window":1000000,
+ "total_tokens":44833,"autocompact_threshold":967000,
+ "categories":[{"name":"system_prompt","tokens":5279,"kind":"used"},
+               {"name":"mcp_tools_deferred","tokens":9762,"kind":"deferred"},
+               {"name":"autocompact_buffer","tokens":33000,"kind":"buffer"},
+               {"name":"free","tokens":922167,"kind":"free"}]}
+```
+
+`autocompact_threshold` appears only when the engine reports one. Category
+names are snake_case of the engine's row names (`free` is fixed from `kind`);
+unknown names are kept, never rejected. `kind` is `used`, `free`, `buffer` or
+`deferred`; consumers branch on `kind`, not name. Deferred categories are not
+counted in the total or in the window percentages. `source` is the breakdown's
+own provenance: `engine` is exact, `transcript` an estimate, and a consumer labels
+it from this field, not from `context_source`, which names only the last writer
+(a statusLine post right after a mod post leaves the breakdown intact but changes
+`context_source`). The breakdown is carried forward by the health-collector and
+is returned by the health snapshot (`/health/api/agents/<id>`,
+`health_getAgentSnapshot`) as `context_breakdown`, omitted when empty; the list
+endpoint omits it by design. Since Phase 2 any agent's snapshot can carry one,
+not only the lead's.
+
+### 14.1 Transcript breakdown (`source:"transcript"`)
+
+Claude Code 2.1.300 and later write the exact API request into every transcript
+(`api-request`, `api-request-shape`, `api-request-blob` rows). `internal/transcript`
+rebuilds each request, counts characters per category, and a per-agent calibrator
+(fixed per-category chars/token priors plus an online scale fitted to that agent's
+own exact usage) converts them to tokens. The result is an **estimate** anchored
+to exact figures. Envelope:
+
+```json
+{"source":"transcript","method":"transcript-v1",
+ "measured_at":"2026-11-22T20:00:00.123456789Z","window":200000,
+ "total_tokens":58120,"total_basis":"usage","chars_per_token":2.61,
+ "accuracy_pct":1.4,"cc_version":"2.1.320",
+ "categories":[{"name":"tool_results","tokens":21004,"kind":"used"},
+               {"name":"system_prompt","tokens":9120,"kind":"used"},
+               {"name":"free","tokens":141880,"kind":"free"}]}
+```
+
+- `total_tokens` is the request's exact input + cache read + cache creation
+  (`total_basis` `usage`), or a fresher mod/statusline total the categories were
+  scaled to (`mod`). Used categories sum exactly to it (largest-remainder
+  rounding); `free` is `window - total_tokens`, floored at 0.
+- Category names (fixed set, zero-token ones omitted): `system_prompt`,
+  `builtin_tools`, `mcp_tools`, `memory_reminders`, `injected_system`,
+  `user_input`, `assistant_text`, `thinking`, `tool_calls`, `tool_results`,
+  `tool_additions`, `images`, `other`. No per-tool lists. Thinking is measured
+  from the signature length and is low confidence.
+- `accuracy_pct` is the mean absolute error of the unscaled one-step-ahead
+  estimate against exact usage over the last 20 requests; omitted below 3
+  samples. All timestamps are RFC3339Nano UTC.
+- Gate: only `2.1.x` with patch >= 300, with the expected row shapes and chain
+  integrity (unresolved messages above 5% of the chain make a sample untrusted).
+  Divergence (mean error above 15% over at least 5 samples) also stops writes.
+  When any check fails nothing new is written and the stored breakdown ages: its
+  `measured_at` shows the staleness. A breakdown is never actively stripped.
+
+**Images and documents.** `images` (and base64 PDFs, in `other`) are costed in
+tokens directly, never through chars/token, and kept out of the calibrator's fit
+(`src/internal/transcript/breakdown_image.go`). An image costs
+`ceil(w/28) * ceil(h/28)` visual tokens after the API's resize-to-fit (largest
+aspect-preserving size within the tier's edge and token limits), per the vision
+docs' resolution tiers: Claude 4.7 and later 2,576 px / 4,784 tokens, other models
+1,568 px / 1,568, chosen from the request's model id (version parsed after
+`claude-`, so Bedrock/Vertex ids work; unparseable -> standard). Width and height
+come from the image header only (PNG, JPEG, GIF, WebP); an unreadable header, a
+zero or > 2^20 px dimension, or a URL/file source costs the tier maximum. Images
+inside a `tool_result` count here, not in `tool_results`. A base64 PDF costs
+pages x (1,568 + 2,250), pages = max(uncompressed page objects, largest `/Count`
+up to 10,000), at least 1. Sources:
+platform.claude.com/docs/en/build-with-claude/vision ("Resolution and token
+cost") and .../pdf-support.
+
+**Who gets what.**
+
+| Row | Breakdown |
+|-----|-----------|
+| Lead with a mod (interactive) | The engine breakdown, exact, untouched, except its `messages` category gains `children`, `children_source:"transcript"` and `children_measured_at`. |
+| Lead without an engine breakdown (`claude -p`, mod inert) | A full transcript envelope. A later engine breakdown replaces it; a transcript one never replaces an engine one. |
+| Subagent, in-process teammate, pane teammate (hub) | A transcript envelope from the health-collector. |
+| Any agent on a remote | A transcript envelope posted by the remote `token-scraper.py` as `/context` `source:"transcript"`, stored with `context_source` `scraper`. |
+
+`children` (on the engine `messages` row only) use the message-level names
+(`memory_reminders`, `injected_system`, `user_input`, `assistant_text`,
+`thinking`, `tool_calls`, `tool_results`, `tool_additions`, `images`, `other`),
+are estimated from the transcript and scaled to sum exactly to the engine's
+`messages.tokens`. Each new engine (mod) post replaces the whole breakdown, so
+hookd carries the stored children onto it, rescaled to the new `messages.tokens`
+and keeping their original `children_measured_at` (they stay that estimate), but
+only while they are at most 120 s old; older children are dropped with the
+replaced envelope until the next collector tick or scraper post. The carry is one
+compare-and-set on the stored breakdown, retried once, then the plain write. They are display-only: consumers must not add them to any
+total or percentage base. Every other part of the engine envelope, unknown keys
+included, is preserved.
+
+**Precedence and write discipline.**
+
+- A fresh (< 60 s) stored `mod` or `statusline` report keeps window/used/fill,
+  `context_source` and `context_reported_at`; a transcript post never overwrites
+  them, otherwise it writes totals with `context_source` `scraper`. A stored
+  `scraper` report does not block a transcript post: a newer scraper post
+  overwrites an older one. Totals are still never shrunk: the window stored is the
+  stored row's reported window (any age), else the session's lead row's reported
+  window, else the posted one, and the envelope's `window`/`free` are rewritten to
+  match. (The collector still treats a `scraper` report as
+  fresh for 150 s when choosing between reported and derived values.)
+- A posted transcript envelope never replaces a stored engine breakdown: hookd
+  attaches `messages` children computed from it instead (nothing to attach when
+  there is no `messages` row). It replaces an absent or transcript breakdown.
+- hookd reads the stored row and writes with a compare-and-set on
+  `context_reported_at` and the stored breakdown, retrying once; a second conflict
+  answers `409 {"error":"report conflict, retry"}` and the scraper retries next
+  poll.
+- Writes are column-scoped (N3): hookd's report columns and the collector's
+  columns are written by disjoint statements, the collector's report-column
+  writes are guarded by the `context_reported_at` it read, its breakdown write by
+  the breakdown's own prior value, and `last_activity_*` never move backwards.
+  A newer hookd write is never reverted by the collector.
+- A lead-shaped post (no `agent_name`, no `agent_id`) from a session with no lead
+  roster row and exactly one pane-backend row (subagent rows ignored) is stored on that teammate's row (N4)
+  instead of creating a `(session, "")` lead row; the first such attribution per
+  session also deletes an earlier `(session, "")` gauge row that has no `roster_id`.
+
+**Rendering.** ctop labels a breakdown from its own `source`, never from
+`context_source`: `[exact] via mod` for `engine`; `[est ±1.4%] via transcript` for
+`transcript` with `accuracy_pct` (`[est]` without it), plus ` · mod total` when
+`total_basis` is `mod`, then the age of `measured_at`. Used rows are bars scaled to
+their share of used context (`used %` printed beside the bar, window share in the last
+column); `free` and `autocompact_buffer` are scaled to the window. `children` render
+beneath `messages` as `~ name ~tokens` rows with half-height bars, never counted in
+any total, and an `~ split est. via transcript` note on the parent. The snapshot's
+`tool_counts_scope` (`"agent"`, or absent, for this session's own counts from its
+transcript; `"host"` for the host-wide Prometheus fallback) selects the tool table's
+`this session` / `host-wide · since hookd start` label.
+`health_getAgentSnapshot` passes the breakdown and the scope through verbatim.

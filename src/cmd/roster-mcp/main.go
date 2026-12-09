@@ -99,6 +99,10 @@ func main() {
 			respond(req.ID, map[string]interface{}{"tools": mcproster.ToolDefs})
 
 		case "tools/call":
+			if callErr := mcproster.CheckStdioIdentity(req.Params); callErr != nil {
+				respondError(req.ID, callErr.Code, callErr.Message)
+				continue
+			}
 			result, callErr := mcproster.HandleToolCall(s, req.Params)
 			if callErr != nil {
 				respondError(req.ID, callErr.Code, callErr.Message)

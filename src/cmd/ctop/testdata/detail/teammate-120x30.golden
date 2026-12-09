@@ -1,0 +1,30 @@
+ agent     @tx2                         model     haiku-5-5                    liveness  ◌ idle                         
+ relation  teammate                     runtime   claude_code                  pressure  ok                             
+ roster    tx2-roster-id-0000-1111-22…  host      chunk                        collector fresh                          
+ session   70ed6005-306b-4c11-9d22-11…  parent    06a8f6be-8a46-4b3d-8e11-aa…  cost      $0.06                          
+ tokens    6 in · 973 out               tools     2 calls                      team      #transcriber                   
+ focus     —                                                                                                            
+ status    working                                                                                                      
+ context   ████████████▏░░░░░░░░░░░░░░░░░░░░░░░░░░░   30.2%   60.4k / 200k   140k free   via mod · 3s ago               
+                                                                                                                        
+ CONTEXT BREAKDOWN  [est ±0.7%] via transcript · mod total · 30s ago   TOOL CALLS  host-wide · since hookd start        
+ category             tokens    used  share of used          window    Bash                           1  ████░░░░    50%
+ tool_results         21,004   34.8%  ███████▎░░░░░░░░░░░░░   10.5%    Read                           1  ████░░░░    50%
+ system_prompt         9,120   15.1%  ███▏░░░░░░░░░░░░░░░░░    4.6%    total                          2                 
+ builtin_tools         8,800   14.6%  ███░░░░░░░░░░░░░░░░░░    4.4%                                                     
+ assistant_text        6,400   10.6%  ██▎░░░░░░░░░░░░░░░░░░    3.2%                                                     
+ user_input            5,200    8.6%  █▊░░░░░░░░░░░░░░░░░░░    2.6%                                                     
+ thinking              4,100    6.8%  █▍░░░░░░░░░░░░░░░░░░░    2.1%                                                     
+ tool_calls            3,900    6.5%  █▍░░░░░░░░░░░░░░░░░░░    1.9%                                                     
+ memory_reminders      1,876    3.1%  ▋░░░░░░░░░░░░░░░░░░░░    0.9%                                                     
+ ──────────────────────────────────────────────────────────────────                                                     
+ free                139,600          ██████████████▋░░░░░░   69.8%                                                     
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        

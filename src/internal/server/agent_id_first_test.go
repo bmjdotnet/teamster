@@ -134,6 +134,9 @@ func waitHealAttempts(t *testing.T, s *Server, key string, want int) {
 }
 
 func TestAgentIDFirst_SelfHealOnToolEventsBounded(t *testing.T) {
+	oldMisses := selfHealMaxSidecarMisses
+	selfHealMaxSidecarMisses = 0
+	t.Cleanup(func() { selfHealMaxSidecarMisses = oldMisses })
 	old := selfHealMinSpacing
 	selfHealMinSpacing = 0
 	t.Cleanup(func() { selfHealMinSpacing = old })

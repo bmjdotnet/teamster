@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/bmjdotnet/teamster/internal/store"
 )
 
 // compositionJSON is the wire shape written to gauge.GaugeRow.CompositionJSON.
@@ -280,58 +282,36 @@ func round3(f float64) float64 {
 	return math.Round(f*1000) / 1000
 }
 
-// findTranscriptPath locates the on-disk transcript for a (sessionID,
-// agentName) pair, or an error if none is found locally — the correct,
-// silent outcome for a remote session (transcript lives on a different
-// host), a Codex session (lives under ~/.codex/sessions, different glob
-// entirely, never matched here), or a session whose transcript has been
-// cleaned up.
+// findTranscriptPath locates the on-disk transcript for one roster agent, or
+// an error if none is found locally: the correct, silent outcome for a remote
+// session (transcript on another host), a Codex session (under ~/.codex), or
+// a cleaned-up transcript. It works only from the roster's resolved record,
+// never from sidecars or names:
 //
-// agentName == "" is the lead: its transcript is exactly
-// ~/.claude/projects/<project>/<sessionID>.jsonl. A non-empty agentName is a
-// teammate — on hub/Linux, teammates share the LEAD's session_id (see
-// teamster-context-bug.md), so sessionID here is the lead's id and the
-// teammate's own transcript is a sibling under
-// <sessionID's dir>/subagents/agent-*.jsonl. Matching is done via each
-// candidate's sibling .meta.json "agentType" field (same mechanism
-// cmd/token-scraper's agentNameFor uses) rather than constructing a filename
-// from agentName — that's an internal naming convention this package
-// shouldn't depend on staying stable.
-func findTranscriptPath(sessionID, agentName string) (string, error) {
+//   - the lead (agentName "") and a pane teammate (backend "pane") each own a
+//     top-level ~/.claude/projects/<project>/<sessionID>.jsonl;
+//   - every other agent's transcript is <sessionID>/subagents/agent-<agentID>.jsonl,
+//     where agentID is the roster's agent_id (Claude Code names the file by it).
+//
+// A non-lead row without an agent_id has no locatable transcript.
+func findTranscriptPath(sessionID, agentName, agentID, backend string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
+	projects := filepath.Join(home, ".claude", "projects", "*")
 
-	if agentName == "" {
-		matches, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", sessionID+".jsonl"))
+	if agentName == "" || backend == store.BackendPane {
+		matches, _ := filepath.Glob(filepath.Join(projects, sessionID+".jsonl"))
 		if len(matches) == 0 {
 			return "", fmt.Errorf("no transcript found for session %s", sessionID)
 		}
 		return newestFile(matches), nil
 	}
-
-	wantType := strings.TrimPrefix(agentName, "@")
-	pattern := filepath.Join(home, ".claude", "projects", "*", sessionID, "subagents", "agent-*.jsonl")
-	candidates, _ := filepath.Glob(pattern)
-
-	var matches []string
-	for _, c := range candidates {
-		metaPath := strings.TrimSuffix(c, ".jsonl") + ".meta.json"
-		data, err := os.ReadFile(metaPath)
-		if err != nil {
-			continue
-		}
-		var meta struct {
-			AgentType string `json:"agentType"`
-		}
-		if json.Unmarshal(data, &meta) != nil {
-			continue
-		}
-		if meta.AgentType == wantType {
-			matches = append(matches, c)
-		}
+	if agentID == "" || strings.ContainsAny(agentID, `/\*?[`) {
+		return "", fmt.Errorf("no agent_id on the roster row for session %s agent %s", sessionID, agentName)
 	}
+	matches, _ := filepath.Glob(filepath.Join(projects, sessionID, "subagents", "agent-"+agentID+".jsonl"))
 	if len(matches) == 0 {
 		return "", fmt.Errorf("no subagent transcript found for session %s agent %s", sessionID, agentName)
 	}
@@ -367,8 +347,8 @@ func newCompositionTracker() *compositionTracker {
 
 // Update walks new transcript bytes for (sessionID, agentName) and returns
 // the current composition_json string, or nil if no transcript is available
-// or there's nothing to report yet.
-func (t *compositionTracker) Update(sessionID, agentName string) *string {
+// or there's nothing to report yet. agentID and backend are the roster row's.
+func (t *compositionTracker) Update(sessionID, agentName, agentID, backend string) *string {
 	key := sessionID + "|" + agentName
 	st, ok := t.states[key]
 	if !ok {
@@ -377,7 +357,7 @@ func (t *compositionTracker) Update(sessionID, agentName string) *string {
 	}
 
 	if st.transcriptPath == "" {
-		path, err := findTranscriptPath(sessionID, agentName)
+		path, err := findTranscriptPath(sessionID, agentName, agentID, backend)
 		if err != nil {
 			return nil
 		}

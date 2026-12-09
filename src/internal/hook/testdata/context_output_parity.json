@@ -1,0 +1,38 @@
+[
+  {
+    "name": "mailbox content note",
+    "event": "PreToolUse",
+    "context": "Your SendMessage to @store carried content. Prefer mailbox_queue(to=\"store\", body=...) and then SendMessage only the poke it returns. @store may be mid-turn and won't see a peer-to-peer message until its turn ends, and stacked messages clog its context; mail waits in its mailbox and arrives in order at its next check-in.",
+    "want": "{\"hookSpecificOutput\":{\"additionalContext\":\"Your SendMessage to @store carried content. Prefer mailbox_queue(to=\\\"store\\\", body=...) and then SendMessage only the poke it returns. @store may be mid-turn and won't see a peer-to-peer message until its turn ends, and stacked messages clog its context; mail waits in its mailbox and arrives in order at its next check-in.\",\"hookEventName\":\"PreToolUse\"}}"
+  },
+  {
+    "name": "combined nudges with em dash",
+    "event": "PreToolUse",
+    "context": "no WMS task — orphan dispatch\n\n@store already has an unread poke; it will see all queued mail at its next mailbox_checkin. No need to poke again.",
+    "want": "{\"hookSpecificOutput\":{\"additionalContext\":\"no WMS task — orphan dispatch\\n\\n@store already has an unread poke; it will see all queued mail at its next mailbox_checkin. No need to poke again.\",\"hookEventName\":\"PreToolUse\"}}"
+  },
+  {
+    "name": "html-sensitive and separators",
+    "event": "PreToolUse",
+    "context": "a\u003cb \u0026\u0026 c\u003ed\u2028line\u2029para",
+    "want": "{\"hookSpecificOutput\":{\"additionalContext\":\"a\\u003cb \\u0026\\u0026 c\\u003ed\\u2028line\\u2029para\",\"hookEventName\":\"PreToolUse\"}}"
+  },
+  {
+    "name": "control characters",
+    "event": "PreToolUse",
+    "context": "tab\there\rcr\bbs\fff\u0001onedel\\back\"quote",
+    "want": "{\"hookSpecificOutput\":{\"additionalContext\":\"tab\\there\\rcr\\bbs\\fff\\u0001onedel\\\\back\\\"quote\",\"hookEventName\":\"PreToolUse\"}}"
+  },
+  {
+    "name": "non-BMP",
+    "event": "PreToolUse",
+    "context": "rocket 🚀 ok",
+    "want": "{\"hookSpecificOutput\":{\"additionalContext\":\"rocket 🚀 ok\",\"hookEventName\":\"PreToolUse\"}}"
+  },
+  {
+    "name": "user prompt submit",
+    "event": "UserPromptSubmit",
+    "context": "Before starting work this turn, call reportActivity(type, message) and setOverallIntent(message) if not already set. Types: thought, reading, writing, executing, planning, reviewing. Keep messages under 8 words, imperative: 'inspect host health', 'fix auth bug'. Call completeActivity(message) when you finish a task or turn's objective. If working on a WMS-tracked entity and you haven't called wms_setFocus yet this session, do so now — it's the cost-bearing focus (reportActivity is cosmetic only).\n\nWhen dispatching parallel work, spawn named teammates, giving each a `name` for addressability drawn from the code or component it owns, not a role. Route follow-up work by affinity: prefer an existing idle teammate that already holds the context, and spawn a new one only when none does. Content for a teammate goes in `mailbox_queue(to, body)`; SendMessage to a teammate carries only the poke that `mailbox_queue` returns, never content. Teammates message each other the same way, and the lead monitors but does not relay. Idle teammates keep their context and resume when poked, on their next turn, not instantly. Keep all teammates alive until the human operator reviews and accepts the work. Verify autonomously: build, test and exercise the result before presenting it as done.\n\nNo Teamster session is active. Run /teamster:start to set up WMS tracking and the dispatch protocol before starting work.",
+    "want": "{\"hookSpecificOutput\":{\"additionalContext\":\"Before starting work this turn, call reportActivity(type, message) and setOverallIntent(message) if not already set. Types: thought, reading, writing, executing, planning, reviewing. Keep messages under 8 words, imperative: 'inspect host health', 'fix auth bug'. Call completeActivity(message) when you finish a task or turn's objective. If working on a WMS-tracked entity and you haven't called wms_setFocus yet this session, do so now — it's the cost-bearing focus (reportActivity is cosmetic only).\\n\\nWhen dispatching parallel work, spawn named teammates, giving each a `name` for addressability drawn from the code or component it owns, not a role. Route follow-up work by affinity: prefer an existing idle teammate that already holds the context, and spawn a new one only when none does. Content for a teammate goes in `mailbox_queue(to, body)`; SendMessage to a teammate carries only the poke that `mailbox_queue` returns, never content. Teammates message each other the same way, and the lead monitors but does not relay. Idle teammates keep their context and resume when poked, on their next turn, not instantly. Keep all teammates alive until the human operator reviews and accepts the work. Verify autonomously: build, test and exercise the result before presenting it as done.\\n\\nNo Teamster session is active. Run /teamster:start to set up WMS tracking and the dispatch protocol before starting work.\",\"hookEventName\":\"UserPromptSubmit\"}}"
+  }
+]

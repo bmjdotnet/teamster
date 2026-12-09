@@ -85,6 +85,7 @@ func startTail(f *os.File, path string, startOffset int64, sessionFilter string)
 			if err := json.Unmarshal([]byte(line), &r); err != nil {
 				continue
 			}
+			r = render.SanitizeRecord(r)
 			if sessionFilter != "" && !strings.HasPrefix(r.Session, sessionFilter) {
 				continue
 			}
@@ -605,6 +606,7 @@ func findTeamBindings(f *os.File, wantSessions map[string]bool, scanLimit int) m
 			if err := json.Unmarshal([]byte(line), &r); err != nil {
 				continue
 			}
+			r = render.SanitizeRecord(r)
 			if !wantSessions[r.Session] || found[r.Session] {
 				continue
 			}
@@ -668,6 +670,7 @@ func collectHistory(f *os.File, n int, sessionFilter string) ([]render.Record, e
 			if err := json.Unmarshal([]byte(line), &r); err != nil {
 				continue
 			}
+			r = render.SanitizeRecord(r)
 			if sessionFilter != "" && !strings.HasPrefix(r.Session, sessionFilter) {
 				continue
 			}
@@ -686,6 +689,7 @@ func collectHistory(f *os.File, n int, sessionFilter string) ([]render.Record, e
 		if line != "" {
 			var r render.Record
 			if err := json.Unmarshal([]byte(line), &r); err == nil {
+				r = render.SanitizeRecord(r)
 				if sessionFilter == "" || strings.HasPrefix(r.Session, sessionFilter) {
 					if render.IsDisplayable(r) {
 						collected = append(collected, r)
@@ -773,6 +777,7 @@ func runPureTail(logPath string, excludeTags map[string]bool, sessionFilter stri
 		if err := json.Unmarshal([]byte(line), &r); err != nil {
 			continue
 		}
+		r = render.SanitizeRecord(r)
 		if sessionFilter != "" && !strings.HasPrefix(r.Session, sessionFilter) {
 			continue
 		}

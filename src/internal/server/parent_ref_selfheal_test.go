@@ -316,6 +316,9 @@ func TestSelfHealParentRef_NeverOverwritesKnownParentRef(t *testing.T) {
 // attempt, so this is also the "never touched on failure" counterpart to
 // TestSelfHealParentRef_CorrectsNilOnReadableSidecar's "changes on success."
 func TestSelfHealParentRef_BoundedAttempts(t *testing.T) {
+	oldMisses := selfHealMaxSidecarMisses
+	selfHealMaxSidecarMisses = 0
+	t.Cleanup(func() { selfHealMaxSidecarMisses = oldMisses })
 	s := newModelCaptureTestServer(t)
 	ctx := context.Background()
 

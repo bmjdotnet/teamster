@@ -8,16 +8,21 @@
 //
 // R2 exception E2: this collector reads token_ledger directly via *sql.DB
 // rather than through the store interface — a recorded cross-concern read,
-// not an untracked one.
+// not an untracked one. R2 exception E3 is the same class: the gauge sweep
+// (agenthealth/gauge/mysql SweepOffline) joins agent_health_gauge to the
+// store concern's sessions table so a row is never swept while its session
+// is open.
 package main
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,9 +35,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/bmjdotnet/teamster/internal/agenthealth/breakdown"
 	"github.com/bmjdotnet/teamster/internal/agenthealth/gauge"
 	gaugemysql "github.com/bmjdotnet/teamster/internal/agenthealth/gauge/mysql"
 	"github.com/bmjdotnet/teamster/internal/agenthealth/notify"
+	"github.com/bmjdotnet/teamster/internal/agenthealth/pane"
 	"github.com/bmjdotnet/teamster/internal/config"
 	"github.com/bmjdotnet/teamster/internal/logging"
 	"github.com/bmjdotnet/teamster/internal/pricing"
@@ -49,7 +56,21 @@ const defaultInterval = 15 * time.Second
 // refreshInterval: an agent whose statusLine stops reporting (disabled
 // mid-session, or the process exited) reverts to the heuristic instead of
 // serving a frozen value forever.
-const statuslineStaleAfter = 60 * time.Second
+const statuslineStaleAfter = gauge.ReportFreshFor
+
+// derivedRowRetention is the age of a roster or gauge row's last write
+// (updated_at) past which the row is deleted, once its session is closed or
+// gone. It is measured from the row's last write, not from the end of its
+// session: updated_at freezes when the session stops producing events, the same
+// moment last_seen does, and the reaper only closes the session GCStaleHours
+// later. The grace a row gets after closure is therefore
+// max(0, derivedRowRetention - GCStaleHours): zero whenever GCStaleHours is at
+// least derivedRowRetention, as with the defaults (both 2h), so the row goes on
+// the next sweep tick. It is the one retention window for every derived row;
+// the liveness of a session itself is owned by sessions.status/last_seen and
+// the reaper, never by these rows. See semantic-conventions "Liveness clock"
+// (the retention window and the reaper threshold are not yet decoupled).
+const derivedRowRetention = 2 * time.Hour
 
 func main() { os.Exit(run()) }
 
@@ -72,7 +93,7 @@ func run() int {
 
 	var metricsAddr string
 	fs := flag.NewFlagSet("health-collector", flag.ContinueOnError)
-	fs.StringVar(&metricsAddr, "metrics-addr", "", "address for /metrics (e.g. :9126); empty = disabled")
+	fs.StringVar(&metricsAddr, "metrics-addr", "", "address for /metrics (the installer passes the port from teamster.yaml health-collector.metrics_port; default 9126); empty = disabled")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return 2
 	}
@@ -100,13 +121,15 @@ func run() int {
 	if metricsAddr != "" {
 		reg := prometheus.NewRegistry()
 		reg.MustRegister(newPricingCollector(resolver))
-		go func() {
-			mux := http.NewServeMux()
-			mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-			if err := http.ListenAndServe(metricsAddr, mux); err != nil {
-				slog.Error("metrics listener failed", "addr", metricsAddr, "err", err)
-			}
-		}()
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+		// A port clash disables /metrics only: the collector's real job (the
+		// gauge) never depends on it, so it is a one-time WARN, not an ERROR.
+		if err := serveMetrics(metricsAddr, mux); err != nil {
+			slog.Warn("metrics listener disabled: cannot bind; the collector keeps running without /metrics "+
+				"(set health-collector.metrics_port in teamster.yaml to a free port and re-install, or pass --metrics-addr)",
+				"addr", metricsAddr, "err", err)
+		}
 	}
 
 	drvDSN, err := toDriverDSN(cfg.StoreDSN.Raw)
@@ -206,23 +229,18 @@ func collectLoop(ctx context.Context, st store.Store, resolver *pricing.Resolver
 			collectTick(ctx, st, resolver, gs, engine, compTracker, teammateTracker, prom, promWarned, host, highWater, prevContext, costTotals, tokensInTotals, tokensOutTotals, rosterIDs, teamNames, agentIDs)
 
 			// Throttled to once per 1min, independent of the (much shorter)
-			// poll interval — a closed session gets no further token_ledger
-			// rows, so the collector never Upserts it again and its
-			// updated_at simply stops advancing. That's what lets a 2h
-			// cutoff naturally age it out here without any explicit
-			// "session closed" signal.
+			// poll interval. Retention only: neither sweep deletes a row
+			// whose session is not closed.
 			if time.Since(lastSweep) > time.Minute {
-				cutoff := time.Now().Add(-2 * time.Hour)
+				cutoff := time.Now().Add(-derivedRowRetention)
 				if n, err := gs.SweepOffline(ctx, cutoff); err != nil {
 					slog.Warn("gauge sweep", "error", err)
 				} else if n > 0 {
 					slog.Info("swept offline gauge rows", "deleted", n)
 				}
-				// Same cutoff, same rationale: a roster entry's updated_at
-				// stops advancing once its session stops producing hook
-				// events (UpsertRosterEntry is called on every one), so this
-				// naturally ages a dead session's roster entry out in
-				// lockstep with its gauge row.
+				// Same retention for the roster row: it is derived from the same
+				// session, so both sweeps spare any row whose session is not
+				// closed (GitHub #43) and age out the rest on a shared window.
 				if n, err := st.SweepStaleRoster(ctx, cutoff); err != nil {
 					slog.Warn("roster sweep", "error", err)
 				} else if n > 0 {
@@ -279,7 +297,7 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 			continue
 		}
 		existing, found, err := gs.Get(ctx, gauge.GaugeKey{Host: gaugeHostFor(sk, host), SessionID: sk.SessionID, AgentName: ""})
-		if err == nil && found && existing.ContextSource == gauge.ContextSourceStatusline && existing.ContextWindowTokens > 0 {
+		if err == nil && found && isReportedSource(existing.ContextSource) && existing.ContextWindowTokens > 0 {
 			leadWindows[sk.SessionID] = existing.ContextWindowTokens
 			leadModels[sk.SessionID] = existing.Model
 		}
@@ -326,11 +344,32 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 			entry, haveEntry = e, true
 		}
 		if haveEntry {
-			if _, haveTeam := teamNames[k]; !haveTeam {
-				teamNames[k] = entry.TeamName
-			}
+			// Always track the roster's current value: registerPeer can name or
+			// rename the team after the first tick, and a first-write-wins cache
+			// would pin the gauge row to the earlier (often blank) name.
+			teamNames[k] = entry.TeamName
 			if entry.AgentID != "" && entry.AgentID != agentIDs[k] {
 				agentIDs[k] = entry.AgentID
+			}
+		}
+
+		// Walk the agent's transcript BEFORE reading the gauge row: the walk
+		// does not depend on it, and doing it inside the Get->Upsert window
+		// would widen the race the compare-and-set has to lose. Every tick,
+		// even when a fresh report wins the occupancy fields, because the same
+		// cursor feeds the breakdown. The lead's own transcript feeds only the
+		// breakdown (occupancy for the lead stays mod/statusline).
+		var walked teammateContextResult
+		// Codex agents have no Claude transcript. The roster runtime may be
+		// blank, so the tracker also remembers agents whose ledger rows were
+		// Codex (below); the first pass for an unmarked one is a harmless
+		// failed, back-off-cached lookup.
+		if entry.Runtime != store.RateRuntimeCodex && !teammateTracker.IsCodex(sk.SessionID, sk.AgentName) {
+			if sk.AgentName == "" {
+				teammateTracker.Update(sk.SessionID, "", "", store.BackendLead, "", 0, false)
+			} else {
+				leadWindow, leadWindowOK := leadWindows[sk.SessionID]
+				walked = teammateTracker.Update(sk.SessionID, sk.AgentName, agentIDs[k], entry.Backend, leadModels[sk.SessionID], leadWindow, leadWindowOK)
 			}
 		}
 
@@ -365,18 +404,22 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 			// hasn't billed any tokens for this session). A gauge row may
 			// already exist here — created by StatusLine's POST /context
 			// (handleContextReport) before this collector's first pass ever
-			// runs — but with an empty model, since only a subagentStatusLine
-			// report ever carries one. Backfill just the model field from the
+			// runs — but with an empty model, since only a per-agent report
+			// (the mod, or the fallback subagentStatusLine) ever carries one. Backfill just the model field from the
 			// sessions table (now populated at hook registration — see
 			// internal/server/server.go's dispatchObservability) so the
 			// health API doesn't have to wait for token_ledger before
 			// reporting a model. Read-modify-write on the existing row only:
 			// there's no token_ledger data to recompute anything else from.
+			refreshIdleBreakdown(ctx, gs, teammateTracker, sk, gaugeHostFor(sk, host), entry.Backend, existing, existingFound)
 			backfillModelFromSession(ctx, st, gs, gaugeHostFor(sk, host), sk.SessionID, sk.AgentName)
 			continue
 		}
 
 		latest := rows[len(rows)-1]
+		if latest.Runtime == store.RateRuntimeCodex {
+			teammateTracker.MarkCodex(sk.SessionID, sk.AgentName)
+		}
 
 		var deltaIn, deltaOut int64
 		for _, r := range rows {
@@ -391,6 +434,7 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 		var fillPct float64
 		var contextSource string
 		var sessionTotalCost float64
+		var reportedModel string
 		if latest.Runtime == store.RateRuntimeCodex {
 			window, contextUsed, longCtx, fillPct, contextSource = chooseCodexContext(existing, existingFound)
 			sessionTotalCost = existing.SessionTotalCostUSD
@@ -423,11 +467,16 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 			}
 		} else {
 			leadWindow, leadWindowOK := leadWindows[sk.SessionID]
-			result := teammateTracker.Update(sk.SessionID, sk.AgentName, agentIDs[k], leadModels[sk.SessionID], leadWindow, leadWindowOK)
-			if result.Source == gauge.ContextSourceUnavailable {
-				result = teammateContextFromLedger(latest.Model, latest.TotalInput, leadModels[sk.SessionID], leadWindow, leadWindowOK)
+			result := walked
+			if freshReport(existing, existingFound, time.Now()) {
+				window, contextUsed, longCtx, fillPct, contextSource = existing.ContextWindowTokens, existing.ContextTokensUsed, existing.LongContextActive, existing.ContextFillPct, existing.ContextSource
+				reportedModel = existing.Model
+			} else {
+				if result.Source == gauge.ContextSourceUnavailable {
+					result = teammateContextFromLedger(latest.Model, latest.TotalInput, leadModels[sk.SessionID], leadWindow, leadWindowOK)
+				}
+				window, contextUsed, longCtx, fillPct, contextSource = result.Window, result.Used, result.LongCtx, result.FillPct, result.Source
 			}
-			window, contextUsed, longCtx, fillPct, contextSource = result.Window, result.Used, result.LongCtx, result.FillPct, result.Source
 		}
 		free := window - contextUsed
 		if free < 0 {
@@ -455,7 +504,7 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 			SessionID:             sk.SessionID,
 			AgentName:             sk.AgentName,
 			Runtime:               latest.Runtime,
-			Model:                 latest.Model,
+			Model:                 modelOr(reportedModel, latest.Model),
 			LongContextActive:     longCtx,
 			ContextWindowTokens:   window,
 			ContextTokensUsed:     contextUsed,
@@ -467,6 +516,7 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 			SessionCostUSD:        costUSD,
 			SessionTotalCostUSD:   sessionTotalCost,
 			StatuslineJSON:        existing.StatuslineJSON,
+			ContextBreakdownJSON:  existing.ContextBreakdownJSON,
 			TokensInTotal:         tokensIn,
 			TokensOutTotal:        tokensOut,
 			LastActivityTs:        &lastActivityTs,
@@ -477,13 +527,16 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 			CollectorStatus:       "fresh",
 			UpdatedAt:             now,
 		}
+		if latest.Runtime != store.RateRuntimeCodex {
+			row.ContextBreakdownJSON = chooseBreakdown(teammateTracker, sk, entry.Backend, existing.ContextBreakdownJSON, window, contextUsed, freshScaleTarget(existing, existingFound, time.Now()))
+		}
 		if restored {
 			row.CollectorStatus = gauge.CollectorStatusRestored
 		}
 		if rid, ok := rosterIDs[k]; ok {
 			row.RosterID = &rid
 		}
-		row.CompositionJSON = compTracker.Update(sk.SessionID, sk.AgentName)
+		row.CompositionJSON = compTracker.Update(sk.SessionID, sk.AgentName, agentIDs[k], entry.Backend)
 
 		var freshToolCounts map[string]int64
 		hasFreshToolCounts := false
@@ -493,9 +546,11 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 				hasFreshToolCounts = true
 			}
 		}
-		row.ToolCallCountsJSON, row.ToolCallsTotal = chooseToolCounts(existing, existingFound, freshToolCounts, hasFreshToolCounts)
+		cleanPanePhantom(ctx, st, gs, teammateTracker, sk, gaugeHostFor(sk, host), entry.Backend)
+		localCounts, hasLocalCounts := teammateTracker.ToolCounts(sk.SessionID, sk.AgentName)
+		row.ToolCallCountsJSON, row.ToolCallsTotal, row.ToolCountsScope = chooseToolCountsScoped(existing, existingFound, freshToolCounts, hasFreshToolCounts, localCounts, hasLocalCounts)
 
-		if err := gs.Upsert(ctx, row); err != nil {
+		if err := upsertCollectorRow(ctx, gs, row, gauge.CollectorRead{ReportedAt: existing.ContextReportedAt, Breakdown: existing.ContextBreakdownJSON}); err != nil {
 			slog.Warn("gauge upsert", "session", sk.SessionID, "agent", sk.AgentName, "error", err)
 			continue
 		}
@@ -505,6 +560,137 @@ func collectTick(ctx context.Context, st store.Store, resolver *pricing.Resolver
 		tokensOutTotals[k] = tokensOut
 		highWater[k] = latest.Timestamp
 	}
+	teammateTracker.Evict(time.Now())
+}
+
+// freshScaleTarget reports whether existing holds a fresh report that the
+// transcript categories should be scaled to (total_basis "mod"): a mod or
+// statusline report, which reads the live context. A scraper report is the same
+// transcript's own exact usage, so the envelope anchors to usage instead.
+func freshScaleTarget(existing gauge.GaugeRow, found bool, now time.Time) bool {
+	return freshReport(existing, found, now) &&
+		(existing.ContextSource == gauge.ContextSourceMod || existing.ContextSource == gauge.ContextSourceStatusline)
+}
+
+// chooseBreakdown decides the context_breakdown_json the collector writes for
+// one agent: the stored value carried forward unless the transcript supplies a
+// better one (CONTRACT §3). Lead with an engine breakdown: it keeps every category and
+// only its "messages" row gains transcript children. Otherwise: a transcript
+// envelope, scaled to a fresh mod/statusline total when one exists; a stored
+// breakdown from another source is never replaced. Gate failures write nothing.
+func chooseBreakdown(tr *teammateContextTracker, sk store.SessionKey, backend string, existing string, window, used int64, fresh bool) string {
+	src := breakdown.Source(existing)
+	// Lead-like: the lead, or a pane teammate (its own top-level session, measured
+	// exactly by its own mod), decided by the roster's stored backend, never by
+	// name. Its engine breakdown is kept and only gains transcript children.
+	leadLike := sk.AgentName == "" || backend == store.BackendPane
+	if leadLike && src == breakdown.EngineSource {
+		if out, changed := tr.LeadChildren(sk.SessionID, sk.AgentName, existing); changed {
+			return out
+		}
+		return existing
+	}
+	// Otherwise a full transcript envelope, which replaces only an absent or
+	// transcript-sourced breakdown, or an engine breakdown on a row that can
+	// never legitimately hold one (misrouted or forged; hookd now drops those, so
+	// this heals rows poisoned before that check).
+	// Only with a KNOWN backend: a failed roster lookup (or an entry with no
+	// backend yet) must never cost a row its engine breakdown.
+	healable := !leadLike && backend != "" && src == breakdown.EngineSource
+	if existing != "" && src != transcriptBreakdownSource && !healable {
+		return existing
+	}
+	var scaleTo int64
+	if fresh {
+		scaleTo = used
+	}
+	if out, ok := tr.Breakdown(sk.SessionID, sk.AgentName, window, scaleTo); ok {
+		return out
+	}
+	return existing
+}
+
+const transcriptBreakdownSource = "transcript"
+
+// serveMetrics binds addr synchronously, so a clash is reported to the caller
+// once at startup instead of from a goroutine, then serves h in the background.
+func serveMetrics(addr string, h http.Handler) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if err := http.Serve(ln, h); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Warn("metrics listener stopped", "addr", addr, "err", err)
+		}
+	}()
+	return nil
+}
+
+// cleanPanePhantom removes the lead-shaped (session,"") gauge row left behind by
+// a pane teammate's early reports or an older build, once per session per
+// process: for a pane-backend row whose session has no lead roster row and
+// exactly one pane row (the same predicate hookd uses to re-attribute reports),
+// and only when that row has no roster_id (every real row gets one).
+func cleanPanePhantom(ctx context.Context, st store.Store, gs gauge.GaugeStore, tr *teammateContextTracker, sk store.SessionKey, gaugeHost, backend string) {
+	cl, ok := gs.(gauge.PhantomLeadCleaner)
+	if !ok || backend != store.BackendPane || sk.AgentName == "" || !tr.firstPaneCleanup(sk.SessionID) {
+		return
+	}
+	entries, err := st.ListRosterEntries(ctx, store.RosterFilter{SessionID: sk.SessionID})
+	if err != nil {
+		delete(tr.paneCleaned, sk.SessionID) // retry next tick
+		return
+	}
+	if _, ok := pane.TeammateName(entries); !ok {
+		return
+	}
+	if removed, err := cl.DeletePhantomLead(ctx, gaugeHost, sk.SessionID); err != nil {
+		delete(tr.paneCleaned, sk.SessionID)
+		slog.Warn("remove phantom lead row", "session", sk.SessionID, "error", err)
+	} else if removed {
+		slog.Info("removed phantom lead-shaped row of a pane teammate session", "session", sk.SessionID)
+	}
+}
+
+// refreshIdleBreakdown re-evaluates the breakdown of a known row that had no new
+// token_ledger rows this tick: the transcript may have moved, or the stored
+// breakdown may be one chooseBreakdown replaces (a poisoned engine breakdown on
+// an idle agent), and neither depends on the ledger advancing. It writes only
+// when the chosen breakdown differs from the stored one, through the same
+// guarded collector write.
+func refreshIdleBreakdown(ctx context.Context, gs interface {
+	Upsert(ctx context.Context, row gauge.GaugeRow) error
+}, tr *teammateContextTracker, sk store.SessionKey, gaugeHost, backend string, existing gauge.GaugeRow, found bool) {
+	if !found || existing.Runtime == store.RateRuntimeCodex || tr.IsCodex(sk.SessionID, sk.AgentName) {
+		return
+	}
+	next := chooseBreakdown(tr, sk, backend, existing.ContextBreakdownJSON, existing.ContextWindowTokens, existing.ContextTokensUsed,
+		freshScaleTarget(existing, true, time.Now()))
+	if next == existing.ContextBreakdownJSON {
+		return
+	}
+	row := existing
+	row.ContextBreakdownJSON = next
+	read := gauge.CollectorRead{ReportedAt: existing.ContextReportedAt, Breakdown: existing.ContextBreakdownJSON}
+	if err := upsertCollectorRow(ctx, gs, row, read); err != nil {
+		slog.Warn("idle breakdown refresh", "session", sk.SessionID, "agent", sk.AgentName, "error", err)
+	}
+}
+
+// upsertCollectorRow writes the collector's row so it cannot revert a hookd
+// /context write that landed after the collector read the row (review N3):
+// report-owned columns (context window/used/fill/source, model, statusline and
+// breakdown JSON, context_reported_at) are applied only while the stored
+// context_reported_at still equals read.ReportedAt (the breakdown is guarded on
+// its own prior value, read.Breakdown); the collector-owned columns always apply. Stores without column-scoped writes get the plain Upsert.
+func upsertCollectorRow(ctx context.Context, gs interface {
+	Upsert(ctx context.Context, row gauge.GaugeRow) error
+}, row gauge.GaugeRow, read gauge.CollectorRead) error {
+	if cw, ok := gs.(gauge.ColumnScopedWriter); ok {
+		return cw.UpsertCollector(ctx, row, read)
+	}
+	return gs.Upsert(ctx, row)
 }
 
 // sessionModelReader is the minimal capability backfillModelFromSession
@@ -543,7 +729,11 @@ func backfillModelFromSession(ctx context.Context, st sessionModelReader, gs gau
 		return
 	}
 	existing.Model = sess.Model
-	if err := gs.Upsert(ctx, existing); err != nil {
+	// Column-scoped (review S2): a whole-row Upsert here would revert a /context
+	// report that landed after the Get above, in exactly the seconds after a
+	// spawn when reports and this backfill coincide.
+	read := gauge.CollectorRead{ReportedAt: existing.ContextReportedAt, Breakdown: existing.ContextBreakdownJSON}
+	if err := upsertCollectorRow(ctx, gs, existing, read); err != nil {
 		slog.Warn("backfill gauge model from session", "session", sessionID, "agent", agentName, "error", err)
 	}
 }
@@ -676,12 +866,31 @@ func costForRows(ctx context.Context, resolver *pricing.Resolver, rows []ledgerR
 // authoritative source for the lead now (see context-window-detection.md —
 // a Pro-tier account without usage credits gets 200k even on a model whose
 // name implies 1M, which the old heuristic got wrong). Teammates never reach
-// this fallback — they have no StatusLine signal at all (subagentStatusLine
-// doesn't fire for them) and are resolved entirely by
-// teammateContextTracker (teammate_context.go) instead, landing on
+// this fallback — the main statusLine never fires for them, and unless the
+// mod has reported (a fresh ContextSourceMod row wins, see freshReport) they
+// are resolved by teammateContextTracker (teammate_context.go) instead, landing on
 // gauge.ContextSourceUnavailable rather than this flat default when their
 // own transcript-derived signal isn't available.
 var defaultContextWindow int64 = 1_000_000
+
+// modelOr returns preferred when non-empty, else fallback.
+func modelOr(preferred, fallback string) string {
+	if preferred != "" {
+		return preferred
+	}
+	return fallback
+}
+
+// isReportedSource reports whether a context_source is an authoritative
+// report posted to hookd's /context by Claude Code itself: the statusLine
+// command or the plugin's mod.
+func isReportedSource(source string) bool { return gauge.IsReportedSource(source) }
+
+// freshReport reports whether existing holds an authoritative report younger
+// than statuslineStaleAfter.
+func freshReport(existing gauge.GaugeRow, found bool, now time.Time) bool {
+	return gauge.FreshReport(existing, found, now)
+}
 
 // chooseContextWindow decides the LEAD's context window for one collectTick
 // pass: trust a fresh statusLine-reported window (POST /context,
@@ -698,8 +907,8 @@ var defaultContextWindow int64 = 1_000_000
 // teammates use, giving 1M for all known Claude model classes. Falls back
 // to defaultContextWindow only for unknown/empty models.
 func chooseContextWindow(existing gauge.GaugeRow, existingFound bool, now time.Time, heuristicUsed int64, model string) (window, contextUsed int64, longCtx bool, fillPct float64, source string) {
-	if existingFound && existing.ContextSource == gauge.ContextSourceStatusline && existing.ContextReportedAt != nil && now.Sub(*existing.ContextReportedAt) < statuslineStaleAfter {
-		return existing.ContextWindowTokens, existing.ContextTokensUsed, existing.LongContextActive, existing.ContextFillPct, gauge.ContextSourceStatusline
+	if freshReport(existing, existingFound, now) {
+		return existing.ContextWindowTokens, existing.ContextTokensUsed, existing.LongContextActive, existing.ContextFillPct, existing.ContextSource
 	}
 
 	if w, ok := contextWindowForModel(model); ok {
@@ -750,6 +959,34 @@ func chooseLastActivity(existing gauge.GaugeRow, existingFound bool, ledgerTs ti
 		}
 	}
 	return ts, tool, display
+}
+
+// chooseToolCountsScoped decides the tool counts and their scope for one row:
+// an agent whose own transcript is tailed here gets its exact per-session counts
+// (scope "agent"), independent of every other agent and session; otherwise the
+// Prometheus host+agent_name aggregate (scope "host") when fresh, else the
+// existing row's counts and scope. The scope written is always explicit
+// ("agent" or "host", never ""): a row not rewritten by the v83 backfill
+// (counts carried with scope "") was Prometheus-derived, so it reads as "host".
+func chooseToolCountsScoped(existing gauge.GaugeRow, existingFound bool, fresh map[string]int64, hasFresh bool, local map[string]int64, hasLocal bool) (countsJSON *string, total int64, scope string) {
+	if hasLocal {
+		countsJSON, total = chooseToolCounts(existing, existingFound, local, true)
+		if countsJSON != nil && local != nil {
+			return countsJSON, total, gauge.ToolCountsScopeAgent
+		}
+	}
+	if hasFresh {
+		countsJSON, total = chooseToolCounts(existing, existingFound, fresh, true)
+		return countsJSON, total, gauge.ToolCountsScopeHost
+	}
+	countsJSON, total = chooseToolCounts(existing, existingFound, nil, false)
+	// Never write an empty scope: no local transcript means the counts (if
+	// any) are the host-wide fallback.
+	scope = gauge.ToolCountsScopeHost
+	if existingFound && countsJSON != nil && existing.ToolCountsScope == gauge.ToolCountsScopeAgent {
+		scope = gauge.ToolCountsScopeAgent
+	}
+	return countsJSON, total, scope
 }
 
 // chooseToolCounts decides tool_call_counts_json/tool_calls_total for one

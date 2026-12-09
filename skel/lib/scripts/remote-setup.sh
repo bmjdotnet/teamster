@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs ON THE REMOTE after ~/teamster/ is extracted.
-# Merges settings.json, registers MCPs and plugin, appends CLAUDE.md rules.
+# Runs ON THE REMOTE after the client tree is extracted (default ~/teamster/;
+# --basedir points elsewhere).
+# Merges settings.json, registers MCPs and plugin, refreshes the CLAUDE.md protocol block.
 set -euo pipefail
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -10,6 +11,7 @@ PYTHON3_ARG=""
 CODEX_MODE="auto"
 OTEL_CODEX_PORT=""
 OTEL_ENVIRONMENT=""
+BASEDIR_ARG=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -18,6 +20,7 @@ while [[ $# -gt 0 ]]; do
         --codex-mode)       CODEX_MODE="$2";      shift 2 ;;
         --otel-codex-port)  OTEL_CODEX_PORT="$2"; shift 2 ;;
         --otel-environment) OTEL_ENVIRONMENT="$2"; shift 2 ;;
+        --basedir)          BASEDIR_ARG="$2";     shift 2 ;;
         *)         die "unknown option: $1" ;;
     esac
 done
@@ -33,7 +36,17 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/bin:$HOME/.
 # under launchd's minimal PATH); fall back to whatever is now on PATH.
 PYTHON3="${PYTHON3_ARG:-$(command -v python3 2>/dev/null || echo python3)}"
 
-TEAMSTER_DIR="$HOME/teamster"
+TEAMSTER_DIR="${BASEDIR_ARG:-$HOME/teamster}"
+[[ "$TEAMSTER_DIR" == /* ]] || TEAMSTER_DIR="$PWD/$TEAMSTER_DIR"
+TEAMSTER_DIR="${TEAMSTER_DIR%/}"
+# Scheduled scrapers don't see settings.json's env, so a non-default tree is
+# passed to them explicitly; the default leaves every entry as it was.
+BASEDIR_CRON_ENV=""
+BASEDIR_PLIST_ENV=""
+if [[ "$TEAMSTER_DIR" != "$HOME/teamster" ]]; then
+    BASEDIR_CRON_ENV="TEAMSTER_BASEDIR=$TEAMSTER_DIR "
+    BASEDIR_PLIST_ENV=$'\n        <key>TEAMSTER_BASEDIR</key>\n        <string>'"$TEAMSTER_DIR"'</string>'
+fi
 SETTINGS="$HOME/.claude/settings.json"
 CLAUDE_MD="$HOME/.claude/CLAUDE.md"
 SHORT_HOST="$(hostname -s 2>/dev/null || hostname)"
@@ -43,18 +56,41 @@ echo "==> remote-setup.sh: configuring for hub $SERVER"
 # 1. Merge settings.json
 echo "--> Step 1: Merging ~/.claude/settings.json..."
 mkdir -p "$HOME/.claude"
-"$PYTHON3" - "$SETTINGS" "$SERVER" "$SHORT_HOST" "$TEAMSTER_DIR/lib" <<'PYEOF' \
+"$PYTHON3" - "$SETTINGS" "$SERVER" "$SHORT_HOST" "$TEAMSTER_DIR/lib" "$TEAMSTER_DIR" "$PYTHON3" <<'PYEOF' \
     || die "step 1 failed: settings.json merge script returned nonzero (see output above)"
-import json, sys, os, traceback
+import json, re, subprocess, sys, os, traceback
 
 settings_path = sys.argv[1]
 server        = sys.argv[2]
 short_host    = sys.argv[3]
 lib_dir       = sys.argv[4]
-# Use absolute path so Claude Code can exec the hook without shell ~ expansion
-hook_cmd       = os.path.expanduser("~/teamster/bin/teamster")
-hook_cmd_tilde = "~/teamster/bin/teamster"  # legacy form written by older installs
-hook_entry     = {"matcher": "", "hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}]}
+teamster_dir  = sys.argv[5]
+python_exe    = sys.argv[6] if os.path.isabs(sys.argv[6]) else sys.executable
+hook_py       = os.path.join(teamster_dir, "lib", "hook", "teamster.py")
+hook_cmd_bin  = os.path.join(teamster_dir, "bin", "teamster")
+hook_cmd_tilde = "~/teamster/bin/teamster"  # older installs
+
+# Exec form needs Claude Code >= 2.1.139 (args) and >= 2.1.295 (onFailure). An older
+# build may drop the keys and run the bare interpreter on the event JSON, so below the
+# floor, or when the version cannot be read, the string form is written instead.
+EXEC_FORM_FLOOR = (2, 1, 295)
+
+def claude_version():
+    try:
+        out = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=20)
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", out.stdout + out.stderr)
+        return tuple(int(x) for x in m.groups()) if m else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+cc_version = claude_version()
+use_exec = cc_version is not None and cc_version >= EXEC_FORM_FLOOR
+if use_exec:
+    hook_fields = {"type": "command", "command": python_exe, "args": [hook_py],
+                   "timeout": 10, "onFailure": "continue"}
+else:
+    hook_fields = {"type": "command", "command": hook_cmd_bin, "timeout": 10}
+hook_entry    = {"matcher": "", "hooks": [dict(hook_fields)]}
 
 try:
     if os.path.exists(settings_path):
@@ -70,33 +106,51 @@ except Exception as e:
 # --- hooks ---
 # Keep this event list in sync with hookEventNames in
 # src/cmd/teamster-install/main.go (the hub-local installer's equivalent).
+def _is_ours(h):
+    return (h.get("command") in (hook_cmd_bin, hook_cmd_tilde)
+            or (h.get("args") or [None])[-1:] == [hook_py])
+
 hooks = settings.setdefault("hooks", {})
 for event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop",
               "SubagentStart", "SubagentStop", "TeammateIdle", "TaskCompleted"):
     entries = hooks.setdefault(event, [])
-    # Upgrade tilde-form entries to absolute path in-place (re-run safety).
-    # Also dedup: if absolute form already present, do nothing.
-    has_absolute = False
-    for entry in entries:
+    # Rewrite our first entry to the current form in place (either direction, re-run
+    # safe) and drop any further copies of ours, so the hook never fires twice.
+    found = False
+    for entry in list(entries):
+        kept = []
         for h in entry.get("hooks", []):
-            if h.get("command") == hook_cmd_tilde:
-                h["command"] = hook_cmd  # upgrade in-place
-            if h.get("command") == hook_cmd:
-                has_absolute = True
-    if not has_absolute:
-        entries.append(dict(hook_entry))
+            if _is_ours(h):
+                if found:
+                    continue
+                for k in ("args", "onFailure"):
+                    h.pop(k, None)
+                h.update(hook_fields)
+                found = True
+            kept.append(h)
+        if kept:
+            entry["hooks"] = kept
+        elif "hooks" in entry:
+            entries.remove(entry)
+    if not found:
+        entries.append(json.loads(json.dumps(hook_entry)))
+print("  hooks: %s form (claude %s)" % ("exec" if use_exec else "string",
+      ".".join(map(str, cc_version)) if cc_version else "version unreadable"))
 
-# --- statusLine + subagentStatusLine ---
-# Wire both slots to teamster-statusline.sh, chaining any pre-existing
+# --- statusLine ---
+# Wire the main slot to teamster-statusline.py, chaining any pre-existing
 # command so the operator's own statusLine display is unaffected. Mirrors
 # the hub installer's applyStatusLine() in teamster-install/main.go.
-statusline_bin = os.path.expanduser("~/teamster/lib/scripts/teamster-statusline.sh")
+# subagentStatusLine was removed in Claude Code 2.1.323 and is no longer wired.
+statusline_bin = os.path.join(teamster_dir, "lib", "scripts", "teamster-statusline.py")
 
 def _is_teamster_statusline(cmd):
-    return cmd == statusline_bin or cmd.endswith("/teamster-statusline.sh")
+    # Both names: an install made before the Python port still has the .sh
+    # wired, and it must be recognised as ours (not saved as the operator's
+    # chain command, which would make the new script chain to the old one).
+    return cmd == statusline_bin or cmd.endswith(("/teamster-statusline.py", "/teamster-statusline.sh"))
 
-for slot, chain_var in (("statusLine", "TEAMSTER_STATUSLINE_CHAIN"),
-                        ("subagentStatusLine", "TEAMSTER_SUBAGENT_STATUSLINE_CHAIN")):
+for slot, chain_var in (("statusLine", "TEAMSTER_STATUSLINE_CHAIN"),):
     existing_sl = settings.get(slot, {})
     existing_cmd = existing_sl.get("command", "") if isinstance(existing_sl, dict) else ""
     if existing_cmd and not _is_teamster_statusline(existing_cmd):
@@ -113,11 +167,17 @@ env = settings.setdefault("env", {})
 env["TEAMSTER_HOOK_SERVER_URL"] = f"http://{server}/event"
 env["TEAMSTER_HOST"] = short_host
 env["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] = "1"
+# The hook client resolves its var/ and VERSION from TEAMSTER_BASEDIR; only a
+# non-default tree needs it, and a re-run back to the default clears it.
+if teamster_dir == os.path.join(os.path.expanduser("~"), "teamster"):
+    env.pop("TEAMSTER_BASEDIR", None)
+else:
+    env["TEAMSTER_BASEDIR"] = teamster_dir
 
 # --- permissions ---
 perms = settings.setdefault("permissions", {})
 allow = perms.setdefault("allow", [])
-for pat in ("mcp__activity__*", "mcp__wms__*", "mcp__roster__*", "mcp__health__*"):
+for pat in ("mcp__activity__*", "mcp__wms__*", "mcp__mailbox__*", "mcp__roster__*", "mcp__health__*"):
     if pat not in allow:
         allow.append(pat)
 
@@ -147,6 +207,43 @@ print(f"  TEAMSTER_HOOK_SERVER_URL = http://{server}/event")
 print(f"  TEAMSTER_HOST            = {short_host}")
 PYEOF
 
+# 1b. Hub address and host label for scheduled scrapers and hooks that can't see
+# settings.json's env. Readers prefer explicit env, then this file.
+echo "--> Step 1b: Writing $TEAMSTER_DIR/etc/teamster-remote.json..."
+"$PYTHON3" - "$TEAMSTER_DIR" "$SERVER" "$SHORT_HOST" "$OTEL_CODEX_PORT" <<'PYEOF' \
+    || die "step 1b failed: teamster-remote.json write returned nonzero (see output above)"
+import datetime, json, os, sys, time
+
+teamster_dir, server, short_host, otel_port = sys.argv[1:5]
+doc = {
+    "version": 1,
+    "hub_url": f"http://{server}/event",
+    "host": short_host,
+    "basedir": teamster_dir,
+}
+if otel_port.isdigit() and int(otel_port) > 0:
+    doc["codex_otel_port"] = int(otel_port)
+doc["written_by"] = "remote-setup"
+doc["written_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+path = os.path.join(teamster_dir, "etc", "teamster-remote.json")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+for attempt in range(5):
+    try:
+        os.replace(tmp, path)
+        break
+    except PermissionError:
+        if attempt == 4:
+            os.unlink(tmp)
+            raise
+        time.sleep(0.2)
+print(f"  {path}")
+PYEOF
+
 # 2. Register MCPs (always remove-then-add so a changed --server takes effect)
 echo "--> Step 2: Registering MCPs..."
 claude mcp remove activity 2>/dev/null || true
@@ -168,6 +265,20 @@ claude mcp remove health 2>/dev/null || true
 claude mcp add --transport http --scope user health "http://$SERVER/mcp/health" \
     || die "step 2 failed: could not register health MCP"
 echo "  registered health MCP -> http://$SERVER/mcp/health"
+
+claude mcp remove mailbox 2>/dev/null || true
+claude mcp add --transport http --scope user mailbox "http://$SERVER/mcp/mailbox" \
+    || die "step 2 failed: could not register mailbox MCP"
+echo "  registered mailbox MCP -> http://$SERVER/mcp/mailbox"
+
+# 2b. Claude Code floor for the plugin's hooks/ module. Withholds hooks/ below the
+# floor (before the cache copy below) and records the verdict; never fails the install.
+echo "--> Step 2b: Checking Claude Code version against the mod floor..."
+"$PYTHON3" "$TEAMSTER_DIR/lib/scripts/mod-floor.py" \
+    --plugin-dir "$TEAMSTER_DIR/lib/plugin" \
+    --floor-file "$TEAMSTER_DIR/lib/claude-mod-floor" \
+    --marker "$TEAMSTER_DIR/lib/mod-status.json" \
+    || echo "WARNING: step 2b: mod floor could not be decided; hooks/ module left as shipped (see error above)"
 
 # 3. Install plugin via direct cache population (bypasses broken `claude plugin install` for local dirs)
 echo "--> Step 3: Installing Teamster plugin (direct cache)..."
@@ -253,57 +364,30 @@ except Exception as e:
 print(f"  cached -> {cache_dir}")
 PYEOF
 
-# 4. Append Eight Rules + activity protocol to CLAUDE.md if not present
+# 4. Keep the managed protocol block in CLAUDE.md current. The hub renders
+# the block (lib/claude-md-block.json); claude-md-merge.py places it exactly
+# as the hub installer's mergeClaudeMD does: replace the block between the
+# teamster markers, or migrate the legacy sections older remote-setup.sh
+# appended, or append it. Text outside the markers is never touched.
 echo "--> Step 4: Updating ~/.claude/CLAUDE.md..."
 mkdir -p "$HOME/.claude"
-touch "$CLAUDE_MD"
+"$PYTHON3" "$TEAMSTER_DIR/lib/scripts/claude-md-merge.py" "$TEAMSTER_DIR/lib/claude-md-block.json" "$CLAUDE_MD" \
+    || die "step 4 failed: claude-md-merge.py could not update $CLAUDE_MD"
 
-append_if_missing() {
-    local marker="$1"
-    local content="$2"
-    if ! grep -qF "$marker" "$CLAUDE_MD" 2>/dev/null; then
-        printf "\n%s\n" "$content" >> "$CLAUDE_MD" \
-            || die "step 4 failed: could not append to $CLAUDE_MD"
-        echo "  appended: $marker"
-    else
-        echo "  already present: $marker"
-    fi
-}
-
-append_if_missing "reportActivity" '## Activity Reporting
-
-You have three MCP tools from the `activity` server. Use them every turn:
-
-1. **`reportActivity(type, message)`** — call at the start of each turn before
-   doing work. Types: thought, reading, writing, executing, planning, reviewing.
-   Keep messages under 8 words, imperative.
-
-2. **`setOverallIntent(message)`** — call on your first turn to declare your
-   mission. Update when focus shifts fundamentally.
-
-3. **`completeActivity(message)`** — call when you finish a task or turn.
-
-Every turn. No exceptions.'
-
-append_if_missing "Eight Rules of Agent Teams" '## The Eight Rules of Agent Teams
-
-**I.** Use one persistent team per project — create once, reuse across all tasks.
-**II.** Name agents for their domain, not their role (@store, @engine, not @builder).
-**III.** Route work by affinity — send tasks to agents that already touched those files.
-**IV.** Match the model to the cognitive load (haiku=search, sonnet=implement, opus=review).
-**V.** Never kill idle agents — idle means ready, not done.
-**VI.** Name entities consistently: @agent, #team, <model>.
-**VII.** Let agents talk to each other directly via SendMessage — the lead does not relay.
-**VIII.** Verify autonomously (build, test, exercise) before reporting work as done.'
-
-# 5. Add ~/teamster/bin to PATH and env vars to shell rc file
+# 5. Add the client's bin/ to PATH and env vars to shell rc file
 # Detect login shell: write to ~/.zshrc on zsh (macOS default), ~/.bashrc otherwise
 RCFILE="$HOME/.bashrc"
 [[ "$(basename "${SHELL:-bash}")" == "zsh" ]] && RCFILE="$HOME/.zshrc"
 echo "--> Step 5: Updating $RCFILE..."
 
-PATH_LINE='export PATH="$HOME/teamster/bin:$PATH"'
-if ! grep -qF 'teamster/bin' "$RCFILE" 2>/dev/null; then
+if [[ "$TEAMSTER_DIR" == "$HOME/teamster" ]]; then
+    PATH_LINE='export PATH="$HOME/teamster/bin:$PATH"'
+    PATH_MARK='teamster/bin'
+else
+    PATH_LINE="export PATH=\"$TEAMSTER_DIR/bin:\$PATH\""
+    PATH_MARK="$TEAMSTER_DIR/bin"
+fi
+if ! grep -qF "$PATH_MARK" "$RCFILE" 2>/dev/null; then
     printf '\n# Teamster hook client\n%s\n' "$PATH_LINE" >> "$RCFILE" \
         || die "step 5 failed: could not write PATH to $RCFILE"
     echo "  added teamster/bin to PATH in $RCFILE"
@@ -371,27 +455,27 @@ if [[ -x "$SCRAPER" ]]; then
         <key>TEAMSTER_HOOK_SERVER_URL</key>
         <string>http://$SERVER/event</string>
         <key>TEAMSTER_HOST</key>
-        <string>$SHORT_HOST</string>
+        <string>$SHORT_HOST</string>${BASEDIR_PLIST_ENV}
     </dict>
     <key>StartInterval</key>
     <integer>60</integer>
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>$HOME/teamster/var/token-scraper.log</string>
+    <string>$TEAMSTER_DIR/var/token-scraper.log</string>
     <key>StandardErrorPath</key>
-    <string>$HOME/teamster/var/token-scraper.log</string>
+    <string>$TEAMSTER_DIR/var/token-scraper.log</string>
 </dict>
 </plist>
 PLIST_EOF
-        mkdir -p "$HOME/teamster/var"
+        mkdir -p "$TEAMSTER_DIR/var"
         # Idempotent load: boot out existing agent (ignore failure), then bootstrap.
         launchctl bootout "gui/$(id -u)/net.bmj.teamster.token-scraper" 2>/dev/null || true
         launchctl bootstrap "gui/$(id -u)" "$PLIST" \
             || die "step 6 failed: launchctl bootstrap of token-scraper LaunchAgent failed"
         echo "  installed token-scraper LaunchAgent (every 60s): $PLIST"
     else
-        CRON_LINE="* * * * * TEAMSTER_HOOK_SERVER_URL=http://$SERVER/event TEAMSTER_HOST=$SHORT_HOST $SCRAPER"
+        CRON_LINE="* * * * * TEAMSTER_HOOK_SERVER_URL=http://$SERVER/event TEAMSTER_HOST=$SHORT_HOST ${BASEDIR_CRON_ENV}$SCRAPER"
         if crontab -l 2>/dev/null | grep -qF 'token-scraper'; then
             # Update existing entry (server may have changed).
             # grep -v exits 1 (no error) when the marker matched every line,
@@ -423,12 +507,10 @@ echo "--> Step 7: Wiring Codex CLI support..."
 CODEX_SETUP_SCRIPT="$TEAMSTER_DIR/lib/scripts/remote-codex-setup.py"
 CODEX_WIRED=0
 if [[ -f "$CODEX_SETUP_SCRIPT" ]]; then
-    # --host pins the same $SHORT_HOST value Step 1 already wrote into
-    # settings.json's env block, so Claude Code and Codex sessions on this
-    # remote report under one consistent label (WP-R8: baked into the hook
-    # command explicitly rather than left for codex-hook.py to resolve
-    # ambiently — see teamster_hook_specs's doc comment for why).
-    CODEX_SETUP_ARGS=(--server "$SERVER" --teamster-dir "$TEAMSTER_DIR" --codex-mode "$CODEX_MODE" --host "$SHORT_HOST")
+    # The hub URL and host label reach codex-hook.py through
+    # etc/teamster-remote.json (Step 1b), so the hook command carries no env.
+    # --host is still passed; remote-codex-setup.py accepts it and ignores it.
+    CODEX_SETUP_ARGS=(--server "$SERVER" --teamster-dir "$TEAMSTER_DIR" --codex-mode "$CODEX_MODE" --host "$SHORT_HOST" --python3 "$PYTHON3")
     [[ -n "$OTEL_CODEX_PORT" ]] && CODEX_SETUP_ARGS+=(--otel-codex-port "$OTEL_CODEX_PORT")
     [[ -n "$OTEL_ENVIRONMENT" ]] && CODEX_SETUP_ARGS+=(--otel-environment "$OTEL_ENVIRONMENT")
 
@@ -469,27 +551,27 @@ if [[ "$CODEX_WIRED" -eq 1 && -x "$CODEX_SCRAPER" ]]; then
         <key>TEAMSTER_HOOK_SERVER_URL</key>
         <string>http://$SERVER/event</string>
         <key>TEAMSTER_HOST</key>
-        <string>$SHORT_HOST</string>
+        <string>$SHORT_HOST</string>${BASEDIR_PLIST_ENV}
     </dict>
     <key>StartInterval</key>
     <integer>600</integer>
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>$HOME/teamster/var/codex-scraper.log</string>
+    <string>$TEAMSTER_DIR/var/codex-scraper.log</string>
     <key>StandardErrorPath</key>
-    <string>$HOME/teamster/var/codex-scraper.log</string>
+    <string>$TEAMSTER_DIR/var/codex-scraper.log</string>
 </dict>
 </plist>
 PLIST_EOF
-        mkdir -p "$HOME/teamster/var"
+        mkdir -p "$TEAMSTER_DIR/var"
         # Idempotent load: boot out existing agent (ignore failure), then bootstrap.
         launchctl bootout "gui/$(id -u)/net.bmj.teamster.codex-scraper" 2>/dev/null || true
         launchctl bootstrap "gui/$(id -u)" "$CODEX_PLIST" \
             || die "step 8 failed: launchctl bootstrap of codex-scraper LaunchAgent failed"
         echo "  installed codex-scraper LaunchAgent (every 10min): $CODEX_PLIST"
     else
-        CODEX_CRON_LINE="*/10 * * * * TEAMSTER_HOOK_SERVER_URL=http://$SERVER/event TEAMSTER_HOST=$SHORT_HOST $CODEX_SCRAPER"
+        CODEX_CRON_LINE="*/10 * * * * TEAMSTER_HOOK_SERVER_URL=http://$SERVER/event TEAMSTER_HOST=$SHORT_HOST ${BASEDIR_CRON_ENV}$CODEX_SCRAPER"
         if crontab -l 2>/dev/null | grep -qF 'codex-scraper'; then
             # See Step 6: guard grep -v's legitimate exit-1 ("nothing left to
             # keep") so pipefail doesn't treat it as a pipeline failure.
@@ -536,24 +618,24 @@ if [[ "$CODEX_WIRED" -eq 1 && -x "$SUBSCRIBER" ]]; then
         <key>TEAMSTER_HOOK_SERVER_URL</key>
         <string>http://$SERVER/event</string>
         <key>TEAMSTER_HOST</key>
-        <string>$SHORT_HOST</string>
+        <string>$SHORT_HOST</string>${BASEDIR_PLIST_ENV}
     </dict>
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>$HOME/teamster/var/codex-context-subscriber.log</string>
+    <string>$TEAMSTER_DIR/var/codex-context-subscriber.log</string>
     <key>StandardErrorPath</key>
-    <string>$HOME/teamster/var/codex-context-subscriber.log</string>
+    <string>$TEAMSTER_DIR/var/codex-context-subscriber.log</string>
 </dict>
 </plist>
 PLIST_EOF
-        mkdir -p "$HOME/teamster/var"
+        mkdir -p "$TEAMSTER_DIR/var"
         launchctl bootout "gui/$(id -u)/net.bmj.teamster.codex-context-subscriber" 2>/dev/null || true
         launchctl bootstrap "gui/$(id -u)" "$SUB_PLIST" \
             || die "step 9 failed: launchctl bootstrap of codex-context-subscriber LaunchAgent failed"
         echo "  installed codex-context-subscriber LaunchAgent (KeepAlive): $SUB_PLIST"
     else
-        SUB_CRON_LINE="@reboot TEAMSTER_HOOK_SERVER_URL=http://$SERVER/event TEAMSTER_HOST=$SHORT_HOST nohup $PYTHON3 $SUBSCRIBER >> $HOME/teamster/var/codex-context-subscriber.log 2>&1 &"
+        SUB_CRON_LINE="@reboot TEAMSTER_HOOK_SERVER_URL=http://$SERVER/event TEAMSTER_HOST=$SHORT_HOST ${BASEDIR_CRON_ENV}nohup $PYTHON3 $SUBSCRIBER >> $TEAMSTER_DIR/var/codex-context-subscriber.log 2>&1 &"
         if crontab -l 2>/dev/null | grep -qF 'codex-context-subscriber'; then
             crontab -l 2>/dev/null | { grep -vF 'codex-context-subscriber' || [ $? -eq 1 ]; } | { cat; printf '%s\n' "$SUB_CRON_LINE"; } | crontab - \
                 || die "step 9 failed: could not update codex-context-subscriber cron entry"
@@ -563,10 +645,10 @@ PLIST_EOF
                 || die "step 9 failed: could not install codex-context-subscriber cron entry"
             echo "  installed codex-context-subscriber @reboot cron entry"
         fi
-        mkdir -p "$HOME/teamster/var"
+        mkdir -p "$TEAMSTER_DIR/var"
         if ! pgrep -f 'codex-context-subscriber' >/dev/null 2>&1; then
-            TEAMSTER_HOOK_SERVER_URL="http://$SERVER/event" TEAMSTER_HOST="$SHORT_HOST" \
-                nohup "$PYTHON3" "$SUBSCRIBER" >> "$HOME/teamster/var/codex-context-subscriber.log" 2>&1 &
+            TEAMSTER_HOOK_SERVER_URL="http://$SERVER/event" TEAMSTER_HOST="$SHORT_HOST" TEAMSTER_BASEDIR="$TEAMSTER_DIR" \
+                nohup "$PYTHON3" "$SUBSCRIBER" >> "$TEAMSTER_DIR/var/codex-context-subscriber.log" 2>&1 &
             echo "  started codex-context-subscriber (pid $!)"
         else
             echo "  codex-context-subscriber already running"
@@ -588,4 +670,4 @@ if [[ "$CODEX_WIRED" -eq 1 ]]; then
 else
     echo "    Codex:   not wired on this remote"
 fi
-echo "    Test: echo '{\"hook_event_name\":\"test\"}' | TEAMSTER_HOOK_SERVER_URL=http://$SERVER/event ~/teamster/bin/teamster"
+echo "    Test: echo '{\"hook_event_name\":\"test\"}' | TEAMSTER_HOOK_SERVER_URL=http://$SERVER/event $TEAMSTER_DIR/bin/teamster"

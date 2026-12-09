@@ -53,7 +53,9 @@ a local hookd. This is the default out of `./install.sh` with no flags.
 ### Hub/remote (production)
 
 One **hub** runs all server-side components. One or more **remotes** each run
-only the Python hook client. No daemons, databases, or Go binaries on remotes.
+the Python hook client and cron/launchd scrapers. No databases or Go binaries
+on remotes, and no daemons unless Codex is wired, in which case a remote also
+runs `codex-context-subscriber`.
 
 ```
 ┌────────────────────────── hub ─────────────────────────────────────┐
@@ -117,14 +119,18 @@ preserves a real hostname/FQDN or an explicit `--hookd-endpoint`. See
 
 **macOS is a remote-only platform.** The hub installer hard-fails on Darwin;
 macOS hosts join only as remotes (`teamster install-remote <user>@<mac>` from
-the Linux hub). Two macOS-specific behaviors matter:
+the Linux hub). One macOS-specific behavior matters (the other note below is
+not OS-specific):
 
 - The token-scraper runs as a **launchd LaunchAgent** (cron on macOS needs Full
   Disk Access), with `ProgramArguments` invoking the **absolute** `python3`
   resolved at install time (launchd has a minimal PATH).
-- **Teammates run as separate top-level sessions** with no `agent_type` in their
-  hook payloads — identity is derived from the transcript's `agentName` (see
-  *Remote teammate identity derivation* below).
+- **Pane-backend teammates run as separate top-level sessions** with no
+  `agent_type` in their hook payloads — identity is derived from the
+  transcript's `agentName` (see *Pane-backend teammate identity derivation*
+  below). This follows Claude Code's `teammateMode` (`tmux`/`iterm2`, or
+  `auto` inside tmux/iTerm2) on any OS, not macOS itself; the Mac remotes just
+  had `teammateMode: "tmux"` set.
 
 ### Replica (read-only mirror)
 
@@ -480,15 +486,28 @@ Claude Code session (remote)
   │                          hub or remote); carries rate_id; rejected in
   │                          read-only mode
   ├─ POST /session         → Codex sessions-row upsert (codex-scraper, hub or
-  │                          remote; codex-context-subscriber, hub). Accepts
+  │                          remote; codex-context-subscriber, hub or remote). Accepts
   │                          optional relationship + agent_id; relationship=
   │                          "subagent" derives parent_ref (root thread's
   │                          roster row) and inherits team_name; rejected in
   │                          read-only mode
   ├─ POST /context         → context-window gauge report (Claude Code
-  │                          statusLine; Codex codex-context-subscriber, which
-  │                          sends runtime=codex + context_source=codex_appserver
+  │                          statusLine for the lead; the plugin's mod for the
+  │                          lead and every agent, source=mod + agent_id, lead
+  │                          also context_breakdown; a remote token-scraper.py,
+  │                          source=transcript, stored context_source "scraper",
+  │                          with a transcript context_breakdown; Codex
+  │                          codex-context-subscriber, which sends
+  │                          runtime=codex + context_source=codex_appserver
   │                          together) → agent_health_gauge context fields
+  │                          (+ context_breakdown_json). Answers 200
+  │                          {"status":"skipped"} for an agent_id it cannot
+  │                          name (writes nothing), 200 with "breakdown":
+  │                          "dropped_*" for an unusable breakdown (totals
+  │                          kept), 409 when a transcript post loses its
+  │                          compare-and-set twice. Report columns are
+  │                          written column-scoped (gauge.ColumnScopedWriter),
+  │                          never as a whole-row upsert
   ├─ POST /mcp/activity    → JSON-RPC 2.0 activity MCP (for remote sessions)
   ├─ POST /mcp/wms         → JSON-RPC 2.0 WMS MCP (for remote sessions)
   ├─ POST /mcp/roster      → JSON-RPC 2.0 roster MCP (agent roster,
@@ -533,7 +552,7 @@ Claude Code session (remote)
   └─ books thread_spawn subagent spend under the root session (identity rule:
      semantic-conventions §10.3)
 
-~/teamster/lib/scripts/codex-context-subscriber.py → Codex context-window reporter (systemd daemon, hub only)
+~/teamster/lib/scripts/codex-context-subscriber.py → Codex context-window reporter (systemd daemon on the hub; launchd or cron-started on a remote when Codex is wired)
   ├─ passive WebSocket listener on Codex's app-server control socket; never answers approvals
   ├─ subscribes only to Active threads (resume pins a thread in the daemon)
   ├─ POST hookd /session on thread start + 60 s heartbeat per active thread
@@ -543,12 +562,27 @@ Claude Code session (remote)
 ~/teamster/bin/health-collector → agent health gauge collector (hub daemon, 15s poll)
   ├─ polls token_ledger for per-agent token usage (E2 exception: direct SQL read)
   │   and per-agent cost (session total shown on the lead/team header)
-  ├─ context window: Claude Code's own StatusLine report when available;
-  │   for Agent-Teams teammates (no StatusLine channel), derived from the
+  ├─ context window: a fresh /context report (< 60 s mod/statusline, < 150 s
+  │   scraper) wins on every row: the
+  │   lead's StatusLine report, or the mod's report (source mod, any agent,
+  │   incl. its model). Otherwise, for Agent-Teams teammates, derived from the
   │   teammate's own subagents/ transcript + .meta.json sidecar; falls back
-  │   to a model-class table, then the lead's window (same model only)
+  │   to the token ledger / a model-class table, then the lead's window (same
+  │   model only)
+  ├─ context breakdown: the same transcript cursor feeds the request
+  │   reconstructor (internal/transcript) for subagent, in-process, pane and
+  │   lead rows; a lead's engine breakdown keeps its categories and gains
+  │   estimated children on "messages", every other row gets a transcript
+  │   envelope, a gate/divergence failure writes nothing (the stored one ages);
+  │   otherwise context_breakdown_json is carried forward unchanged
   ├─ resolves roster_id per agent via store.ResolveRosterID
-  └─ writes agent_health_gauge rows via GaugeStore.Upsert (overwrite semantics)
+  ├─ gauge sweep joins agent_health_gauge to sessions (E3 exception: direct SQL
+  │   read of the store concern's table, so a gauge row is never swept while
+  │   its session is open)
+  └─ writes agent_health_gauge rows via GaugeStore.UpsertCollector when the store
+      supports gauge.ColumnScopedWriter (collector-owned columns always; report
+      columns and breakdown only while their stored value is unchanged since the
+      read; last_activity_* monotonic), else GaugeStore.Upsert (overwrite)
 
 ~/teamster/bin/backup       → timestamped snapshots of MySQL, OTel, and teamster config/state
   ├─ no sudo required (uses --defaults-extra-file for MySQL, DSN from teamster.yaml)
@@ -628,16 +662,28 @@ Claude Code on remote calls reportActivity / wms_createOutcome / etc.
   → response JSON-RPC result returned to remote Claude Code
 ```
 
-### Remote teammate identity derivation (macOS)
+### Pane-backend teammate identity derivation
 
 ```
-On the hub/Linux: teammate hook payloads carry agent_type inline; teammates
+In-process backend (hub/Linux default; also `auto` outside tmux/iTerm2):
+  teammate hook payloads carry agent_type inline; teammates
   share the lead's session_id. Identity = _agent_name = "@" + agent_type.
 
-On macOS: each teammate is a SEPARATE top-level session — own session_id, own
-  ~/.claude/projects/<proj>/<session>.jsonl transcript (NOT under subagents/),
-  and hook payloads carry NO agent_type. Identity lives only in the transcript's
-  top-level "agentName" field. Two clients compensate:
+Pane backend (teammateMode tmux/iterm2, or auto inside tmux/iTerm2, any OS):
+  each teammate is a SEPARATE top-level session — own session_id, own
+  ~/.claude/projects/<proj>/<session>.jsonl transcript (NOT under subagents/).
+  Payload agent_type is never the name: absent in earlier macOS captures,
+  the spawn's subagent_type (e.g. general-purpose) under Claude Code 2.1.319
+  tmux on Linux. Identity is on the teammate's argv and in the transcript's
+  top-level "agentName" field.
+
+  Go hook client (parentargs.go):
+    walk ancestry past /bin/sh to the first claude process (≤4 hops)
+    if its argv has --agent-name and agent_id is absent or matches --agent-id:
+      set _agent_name = "@" + name, _agent_name_src = "argv",
+          _parent_session_id   → hookd keeps the name, resolves backend=pane
+
+  Where the walk is unavailable, two Python clients compensate:
 
   teamster.py (hook client, fork-per-event):
     if payload has no agent_type but has transcript_path:
@@ -654,11 +700,18 @@ On macOS: each teammate is a SEPARATE top-level session — own session_id, own
   Both scans are best-effort and never raise.
 ```
 
+**Identity resolver.** hookd classifies each agent's backend at registration
+time — `resolveIdentity` (`src/internal/server/identity.go`) on the
+PreToolUse/UserPromptSubmit path, inline classification on the SubagentStart
+path — and stores it on the roster's `backend` column (`in-process`, `pane`,
+`subagent`, `lead`). Consumers read the stored value instead of re-deriving
+identity from `agent_type`, sidecars, argv or the transcript.
+
 ### Claude agent identity (hub)
 
 How hookd, the health collector and ctop tell Claude Code agents apart on the
-hub. The macOS variant (no `agent_id`, identity from the transcript's
-`agentName`) is *Remote teammate identity derivation (macOS)* above; the Codex
+hub. The pane-backend variant (no `agent_id`, identity from the transcript's
+`agentName`) is *Pane-backend teammate identity derivation* above; the Codex
 analogue is under *Codex runtime* below. Code anchors: `registerNewSubagentInstance`,
 `resolveSubagentName`, `selfHealParentRef` in `src/internal/server/server.go`.
 
@@ -668,8 +721,8 @@ Identity sources per agent kind (hook payload fields)
   teammate (Agent Teams) agent_id + agent_type = name     -> "@" + name
   Agent-tool subagent   agent_id + agent_type =           -> name from the Agent call's
                         subagent_type                        tool_input.name (FIFO), else type
-  macOS teammate        none (separate session)           -> transcript agentName; see the
-                                                             macOS section
+  pane-backend teammate none (separate session)           -> transcript agentName; see the
+                                                             pane-backend section
 
 Resolution order at SubagentStart (registerNewSubagentInstance)
   1. ResolveByAgentID(session, agent_id): a known instance keeps its roster row
@@ -717,17 +770,20 @@ ctop lineage grouping (cmd/ctop/agents.go groupBySession)
   group = session of the root of the parent_ref chain (16-hop cap; cycle -> own
   session; broken chain -> last resolvable ancestor). team_name is NOT a join
   key: team names are reused across sessions, so a second group with the same
-  name is labelled #team·<prefix8> (fleetForestRows). macOS teammates, being
+  name is labelled #team·<prefix8> (fleetForestRows). pane-backend teammates, being
   separate sessions, merge into the lead's group through parent_ref.
   The health API team endpoints (GET /health/api/team/{team_name},
   health_getTeamSummary) are unscoped and still merge across sessions.
 
 health-collector transcript lookup (cmd/health-collector/teammate_context.go)
-  roster agent_id -> subagents/agent-<agent_id>.jsonl directly
-  (findTeammateTranscriptByID; taskKind in_process_teammate still required).
-  Name + newest-mtime is the fallback only, upgraded once to the
-  agent_id path when it becomes known. Needed because an auto-numbered @name-2 teammate's
-  sidecar still says "name".
+  in-process teammate / subagent: roster agent_id -> subagents/agent-<agent_id>.jsonl
+  directly; pane teammate and lead: the top-level <project>/<session_id>.jsonl, found
+  by session id (locateTranscript, by roster backend)
+  In-process lookup detail: the sidecar (agent-<agent_id>.meta.json) is read for
+  the model only, never as a gate or a name lookup (taskKind is absent for
+  Agent-tool subagents); there is no name-based fallback. Keying on agent_id is
+  what keeps an auto-numbered @name-2 teammate correct, since its sidecar still
+  says "name".
 
 Deliberately unchanged
   agent_health_gauge and sessions keep their (session_id, agent_name) keys. A
@@ -1006,6 +1062,238 @@ staging layout, flags, and design rationale.
 
 ---
 
+## Agent mailbox
+
+Durable agent-to-agent message store behind Rule IX: content goes in the
+mailbox, which stores it and wakes the recipient only where it can (see "Wake"
+below; in-process teammates and remote hosts are never woken). When the result's
+`wake_hint` is `poke_required`, a content-free poke goes through `SendMessage`.
+
+- **Code.** `internal/mailbox` (store contract, name normalization,
+  `RunPurger`), `internal/mailbox/store/sqlite` (the only backend),
+  `internal/mcp/mailbox` (five tools: `mailbox_queue`, `mailbox_checkin`,
+  `mailbox_depth`, `mailbox_inspect`, `mailbox_history`). Served by hookd at
+  `POST /mcp/mailbox` over HTTP; there is no stdio server. hookd is the only
+  writer of `<DataDir>/mailbox.db` (private SQLite, WAL); the store is nil, and
+  the endpoint refuses calls, when it cannot be opened.
+- **Caller identity (Claude Code).** Claude Code's HTTP MCP request carries
+  only `_meta["claudecode/toolUseId"]`. hookd stashes the caller's identity
+  from the matching `PreToolUse` hook event (`tool_use_id`) and injects it into
+  `params._meta` before the handler runs: `session_id`, `session_root`,
+  `agent_type`, `agent_id`, `agent_name` (no `@`, empty for the lead; a
+  teammate's spawn name, or an Agent-tool subagent's unique roster name, see
+  "Names"). The stash entry lives 15 minutes (a permission prompt can
+  hold a tool call after its PreToolUse). If no matching PreToolUse arrives
+  within 2 s the call fails ("cannot identify caller: no PreToolUse hook
+  event ... reached hookd"); if the entry existed but expired, it fails with a
+  distinct "identity ... expired" error that says to allow `mcp__mailbox__*`. Client-supplied `_meta.session_root`,
+  `agent_name`, `agent_id`, `agent_type` and `identity_verified` are always
+  discarded (forgeable); only hookd sets them, and `identity_verified` only on
+  the stash path. Callers that send an explicit `_meta.session_id` (curl, Codex,
+  scripts) skip the stash and keep only that `session_id`; their sender name is
+  the reserved `~unverified`, whatever they claim. They can still claim any
+  session (the scope is theirs to name) and queue mail there, but the mail is
+  marked as unverified in its sender name, and `~unverified` is neither
+  `team-lead` nor any agent: it fails `mailbox_checkin`'s own-mailbox check for
+  every real mailbox and gets no message bodies from `mailbox_history`. Names
+  beginning `~` are reserved (outside the set a wakeable name can contain);
+  hookd refuses them as a verified caller name and as a `to` recipient, so no
+  real agent can collide with it. Only Claude Code callers get hook-verified
+  identity. The marking is detection and removal of a deception (mail no longer
+  arrives wearing a teammate's name; it is visible to the operator and to SQL),
+  not an access control: no agent-facing instruction to distrust `~unverified`
+  exists yet. `mailbox_checkin` from such a caller is refused with a message
+  that says its identity is not hook-verified.
+- **Scope.** A mailbox is `(session root, name)`. A non-empty
+  `_meta.session_root` (hookd's lineage root, which links tmux-mode teammate
+  sessions to their lead) is used as-is; otherwise the handler resolves the
+  lineage root of `session_id`; a root that is just the session itself is
+  not trusted when hookd has learned a non-self root for that session from its
+  own events (kept 1 hour), and that learned root is used instead (this covers
+  tmux teammates whose roster row has no `parent_ref` yet, and explicit
+  `session_id` callers). With nothing learned, the session id itself is the
+  root. Two
+  team sessions using the same teammate name never see each other's mail.
+- **Names.** Every name (`to`, `agent`, the sender) is canonicalised for
+  storage: trimmed, leading `@` stripped, lowercased. The caller's own name is
+  `agent_name`, else `agent_type`, else `team-lead`, where hookd sets
+  `agent_name` as follows: an in-process Agent-Teams teammate (sidecar
+  `taskKind` `in_process_teammate`) gets its spawn name, never the `-2` roster
+  suffix, so a respawn inherits the mailbox; a tmux teammate gets its argv
+  spawn name; an Agent-tool subagent gets its unique roster name (`explore`,
+  `explore-2`), which can be mailed and nudged but not poked, having no
+  `SendMessage` name; the lead is `team-lead`. Recipients are not checked
+  against the roster.
+- **Authorization.** `mailbox_checkin` delivers mail, so `agent` must equal the
+  caller's own name; anything else is rejected with code -32003, reason
+  `FORBIDDEN`, and delivers nothing (the lead included). `depth`, `inspect` and
+  `history` are read-only and accept any name in the caller's assembly, but
+  `history` returns message bodies only to the mailbox's owner or the lead;
+  any other caller gets metadata (ids, from, to, class, timestamps, delivery
+  state) with `body_withheld: true`.
+- **Limits.** Body at most 32768 bytes; at most 50 undelivered items per
+  mailbox; `class` is `normal` or `stop`.
+- **Wake hint.** `mailbox_queue` returns `wake_hint`, the caller's next step:
+  `will_wake` (a wake was sent, is in flight, or the recipient is mid-turn),
+  `poke_required` (the result carries a `poke`), `poke_pending` (an earlier poke
+  is still unread; send nothing) or `no_delivery_path` (nothing can reach the
+  recipient; the mail waits for its next check-in). An in-process recipient
+  never gets `will_wake`: it is always registered unreachable, and the planner
+  returns before any wake is attempted for an unreachable target
+  (`internal/mailbox/wake/plan.go`), so it gets `poke_required`,
+  `poke_pending` or `no_delivery_path`. `wake` and `wake_reason` stay as the
+  lower-level detail: `wake_reason` is the cause when the recipient could not
+  be woken (`hub_not_local`, formerly `remote`, and `store_error` are among the
+  reasons), the recipient's backend (`lead`, `pane` or `codex`) on a successful
+  wake, and empty on `busy` and `in_flight`. A caller that sees no `wake_hint` sends
+  a SendMessage only when the result carries a `poke`.
+- **Poke.** `mailbox_queue` returns `poke: {to, message}` only when the
+  recipient could not be woken directly (`wake` is `unreachable`) and can be
+  addressed by `SendMessage`; the key is omitted otherwise. `message` is
+  `[mailbox] check in: mailbox_checkin(agent="<to>")`. `to` is the caller's
+  spelling with only `@` and surrounding whitespace removed (case preserved,
+  because `SendMessage` matches team-config names); storage keys stay
+  normalized. The caller sends it, when present, with
+  `SendMessage(to=poke.to, message=poke.message)`, and sends nothing when absent.
+- **Purge.** Delivered bodies are blanked (row kept for audit, `purged` true)
+  once older than the 600 s grace window. `mailbox.RunPurger(ctx, store,
+  interval)` runs in hookd and sweeps every session root on a timer, so a body
+  is gone within grace plus one purge interval (up to about 11 minutes with the
+  defaults: 600 s grace, 60 s interval) whether or not anyone checks in.
+- **Poke tracking and nudge.** A `SendMessage` whose whole message is the poke
+  text stamps the recipient's `last_poke_at` (the poke embedded in other prose
+  does not). Minting a poke stamps nothing, and a poke is withheld while an
+  earlier one for the same undelivered mail is younger than the poke TTL
+  (600 s). On a `PreToolUse` (not `UserPromptSubmit`, and not on `mcp__mailbox__*` tools),
+  at most once per turn and for the lead as well, if the agent's mailbox depth
+  is above zero hookd injects
+  `mailbox: N item(s) waiting — call mailbox_checkin(agent="<name>")`, or
+  `mailbox: N item(s) waiting, including a STOP request — call
+  mailbox_checkin(agent="<name>")` when a stop is queued. An idle agent with
+  no new turn is not woken by the nudge; the wake (below), a held Stop or a
+  poke does that.
+- **Known limitations.** (1) After a hookd restart, a still-running subagent's
+  `PreToolUse` misses the in-memory instance registry and resolves to the bare
+  type name, so concurrent same-type subagents can share a mailbox until their
+  next `SubagentStart`; distinct same-type names do not survive a restart.
+  Teammate detection reads the agent's `.meta.json` sidecar: hookd reads it
+  locally, and for a remote host (where the hub cannot see the file) the remote
+  hook client reads its own sidecar and forwards `_task_kind`, which hookd uses
+  only when the hub cannot read the sidecar itself (a readable hub-local
+  sidecar always wins; misses are cached 30 s). Only when neither side can read
+  it (or an old client does not forward it) is an in-process teammate treated
+  as a subagent and given the suffixed roster name. macOS teammates (separate
+  sessions, no sidecar) use their argv-derived spawn name. (2) For a tmux teammate whose parent-argv walk fails
+  (a wrapper process, or the hop cap), hookd cannot link it to its lead: it is
+  treated as the lead, `team-lead`, in its own session root, and its queues
+  succeed without error into a mailbox nobody reads.
+- **Wake.** `mailbox_queue` also wakes a recipient the hub can reach, which
+  excludes in-process teammates (a thread in the lead's process, not an OS
+  process a socket can address) and remote hosts; a dial-in waker for remote
+  hosts is deferred, so remote pane teammates stay poke-only for now
+  (`internal/mailbox/wake`,
+  wired in `internal/server/mailbox_wake.go`). hookd registers each hub-local
+  recipient from its own hook events into the `wake_target` table of
+  `mailbox.db`, last writer wins. A Claude Code lead or pane teammate
+  registers the CC inbox socket (`cc_socket`) using the `_claude_pid` the hook
+  client reports, and the lead registers only under its own `team-lead` key
+  (never from `TeammateIdle` or `TaskCompleted`); a Codex session
+  (`_runtime=codex`, no `agent_id`) registers its app-server thread
+  (`codex_appserver`). An agent the hub observes but cannot reach registers as unreachable, with a reason
+  that is the cause the queue later reports as `wake_reason`: `hub_not_local`
+  (the event came from a host or process the hub cannot reach; earlier hubs
+  wrote `remote`; mailbox migration v3 rewrites stored `remote` rows to
+  `hub_not_local`, and the new binary still reads either spelling), `in_process` (an
+  in-process teammate under its own name key), `subagent` (an Agent-tool
+  subagent whose spawner hookd resolved; the row deliberately carries no pid,
+  because the subagent is a thread in its spawner's process and the hook
+  client's ancestry walk reports the spawner's pid, which would address a
+  different agent's inbox), `no_pid` (a hub-local Claude Code agent whose hook
+  client found no usable `_claude_pid`) and `bypass_permissions`. All five are
+  unreachable (no wake is ever written), but "weak" is a narrower property: the
+  first four are weak, meaning a weak registration is skipped, not written,
+  when a reachable row for that recipient already exists, or when an identical
+  weak registration (same reason and host) was evaluated in the last 30 seconds.
+  The second skip can drop changes to the row's other fields (pid, session id,
+  permission mode), so a weak row's identity can lag the events by up to 30 s;
+  nothing reads it today because the row is unreachable. `bypass_permissions`
+  is unreachable but not weak (it is stated by the live session), so it does
+  replace a reachable row. The same Agent-tool
+  subagent can register `subagent` or `in_process` on different events,
+  because its backend depends on hookd's spawner-name FIFO still holding an
+  entry for its type; both are unreachable, so nothing is mis-delivered. Codex
+  sub-agents and any other backend shape register nothing, so the queue
+  reports `not_registered`. A name failing
+  `^[a-z0-9._-]{1,64}$` is reported as `name_invalid`. No socket path or token ever travels on the wire; hookd verifies the target
+  before every write and evicts it when verification fails. On queue the
+  engine decides, in order: master switch and channel on, a registered
+  reachable target, per-recipient rate limit (20/hour), then idle or busy. The
+  response carries `wake`: `sent` (one content-free line,
+  `mailbox: N item(s) waiting — call mailbox_checkin(agent="<name>") [wake <id>]`,
+  was written to the inbox socket or Codex `turn/start`; the trailing unique
+  `[wake <id>]` suffix exists because Claude Code silently drops a message
+  identical to one delivered within about 30 s, so a repeat wake would
+  otherwise be lost, and the engine also guards against writing an identical
+  line within 35 s; the id is logged in `wake_log.detail`, and the PreToolUse
+  nudge and the Stop-block reason keep the plain text without it), `in_flight` (a wake is already outstanding: it ends at the
+  recipient's next turn start, at its check-in, or after 30 s), `busy` (the recipient is mid-turn, so no
+  write; the nudge or the Stop-block below delivers it) or `unreachable`; and
+  `wake_reason` (`pane`, `lead`, `codex` on success, otherwise the cause). A
+  `STOP` item is written even to a busy recipient. Presence (processing/idle)
+  is kept in memory per mailbox key, and a `processing` state older than 300 s
+  counts as idle. **Stop-block:** on a `Stop` event (and not when
+  `stop_hook_active`) for a recipient whose depth is above zero, hookd answers
+  `{"decision":"block","reason":"mailbox: N item(s) waiting — call
+  mailbox_checkin(agent=\"<name>\")"}` and the agent checks in before it ends
+  its turn; this applies to every recipient, unreachable ones included. It
+  fires only when the Stop event carries the client marker `_stop_block: 1`
+  (both hook clients and `codex-hook.py` set it, since they can print the
+  block); an unmarked client's Stop just ends the turn. Run one hook
+  client per session: if two are registered, an unmarked Stop that hookd
+  processes before the marked one ends the turn early, and a mid-turn wake can
+  follow. **Sweep
+  backstop:** every 60 s hookd re-wakes recipients that have waited idle for at
+  least 15 s, up to 2 re-wakes without a check-in, then marks the mailbox exhausted
+  (`wake_exhausted_at`; cleared again by the next queue or check-in). Every decision is recorded in `wake_log` (kept 7 days). The
+  `poke` is minted only for an `unreachable` result on a recipient
+  `SendMessage` can address. There is no wake for remote recipients. A poke is
+  not repeated while an earlier one is unread, for up to `mailbox.wake.poke_ttl_seconds`
+  (default 600); a wake already written is not repeated for
+  `mailbox.wake.inflight_ttl_seconds` (default 30).
+  Configured under `mailbox.wake.*` in `teamster.yaml`; `TEAMSTER_MAILBOX_WAKE=off`
+  disables it. `mailbox_depth` and `mailbox_inspect` items carry a `wake`
+  object when a registration exists.
+- **Downgrading hookd across a mailbox migration.** Migrations do not run
+  backwards: the migration loop skips any version at or below the one recorded
+  in the store, so an older hookd opened against a newer `mailbox.db` applies
+  nothing and starts without an error. After migration v3 that means stored
+  wake reasons read `hub_not_local` where the older binary writes `remote`. The
+  weak-reason guard is applied to the registration the running binary has just
+  built from the incoming event, never to a stored row, and the live-row check
+  looks only at reach, so no protection is lost; the visible effect is a
+  cosmetic reason string that the next hook event for that recipient rewrites.
+  If you decide to discard the store anyway (for example after a longer
+  downgrade), stop hookd, remove `<DataDir>/mailbox.db` (private, hookd is its
+  sole writer) and let hookd recreate it, rather than editing it in place.
+  Removing it discards queued undelivered mail; wake registrations are
+  repopulated from hook events.
+- **Respawn inherits mail.** A respawned teammate gets the old mailbox, so mail
+  still queued to the previous instance, including a `stop` item, is delivered
+  to the new one at its first check-in. Remedy: read the stale items with
+  `mailbox_history` (the lead sees bodies) and queue a superseding mail from the
+  same sender before waking the new instance (later mail from one sender
+  updates earlier at reconciliation). The lead cannot drain the mailbox on the
+  new instance's behalf (check-in authorization). Also state in the new instance's spawn brief that mail queued before its
+  spawn, including any STOP, came from its predecessor.
+- **Name collisions.** An in-process teammate and an Agent-tool subagent whose
+  names normalize to the same string (a teammate spawned as `explore` and an
+  `Explore` subagent) share one mailbox, and either can drain the other's mail.
+  Do not name teammates after subagent types.
+- **Feed.** `mailbox_queue`, `mailbox_checkin` and `mailbox_inspect` (not
+  depth or history) each post a `MailboxEvent` to `/event`, tagged `MAIL`, with
+  `_tool_display` and `mailbox_*` fields (`mailbox_to`/`mailbox_agent`,
+  `mailbox_depth`, `mailbox_class`, `mailbox_delivered`, `mailbox_has_stop`).
+
 ## WMS Engine
 
 The Work Management System uses a two-level hierarchy:
@@ -1122,11 +1410,13 @@ Two backends exist:
 
 - **`internal/store/mysql`** — the production backend (MySQL/MariaDB via
   `go-sql-driver/mysql`). Schemes `mysql` and `mariadb` (same backend, dual
-  driver-string target). Migrations v1–v70 (v52–v54: muster roster/tokens,
-  v55: agent health gauge, v67–v68: `relation_kinds`/`outcome_relations`
-  typed-relations tables, v69: dispatch package — adds `workunits.brief`/
-  `claimed_at` and the `wms_deliverables` table, v70: `agent_roster.updated_at`
-  for roster-lifecycle sweeping).
+  driver-string target). Migrations are an append-only numbered list in
+  `migrations.go`; its highest `Version` is the schema head. The steps below
+  are a sample, not the full list: v52–v54 add the muster roster and tokens,
+  v55 the agent health gauge, v67–v68 the `relation_kinds`/`outcome_relations`
+  typed-relations tables, v69 the dispatch package (`workunits.brief`/
+  `claimed_at` and the `wms_deliverables` table), and v70
+  `agent_roster.updated_at` for roster-lifecycle sweeping.
 - **`internal/store/sqlite`** — a pure-Go backend (`modernc.org/sqlite`, no
   cgo) that exists solely to validate the `Store` contract is truly
   backend-agnostic. It is not exposed as an install-time option (see
@@ -1453,7 +1743,7 @@ All env vars are read by `src/internal/config/config.go`. Defaults shown.
 | `TEAMSTER_ATAIL_HISTORY_DEFAULT` | `20` | Default lines of scrollback history for the activity viewer |
 | `TEAMSTER_SOLO` | — | `1` = subagent mode pre-seed; see Operating Modes above |
 | `TEAMSTER_REQUIRE_TAGS_ON_DONE` | — | `1` = hard close-out enforcement (block transition if tags missing) |
-| `TEAMSTER_GC_STALE_HOURS` | `2` | Reaper phase-3 threshold: hours of inactivity after which a session (and the intervals still open on it) is marked stale and closed. Thresholds sessions, not WMS entities — the reaper never touches outcomes or workunits. `0` disables phase 3. |
+| `TEAMSTER_GC_STALE_HOURS` | `2` | Reaper phase-3 threshold: hours of inactivity after which a session (and the intervals still open on it) is marked stale and closed. Thresholds sessions, not WMS entities — the reaper never touches outcomes or workunits. `0` disables phase 3. It also disables ALL roster and gauge reclamation, indefinitely: sessions never close, so the sweeps (which delete a derived row only once its session is closed) never delete anything and rows and gauges accumulate. The one knob currently governs both lifecycles; see semantic-conventions §12 Known limits. |
 | `TEAMSTER_REAPER_INTERVAL` | — | Interval between reaper runs (duration string) |
 | `TEAMSTER_REVIEW_SWEEP_ENABLED` | — | `1` = enable `teamster wms review-sweep` (both stages). Secondary path alongside `teamster.yaml`'s `review-sweep.enabled`; the yaml key is the intended unattended-flip mechanism. |
 | `TEAMSTER_REVIEW_SWEEP_OLDER_THAN` | `168h` | Sweep Stage 1's idle threshold (duration string) — review WorkUnits and stale Outcomes. |
@@ -1570,15 +1860,19 @@ sudo systemctl disable --now teamster-otelcol teamster-prometheus teamster-grafa
 ~/teamster/
 ├── bin/
 │   ├── teamster          (Python hook client: skel/lib/hook/teamster.py)
-│   └── token-scraper     (Python token scraper)
+│   ├── token-scraper     (Python token scraper)
+│   ├── codex-scraper     (Python Codex tailer; scheduled only when Codex is wired)
+│   └── codex-context-subscriber  (Python Codex daemon; started only when Codex is wired)
 └── lib/
     ├── .claude-plugin/
     │   └── marketplace.json
     └── plugin/           (Claude Code plugin: same as hub)
 ```
 
-No Go binaries. No MCPs. No databases. No daemons. Only the Python hook client,
-the token scraper, and the plugin. MCP endpoints point at the hub over HTTP.
+No Go binaries. No MCPs. No databases. No daemons, except that a remote with
+Codex wired also runs `codex-context-subscriber` (and schedules `codex-scraper`).
+Otherwise only the Python hook client, the token scraper, and the plugin. MCP
+endpoints point at the hub over HTTP.
 
 ---
 
@@ -1594,12 +1888,12 @@ the token scraper, and the plugin. MCP endpoints point at the hub over HTTP.
 | `wms-mcp` | Go | hub | MCP stdio for WMS CRUD (hub-local sessions). Outcome/WorkUnit lifecycle, rename, tags, focus, dependencies. `wms_claimWorkUnit` returns the WorkUnit's `brief` and performs the `pending`→`active` transition as an atomic CAS, requesting a focus interval alongside it — the interval open itself is hookd's, asynchronous and best-effort, and may be declined; `wms_deliverResult` records an agent's output in `wms_deliverables` and transitions the WorkUnit active→review. Writes MySQL, emits status events via HookObserver. |
 | `rollup` | Go | hub | Cost-attribution pipeline. Allocates token spend to WMS entities. Recovery passes for unallocated messages. Ends each pass (normal and `--sweep`) with a non-fatal `reconciler.ReconcileSince` OTel cost verification (`cmd/rollup/reconcile.go`). Run by systemd timer. |
 | `classify` | Go | hub | Derives phase and work-type tags on intervals/workunits from rule-based signals. Run by systemd timer every 10 min. |
-| `token-scraper` | Go | hub | Reads **Claude Code** session transcripts, extracts per-message token usage, writes to token_ledger. Prices via `pricing.Resolver` over the HTTP `RateSource` (hookd `GET /rates`), falling back to embedded tables with a WARN. Never reads Codex data. |
+| `token-scraper` | Go | hub | Reads **Claude Code** session transcripts, extracts per-message token usage, writes to token_ledger. Prices via `pricing.Resolver` over the HTTP `RateSource` (hookd `GET /rates`), falling back to embedded tables with a WARN. Never reads Codex data. The Python port (remotes) also posts a transcript context breakdown to hookd `/context` (`source:"transcript"`), state under `<data_dir>/scraper-breakdown/`, opt-outs `TEAMSTER_CONTEXT_BREAKDOWN=off` / `TEAMSTER_CONTEXT_BREAKDOWN_LEAD=off`; see semantic-conventions §14.1. |
 | `codex-scraper` | Go | hub | Codex rollout-JSONL cost/ledger tailer (systemd timer, oneshot). Sole writer of Codex `token_ledger` rows (via hookd `/telemetry`); upserts Codex `sessions` rows via hookd `/session`, as does `codex-context-subscriber`. Prices via `pricing.Resolver` over the HTTP `RateSource` (hookd `GET /rates`). Books `thread_spawn` subagent spend under the root session (identity: semantic-conventions §10.3). No-op on hosts with no `codex` CLI. |
-| `codex-context-subscriber` | Python | hub | Codex context-window reporter (systemd `Type=simple` daemon). Passive listener on Codex's app-server control socket; subscribes only to Active threads and POSTs `thread/tokenUsage/updated` fill to hookd `/context` with `runtime=codex` + `context_source=codex_appserver`. Also upserts the Codex `sessions` row via hookd `/session` on thread start and a 60 s heartbeat; `codex-scraper` remains the sole cost writer. Not staged on remotes. |
+| `codex-context-subscriber` | Python | hub, remote | Codex context-window reporter (systemd `Type=simple` daemon). Passive listener on Codex's app-server control socket; subscribes only to Active threads and POSTs `thread/tokenUsage/updated` fill to hookd `/context` with `runtime=codex` + `context_source=codex_appserver`. Also upserts the Codex `sessions` row via hookd `/session` on thread start and a 60 s heartbeat; `codex-scraper` remains the sole cost writer. On a remote, installed by `remote-setup.sh` Step 9 when Codex is wired (launchd KeepAlive on macOS, `@reboot` cron plus a background start on Linux). |
 | `mcp-scraper` | Go | hub | MCP tool-call telemetry tailer (systemd timer, oneshot, config-gated on `MCPScraper.Enabled`/`TEAMSTER_MCP_SCRAPER_ENABLED`). Tails `events.jsonl`, filters to completed `mcp__*` tool calls, ledgers one row per call into `claude_telemetry.mcp_tool_calls` — a call-volume instrument, not an audit trail (no `tool_input` capture). Cursor + generation counter survive `copytruncate` rotation. Single-writer invariant: only the hub's own process writes this table, so `teamster-mcp-scraper.timer` is permanently masked on every `teamster clone` target. |
-| `health-collector` | Go | hub | Agent health gauge collector. Hub daemon, 15s poll interval. Reads `token_ledger` for per-agent token usage and cost (priced via `pricing.Resolver` over the store directly), writes `agent_health_gauge` rows. Context window comes from Claude Code's StatusLine when available; an Agent-Teams teammate (no StatusLine channel) gets its window from its own transcript instead, falling back to a model-class table then the lead's window. Resolves `roster_id` per agent. |
-| `ctop` | Go | hub | Terminal Bubbletea dashboard over hookd's `/health/api/*` + `/health/stream` (HTTP client only — no DB/store imports), so `--server` can point it at any hub, hub-local or remote. Four views (keys 1–4): health, focus, cost, and fleet — a multi-team tree (team headers, lead + teammates + sub-spawns with tree connectors, collapse/expand) with a live activity log below the grid. Fleet is the default view on launch. |
+| `health-collector` | Go | hub | Agent health gauge collector (also derives the transcript context breakdown and writes with column-scoped, compare-and-set gauge writes). Hub daemon, 15s poll interval. Reads `token_ledger` for per-agent token usage and cost (priced via `pricing.Resolver` over the store directly), writes `agent_health_gauge` rows. Context window comes from a fresh `/context` report (Claude Code's StatusLine for the lead, the plugin's mod for any agent) when available; otherwise an Agent-Teams teammate gets its window from its own transcript, falling back to the token ledger / a model-class table then the lead's window. Resolves `roster_id` per agent. |
+| `ctop` | Go | hub | Terminal Bubbletea dashboard over hookd's `/health/api/*` + `/health/stream` (HTTP client only — no DB/store imports), so `--server` can point it at any hub, hub-local or remote. One fleet view (`fleet_view.go`): a multi-team tree (team headers, lead + teammates + sub-spawns with tree connectors, collapse/expand) with a live activity log below the grid. `d` in the fleet view swaps the log for the selected agent's detail, as aligned tables (summary grid, context line, context breakdown, tool calls) in fixed dark colours: the breakdown has share-of-used gradient bars and, for an engine breakdown, estimated `~` child rows under `messages`; a transcript breakdown is badged `[est ±x%] via transcript`; the tool table says `this session` or, for the Prometheus fallback, `host-wide · since hookd start` (snapshot field `tool_counts_scope`). PgUp/PgDn scroll it when it is taller than the pane. `m` swaps the log for the selected agent's undelivered mail (oldest first, read-only; served by `GET /health/api/agents/{roster_id}/mail`, bodies only to a hub-local caller). |
 | `teamster-install` | Go | hub | Called by `lib/installrunner.sh`. Copies binaries, materializes systemd units, merges settings.json. |
 | `demogen` | Go | hub | Synthetic data generator for dashboards. Creates correlated demo data. `--clean` for teardown. |
 | `backup` | Go | hub | Backup engine. Takes timestamped snapshots of MySQL, OTel, and teamster config/state. No sudo. Also reachable via `teamster backup` and `teamster restore`. Run by systemd timer. |

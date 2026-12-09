@@ -39,6 +39,9 @@ type SweepLLMStats struct {
 // It creates WMS outcomes for each synthesized session, writes a mapping file,
 // and feeds it to SynthesizeFocus. Rate-limited to maxLLMSessions per run.
 func (r *Runner) SweepLLM(ctx context.Context, opts RecoverOptions) (SweepLLMStats, error) {
+	if opts.DryRun {
+		return r.sweepLLMDryRun(ctx, opts), nil
+	}
 	llmCtx, cancel := context.WithTimeout(ctx, llmPhaseTimeout)
 	defer cancel()
 
@@ -91,6 +94,7 @@ func (r *Runner) SweepLLM(ctx context.Context, opts RecoverOptions) (SweepLLMSta
 			Host:        opts.Host,
 			User:        opts.User,
 			Source:      opts.Source,
+			AgentNames:  opts.AgentNames,
 		})
 		if err != nil {
 			return stats, fmt.Errorf("synthesize-focus from LLM mappings: %w", err)
@@ -439,4 +443,42 @@ func FormatDryRunTable(orphans []OrphanSession, logger *slog.Logger) {
 	logger.Info("sweep-llm dry-run summary",
 		"total_sessions", len(orphans),
 		"total_cost_usd", fmt.Sprintf("%.2f", totalCost))
+}
+
+// sweepLLMDryRun reports how many sessions the LLM tier would synthesize and
+// runs none of them: a dry run makes no claude calls and writes nothing. The
+// count is carried in Skipped.
+func (r *Runner) sweepLLMDryRun(ctx context.Context, opts RecoverOptions) SweepLLMStats {
+	var stats SweepLLMStats
+	orphans, err := r.OrphanSessions(ctx, opts)
+	if err != nil {
+		r.log.Error("sweep-llm (dry-run): list orphan sessions failed", "error", err)
+		stats.Errors++
+	}
+	wouldOrphans := len(orphans)
+	if wouldOrphans > maxLLMSessions {
+		wouldOrphans = maxLLMSessions
+	}
+	wouldGaps := 0
+	if remaining := maxLLMSessions - wouldOrphans; remaining > 0 {
+		threads, err := r.unresolvedGapThreads(ctx)
+		if err != nil {
+			r.log.Error("sweep-llm (dry-run): list unresolved gap threads failed", "error", err)
+			stats.Errors++
+		}
+		seen := map[string]bool{}
+		for _, gt := range threads {
+			if wouldGaps >= remaining {
+				break
+			}
+			if !seen[gt.SessionID] {
+				seen[gt.SessionID] = true
+				wouldGaps++
+			}
+		}
+	}
+	stats.Skipped = wouldOrphans + wouldGaps
+	r.log.Info("sweep-llm (dry-run): skipped all LLM passes (no claude calls, no writes)",
+		"would_run_sessions", stats.Skipped, "orphans", wouldOrphans, "gaps", wouldGaps)
+	return stats
 }

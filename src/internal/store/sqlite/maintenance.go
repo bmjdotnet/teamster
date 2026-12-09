@@ -127,14 +127,16 @@ func (s *Store) EarliestIntervalStart(ctx context.Context, scopeA, scopeB, kind 
 	default:
 		return time.Time{}, false, fmt.Errorf("EarliestIntervalStart: unknown kind %q", kind)
 	}
-	var start sql.NullTime
+	// MIN(started_at) is an aggregate expression, not a plain column reference,
+	// so the driver cannot sniff its DATETIME decltype (see sqltime.go).
+	var start aggTime
 	if err := s.db.QueryRowContext(ctx, query, scopeA, scopeB, after).Scan(&start); err != nil {
 		return time.Time{}, false, err
 	}
 	if !start.Valid {
 		return time.Time{}, false, nil
 	}
-	return start.Time.UTC(), true, nil
+	return start.Time, true, nil
 }
 
 // RepairInterval clamps interval id's ended_at to newEnd (deriving

@@ -19,6 +19,14 @@ var testSchemaCounter int64
 
 func openTestStore(t *testing.T) gauge.GaugeStore {
 	t.Helper()
+	s, _ := openTestStoreDB(t)
+	return s
+}
+
+// openTestStoreDB also returns the raw handle, for tests that need to seed the
+// sessions table the gauge sweep derives liveness from.
+func openTestStoreDB(t *testing.T) (gauge.GaugeStore, *sql.DB) {
+	t.Helper()
 	dsn := testguard.RequireDSN(t)
 
 	schema := fmt.Sprintf("gauge_test_%d_%d", time.Now().UnixNano(), atomic.AddInt64(&testSchemaCounter, 1))
@@ -45,7 +53,7 @@ func openTestStore(t *testing.T) gauge.GaugeStore {
 		cleanup.Close()
 	})
 
-	return gaugemysql.New(db)
+	return gaugemysql.New(db), db
 }
 
 func TestGaugeUpsertAndGet(t *testing.T) {
@@ -88,6 +96,33 @@ func TestGaugeUpsertAndGet(t *testing.T) {
 	}
 	if got.ContextWindowTokens != 200000 || got.ContextFillPct != 25.0 {
 		t.Fatalf("context fields: window=%d fill=%.1f", got.ContextWindowTokens, got.ContextFillPct)
+	}
+}
+
+func TestGaugeContextBreakdownRoundTripAndClear(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	key := gauge.GaugeKey{Host: "host-a", SessionID: "sess-bd", AgentName: ""}
+	row := gauge.GaugeRow{Host: key.Host, SessionID: key.SessionID, Runtime: "claude_code", ContextSource: gauge.ContextSourceMod,
+		CollectorStatus: "fresh", UpdatedAt: time.Now().UTC().Truncate(time.Microsecond),
+		ContextBreakdownJSON: `{"source":"engine","categories":[{"name":"messages","tokens":9573}]}`}
+	if err := s.Upsert(ctx, row); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	got, found, err := s.Get(ctx, key)
+	if err != nil || !found {
+		t.Fatalf("Get: found=%v err=%v", found, err)
+	}
+	if got.ContextBreakdownJSON != row.ContextBreakdownJSON || got.ContextSource != gauge.ContextSourceMod {
+		t.Fatalf("breakdown/source = %q / %q", got.ContextBreakdownJSON, got.ContextSource)
+	}
+	row.ContextBreakdownJSON = ""
+	if err := s.Upsert(ctx, row); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	got, _, _ = s.Get(ctx, key)
+	if got.ContextBreakdownJSON != "" {
+		t.Fatalf("empty breakdown must read back empty, got %q", got.ContextBreakdownJSON)
 	}
 }
 
@@ -310,6 +345,37 @@ func TestGaugeSweepOffline(t *testing.T) {
 	_, found, _ = s.Get(ctx, gauge.GaugeKey{Host: "h", SessionID: "new", AgentName: ""})
 	if !found {
 		t.Fatal("new row should survive")
+	}
+}
+
+// A gauge row is derived from its session: a quiet but live agent's row must
+// survive the sweep however old updated_at is; closed and session-less rows go.
+func TestGaugeSweepSparesRowsOfOpenSessions(t *testing.T) {
+	s, db := openTestStoreDB(t)
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Microsecond)
+	for _, r := range []struct{ sid, status string }{{"open", "active"}, {"shut", "closed"}} {
+		if _, err := db.Exec(`INSERT INTO sessions (session_id, agent_name, host, username, status, first_seen, last_seen)
+			VALUES (?, '', 'h', 'u', ?, ?, ?)`, r.sid, r.status, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sid := range []string{"open", "shut", "nosession"} {
+		if err := s.Upsert(ctx, gauge.GaugeRow{
+			Host: "h", SessionID: sid, AgentName: "", Runtime: "claude_code",
+			PressureLevel: "ok", CollectorStatus: "fresh", UpdatedAt: old,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.SweepOffline(ctx, time.Now().UTC().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for sid, wantFound := range map[string]bool{"open": true, "shut": false, "nosession": false} {
+		_, found, _ := s.Get(ctx, gauge.GaugeKey{Host: "h", SessionID: sid, AgentName: ""})
+		if found != wantFound {
+			t.Errorf("gauge row for %q present=%v, want %v", sid, found, wantFound)
+		}
 	}
 }
 

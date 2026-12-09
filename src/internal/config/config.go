@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bmjdotnet/teamster/internal/mailbox/wake"
 	"github.com/bmjdotnet/teamster/internal/wms"
 )
 
@@ -156,6 +157,9 @@ type Config struct {
 	// Same yaml < env < flags precedence as every other Config field.
 	MCPScraper MCPScraperConfig
 
+	// Mailbox configures the agent mailbox (yaml `mailbox:` section).
+	Mailbox MailboxConfig
+
 	// Solo is single-agent mode: TEAMSTER_SOLO=1. When set, the hook client
 	// suppresses team-mandate ceremony (the Agent-Teams dispatch instruction,
 	// the bootstrap nudge, and the bare-Agent block). Solo mode only ever
@@ -226,6 +230,38 @@ type MCPScraperConfig struct {
 	Enabled bool
 }
 
+// MailboxConfig is the agent mailbox's config surface.
+type MailboxConfig struct {
+	// PurgeGraceSeconds is how long a delivered mail keeps its body before
+	// the inline purge clears it. Default 600.
+	PurgeGraceSeconds int
+	// Enforce is how hookd answers SendMessage content to a teammate:
+	// MailboxEnforceWarn (default) adds a note for the sender, MailboxEnforceOff
+	// stays silent. The call is never blocked.
+	Enforce string
+	// Wake configures the mailbox-owned wake engine (yaml `mailbox.wake:`).
+	Wake wake.Config
+	// Subscribe configures the client-initiated subscription channel
+	// (yaml `mailbox.subscribe:`). Off by default.
+	Subscribe SubscribeConfig
+}
+
+// SubscribeConfig is the subscription channel's config surface. Zero numbers
+// take the subscribe package defaults (20 s hold, 90 s grace, 2 s ack).
+type SubscribeConfig struct {
+	// Enabled gates the channel per hookd: when false the endpoint answers
+	// every authenticated dial with enabled:false and the consumer stays inert.
+	Enabled          bool
+	HoldSeconds      int
+	GraceSeconds     int
+	AckTimeoutMillis int
+}
+
+const (
+	MailboxEnforceWarn = "warn"
+	MailboxEnforceOff  = "off"
+)
+
 // Default returns a Config with all defaults populated.
 func Default() Config {
 	home, err := os.UserHomeDir()
@@ -294,6 +330,7 @@ func Default() Config {
 		MCPScraper: MCPScraperConfig{
 			Enabled: false,
 		},
+		Mailbox: MailboxConfig{PurgeGraceSeconds: 600, Enforce: MailboxEnforceWarn, Wake: wake.DefaultConfig()},
 	}
 }
 
@@ -396,6 +433,16 @@ func Load() (Config, error) {
 	if fc.MCPScraper.Enabled {
 		cfg.MCPScraper.Enabled = true
 	}
+	if fc.Mailbox.PurgeGraceSeconds > 0 {
+		cfg.Mailbox.PurgeGraceSeconds = fc.Mailbox.PurgeGraceSeconds
+	}
+	switch fc.Mailbox.Enforce {
+	case MailboxEnforceWarn, MailboxEnforceOff:
+		cfg.Mailbox.Enforce = fc.Mailbox.Enforce
+	}
+	applyWakeFile(&cfg.Mailbox.Wake, fc.Mailbox.Wake)
+	applyWakeEnv(&cfg.Mailbox.Wake)
+	applySubscribe(&cfg.Mailbox.Subscribe, fc.Mailbox.Subscribe)
 
 	if v := os.Getenv("TEAMSTER_BASEDIR"); v != "" {
 		setDataDir(&cfg, filepath.Join(v, "var"))
@@ -484,6 +531,13 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("TEAMSTER_PROMETHEUS_PORT: %w", err)
 		}
 		cfg.PrometheusPort = n
+	}
+	if v := os.Getenv("TEAMSTER_HEALTH_METRICS_PORT"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("TEAMSTER_HEALTH_METRICS_PORT: %w", err)
+		}
+		cfg.HealthMetricsPort = n
 	}
 	if v := os.Getenv("TEAMSTER_GRAFANA_PORT"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -707,4 +761,75 @@ func dsnScheme(raw string) string {
 		return raw[:i]
 	}
 	return "<none>"
+}
+
+func applyWakeFile(w *wake.Config, f MailboxWakeFileConfig) {
+	if f.Enabled != nil {
+		w.Enabled = *f.Enabled
+	}
+	if f.CCSocket != nil {
+		w.CCSocket = *f.CCSocket
+	}
+	if f.Codex != nil {
+		w.Codex = *f.Codex
+	}
+	if f.Mod != nil {
+		w.Mod = *f.Mod
+	}
+	secs := func(dst *time.Duration, v int) {
+		if v > 0 {
+			*dst = time.Duration(v) * time.Second
+		}
+	}
+	secs(&w.InFlightTTL, f.InFlightTTLSeconds)
+	secs(&w.StaleTurn, f.StaleTurnSeconds)
+	secs(&w.SweepInterval, f.SweepIntervalSecs)
+	secs(&w.SweepMinIdle, f.SweepMinIdleSeconds)
+	secs(&w.PokeTTL, f.PokeTTLSeconds)
+	secs(&w.CodexLive, f.CodexLiveSeconds)
+	if f.MaxRewakes != nil && *f.MaxRewakes >= 0 {
+		w.MaxRewakes = *f.MaxRewakes
+	}
+	if f.MaxPerHour != nil && *f.MaxPerHour >= 0 {
+		w.MaxPerHour = *f.MaxPerHour
+	}
+	if f.CodexHome != "" {
+		w.CodexHome = f.CodexHome
+	}
+}
+
+func applySubscribe(c *SubscribeConfig, f MailboxSubscribeFileConfig) {
+	if f.Enabled != nil {
+		c.Enabled = *f.Enabled
+	}
+	if f.HoldSeconds > 0 {
+		c.HoldSeconds = f.HoldSeconds
+	}
+	if f.GraceSeconds > 0 {
+		c.GraceSeconds = f.GraceSeconds
+	}
+	if f.AckTimeoutMillis > 0 {
+		c.AckTimeoutMillis = f.AckTimeoutMillis
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TEAMSTER_MAILBOX_SUBSCRIBE"))) {
+	case "on":
+		c.Enabled = true
+	case "off":
+		c.Enabled = false
+	}
+}
+
+func applyWakeEnv(w *wake.Config) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TEAMSTER_MAILBOX_WAKE"))) {
+	case "on":
+		w.Enabled = true
+	case "off":
+		w.Enabled = false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TEAMSTER_MAILBOX_WAKE_MOD"))) {
+	case "on":
+		w.Mod = true
+	case "off":
+		w.Mod = false
+	}
 }
