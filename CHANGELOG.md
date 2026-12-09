@@ -62,7 +62,7 @@ v0.3.2 was never released (no tag or release); this release follows v0.3.1, and 
 - Windows legs of the Python test workflow now fail the build; they were advisory.
 
 ### Fixed
-- Fixed remote Codex setup aborting when `~/.codex/AGENTS.md` is not UTF-8 (for example UTF-16 from PowerShell): UTF-16 is converted to UTF-8 (original kept as a .bak), CRLF and BOM are preserved, and an unreadable encoding is skipped with a warning in the setup summary.
+- Fixed remote Codex setup aborting when `~/.codex/AGENTS.md` is not UTF-8 (for example UTF-16 from PowerShell): UTF-16 is converted to UTF-8 (original kept as a .bak), line endings and any UTF-8 BOM are kept, and an unreadable encoding is skipped with a warning in the setup summary.
 - Fixed hubs trusting forged `session_root`, `team` and `agent_id` fields in `/event` payloads.
 - Fixed terminal escape sequences in hub-supplied strings reaching ctop, `feed`, the web dashboard and Grafana.
 - Fixed mailbox and WMS callers being able to choose their own identity.
